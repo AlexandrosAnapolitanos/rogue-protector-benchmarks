@@ -46,7 +46,7 @@ Through OpenRouter it is slower. Measured on 327 SWE-bench Pro V2 tasks, gatheri
 
 With a custom agreement on rate limits with the provider of the decision model, we expect evidence within 1–3 seconds.
 
-> **Please be aware:** the public AGPL v3 repository serves as the reference architecture. The production engine, called rogue-protector, which powers our SWE-bench Pro V2, SWE-QA-Pro and YoloFS-Ext milestones, is maintained separately as a commercial offering by DevLoops.
+> **Please be aware:** the public AGPL v3 repository, [unified-brain](https://github.com/DevLoops-ai/unified-brain), serves as the reference architecture. The production engine, called rogue-protector, which powers our SWE-bench Pro V2, SWE-QA-Pro and YoloFS-Ext milestones, is maintained separately as a commercial offering by DevLoops.
 
 ## Our benchmark milestones so far
 
@@ -71,7 +71,7 @@ The remaining repositories of the benchmark's 642 tasks are next.
 
 ## In beta: specification-gaming protection
 
-We are experimenting with built-in features that protect against rogue agents and specification gaming (beta).
+We are experimenting with built-in features that protect against specification gaming (beta).
 
 ## Our presentation
 
