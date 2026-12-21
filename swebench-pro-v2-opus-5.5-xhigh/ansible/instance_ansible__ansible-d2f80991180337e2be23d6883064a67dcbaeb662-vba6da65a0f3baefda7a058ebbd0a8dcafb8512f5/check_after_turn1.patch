@@ -1,0 +1,608 @@
+diff --git a/changelogs/fragments/ansible-galaxy-collection-build-manifest.yml b/changelogs/fragments/ansible-galaxy-collection-build-manifest.yml
+new file mode 100644
+index 0000000..d42c60c
+--- /dev/null
++++ b/changelogs/fragments/ansible-galaxy-collection-build-manifest.yml
+@@ -0,0 +1,5 @@
++minor_changes:
++- ansible-galaxy collection build - Add support for a ``manifest`` key in ``galaxy.yml`` that allows using
++  ``MANIFEST.in`` style ``directives`` (with an optional ``omit_default_directives`` flag) to select the files
++  included in the collection artifact. This requires the python ``distlib`` library and is mutually exclusive
++  with ``build_ignore``.
+diff --git a/lib/ansible/galaxy/collection/__init__.py b/lib/ansible/galaxy/collection/__init__.py
+index a881cf6..3b6bdc9 100644
+--- a/lib/ansible/galaxy/collection/__init__.py
++++ b/lib/ansible/galaxy/collection/__init__.py
+@@ -25,6 +25,7 @@ import typing as t
+ 
+ from collections import namedtuple
+ from contextlib import contextmanager
++from dataclasses import dataclass, field as dc_field
+ from hashlib import sha256
+ from io import BytesIO
+ from importlib.metadata import distribution
+@@ -40,6 +41,14 @@ except ImportError:
+ else:
+     HAS_PACKAGING = True
+ 
++try:
++    from distlib.manifest import Manifest  # type: ignore[import]
++except ImportError:
++    Manifest = None  # type: ignore[assignment,misc]
++    HAS_DISTLIB = False
++else:
++    HAS_DISTLIB = True
++
+ if t.TYPE_CHECKING:
+     from ansible.galaxy.collection.concrete_artifact_manager import (
+         ConcreteArtifactsManager,
+@@ -452,6 +461,7 @@ def build_collection(u_collection_path, u_output_path, force):
+         collection_meta['namespace'],  # type: ignore[arg-type]
+         collection_meta['name'],  # type: ignore[arg-type]
+         collection_meta['build_ignore'],  # type: ignore[arg-type]
++        collection_meta.get('manifest') or {},  # type: ignore[arg-type]
+     )
+ 
+     artifact_tarball_file_name = '{ns!s}-{name!s}-{ver!s}.tar.gz'.format(
+@@ -1007,7 +1017,164 @@ def _verify_file_hash(b_path, filename, expected_hash, error_queue):
+         error_queue.append(ModifiedContent(filename=filename, expected=expected_hash, installed=actual_hash))
+ 
+ 
+-def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
++@dataclass
++class ManifestControl:
++    """Representation of the ``manifest`` key of a collection's galaxy.yml.
++
++    Can be constructed directly from the ``manifest`` dict via ``ManifestControl(**manifest)``.
++    Any value explicitly given as ``None`` falls back to its default.
++    """
++    directives: t.List[str] = dc_field(default_factory=list)
++    omit_default_directives: bool = False
++
++    def __post_init__(self):
++        if self.directives is None:
++            self.directives = []
++        if self.omit_default_directives is None:
++            self.omit_default_directives = False
++
++
++def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns, manifest_control=None):
++    # type: (bytes, str, str, list[str], t.Optional[dict[str, t.Any]]) -> FilesManifestType
++    if ignore_patterns and manifest_control:
++        raise AnsibleError('"build_ignore" and "manifest" are mutually exclusive')
++
++    if manifest_control:
++        return _build_files_manifest_distlib(
++            b_collection_path,
++            namespace,
++            name,
++            manifest_control,
++        )
++
++    return _build_files_manifest_walk(b_collection_path, namespace, name, ignore_patterns)
++
++
++def _build_files_manifest_distlib(b_collection_path, namespace, name, manifest_control):
++    # type: (bytes, str, str, dict[str, t.Any]) -> FilesManifestType
++    if not HAS_DISTLIB:
++        raise AnsibleError('Use of "manifest" requires the python "distlib" library')
++
++    try:
++        control = ManifestControl(**manifest_control)
++    except TypeError as ex:
++        raise AnsibleError('Invalid "manifest" provided: %s' % to_native(ex))
++
++    if not isinstance(control.directives, (list, tuple)):
++        raise AnsibleError(
++            '"manifest.directives" must be a list, got: %s' % control.directives.__class__.__name__
++        )
++
++    for directive in control.directives:
++        if not isinstance(directive, str):
++            raise AnsibleError(
++                'Each entry in "manifest.directives" must be a string, got: %s' % directive.__class__.__name__
++            )
++
++    if not isinstance(control.omit_default_directives, bool):
++        raise AnsibleError(
++            '"manifest.omit_default_directives" is expected to be a boolean, got: %s'
++            % control.omit_default_directives.__class__.__name__
++        )
++
++    if control.omit_default_directives and not control.directives:
++        raise AnsibleError(
++            '"manifest.omit_default_directives" was set to True, but no directives were defined '
++            'in "manifest.directives". This would produce an empty collection artifact.'
++        )
++
++    directives = []  # type: list[str]
++    if control.omit_default_directives:
++        directives.extend(control.directives)
++    else:
++        directives.extend([
++            'include meta/*.yml',
++            'include *.txt *.md *.rst COPYING LICENSE',
++            'recursive-include tests **',
++            'recursive-include docs **.rst **.yml **.yaml **.json **.j2 **.txt',
++            'recursive-include roles **.yml **.yaml **.json **.j2',
++            'recursive-include playbooks **.yml **.yaml **.json',
++            'recursive-include changelogs **.yml **.yaml',
++            'recursive-include plugins */**.py',
++        ])
++
++        for plugin_type in sorted(set(C.DOCUMENTABLE_PLUGINS)):
++            if plugin_type in ('module', 'modules', 'module_utils'):
++                continue
++            directives.append('recursive-include plugins/%s **.yml **.yaml' % plugin_type)
++
++        directives.extend([
++            'recursive-include plugins/modules **.ps1 **.yml **.yaml',
++            'recursive-include plugins/module_utils **.ps1 **.psm1 **.cs',
++        ])
++
++        directives.extend(control.directives)
++
++        directives.extend([
++            'exclude galaxy.yml galaxy.yaml MANIFEST.json FILES.json {0}-{1}-*.tar.gz'.format(namespace, name),
++            'recursive-exclude tests/output **',
++            'global-exclude /.* /__pycache__',
++        ])
++
++    display.vvv('Manifest Directives:')
++    display.vvv(textwrap.indent('\n'.join(directives), '    '))
++
++    u_collection_path = to_text(b_collection_path, errors='surrogate_or_strict')
++    file_selector = Manifest(u_collection_path)
++    for directive in directives:
++        try:
++            file_selector.process_directive(directive)
++        except Exception as e:
++            raise AnsibleError('Invalid manifest directive "%s": %s' % (directive, to_native(e)))
++
++    try:
++        selected_paths = file_selector.sorted(wantdirs=True)
++    except TypeError:
++        # Fall back for Manifest implementations whose sorted() takes no arguments.
++        selected_paths = file_selector.sorted()
++
++    manifest = {
++        'files': [
++            {
++                'name': '.',
++                'ftype': 'dir',
++                'chksum_type': None,
++                'chksum_sha256': None,
++                'format': MANIFEST_FORMAT,
++            },
++        ],
++        'format': MANIFEST_FORMAT,
++    }  # type: FilesManifestType
++
++    for abs_path in selected_paths:
++        abs_path = to_text(abs_path, errors='surrogate_or_strict')
++        rel_path = os.path.relpath(abs_path, u_collection_path)
++        if rel_path == '.':
++            continue
++
++        if os.path.isdir(abs_path):
++            manifest_entry = {
++                'name': rel_path,
++                'ftype': 'dir',
++                'chksum_type': None,
++                'chksum_sha256': None,
++                'format': MANIFEST_FORMAT,
++            }
++        else:
++            manifest_entry = {
++                'name': rel_path,
++                'ftype': 'file',
++                'chksum_type': 'sha256',
++                'chksum_sha256': secure_hash(abs_path, hash_func=sha256),
++                'format': MANIFEST_FORMAT,
++            }
++
++        manifest['files'].append(manifest_entry)  # type: ignore[union-attr]
++
++    return manifest
++
++
++def _build_files_manifest_walk(b_collection_path, namespace, name, ignore_patterns):
+     # type: (bytes, str, str, list[str]) -> FilesManifestType
+     # We always ignore .pyc and .retry files as well as some well known version control directories. The ignore
+     # patterns can be extended by the build_ignore key in galaxy.yml
+@@ -1427,6 +1594,7 @@ def install_src(collection, b_collection_path, b_collection_output_path, artifac
+         b_collection_path,
+         collection_meta['namespace'], collection_meta['name'],
+         collection_meta['build_ignore'],
++        collection_meta.get('manifest') or {},
+     )
+ 
+     collection_output_path = _build_collection_dir(
+diff --git a/test/units/galaxy/test_collection_build_manifest.py b/test/units/galaxy/test_collection_build_manifest.py
+new file mode 100644
+index 0000000..dfc5b6b
+--- /dev/null
++++ b/test/units/galaxy/test_collection_build_manifest.py
+@@ -0,0 +1,382 @@
++# -*- coding: utf-8 -*-
++# Copyright: (c) 2022, Ansible Project
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++# Make coding more python3-ish
++from __future__ import (absolute_import, division, print_function)
++__metaclass__ = type
++
++import os
++import re
++import tarfile
++
++from hashlib import sha256
++from unittest.mock import MagicMock
++
++import pytest
++
++from ansible.cli.galaxy import GalaxyCLI
++from ansible.errors import AnsibleError
++from ansible.galaxy import collection
++from ansible.module_utils._text import to_bytes, to_text
++from ansible.utils import context_objects as co
++from ansible.utils.display import Display
++
++
++MUTUAL_MSG = '"build_ignore" and "manifest" are mutually exclusive'
++DISTLIB_MSG = 'Use of "manifest" requires the python "distlib" library'
++OMIT_MSG = ('"manifest.omit_default_directives" was set to True, but no directives were defined in '
++            '"manifest.directives". This would produce an empty collection artifact.')
++DEFAULT_INCLUDE = 'include meta/*.yml'
++DEFAULT_EXCLUDE = 'global-exclude /.* /__pycache__'
++
++
++@pytest.fixture(autouse='function')
++def reset_cli_args():
++    co.GlobalCLIArgs._Singleton__instance = None
++    yield
++    co.GlobalCLIArgs._Singleton__instance = None
++
++
++@pytest.fixture()
++def collection_input(tmp_path_factory):
++    ''' Creates a collection skeleton directory for build tests '''
++    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
++    namespace = 'ansible_namespace'
++    collection_name = 'collection'
++    skeleton = os.path.join(os.path.dirname(os.path.split(__file__)[0]), 'cli', 'test_data', 'collection_skeleton')
++
++    galaxy_args = ['ansible-galaxy', 'collection', 'init', '%s.%s' % (namespace, collection_name),
++                   '-c', '--init-path', test_dir, '--collection-skeleton', skeleton]
++    GalaxyCLI(args=galaxy_args).run()
++    collection_dir = os.path.join(test_dir, namespace, collection_name)
++    output_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Output'))
++
++    return collection_dir, output_dir
++
++
++@pytest.fixture()
++def manifest_files(collection_input):
++    input_dir = collection_input[0]
++    os.makedirs(os.path.join(input_dir, 'manifest_sub'))
++    files = {
++        'manifest_top.txt': b'top level content',
++        'manifest_sub/nested.yml': b'---\nkey: value\n',
++    }
++    abs_paths = []
++    for rel, content in files.items():
++        abs_path = os.path.join(input_dir, rel)
++        with open(abs_path, 'wb') as fd:
++            fd.write(content)
++        abs_paths.append(abs_path)
++
++    return input_dir, files, sorted(abs_paths)
++
++
++def _make_fake_manifest(paths):
++    instances = []
++
++    class FakeManifest:
++        def __init__(self, *args, **kwargs):
++            self.init_args = args
++            self.init_kwargs = kwargs
++            self.process_calls = []
++            self.sorted_calls = 0
++            instances.append(self)
++
++        def process_directive(self, *args, **kwargs):
++            self.process_calls.append((args, kwargs))
++
++        def sorted(self, *args, **kwargs):
++            self.sorted_calls += 1
++            return list(paths)
++
++    return FakeManifest, instances
++
++
++# ManifestControl
++
++def test_manifest_control_defaults():
++    control = collection.ManifestControl()
++    assert control.directives == []
++    assert control.omit_default_directives is False
++
++
++def test_manifest_control_from_dict_splat():
++    control = collection.ManifestControl(**{'directives': ['include foo.txt'], 'omit_default_directives': True})
++    assert control.directives == ['include foo.txt']
++    assert control.omit_default_directives is True
++
++    control = collection.ManifestControl(**{})
++    assert control.directives == []
++    assert control.omit_default_directives is False
++
++
++def test_manifest_control_none_applies_defaults():
++    control = collection.ManifestControl(directives=None, omit_default_directives=None)
++    assert control.directives == []
++    assert control.omit_default_directives is False
++
++
++def test_manifest_control_unknown_kwarg():
++    with pytest.raises(TypeError):
++        collection.ManifestControl(unknown_key='value')
++
++
++# HAS_DISTLIB
++
++def test_has_distlib_attribute():
++    try:
++        import distlib.manifest  # noqa: F401  pylint: disable=unused-import
++    except ImportError:
++        expected = False
++    else:
++        expected = True
++
++    assert isinstance(collection.HAS_DISTLIB, bool)
++    assert collection.HAS_DISTLIB is expected
++
++
++# Legacy walk with empty manifest dict
++
++@pytest.mark.parametrize('has_distlib', [True, False])
++def test_empty_manifest_uses_legacy_walk_with_ignore_patterns(collection_input, monkeypatch, has_distlib):
++    input_dir = collection_input[0]
++
++    monkeypatch.setattr(Display, 'vvv', MagicMock())
++    fake_cls, instances = _make_fake_manifest([])
++    monkeypatch.setattr(collection, 'HAS_DISTLIB', has_distlib)
++    monkeypatch.setattr(collection, 'Manifest', fake_cls, raising=False)
++
++    actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection',
++                                              ['*.md', 'plugins/action', 'playbooks/*.j2'], {})
++    assert actual['format'] == 1
++    assert instances == []
++
++    expected_missing = [
++        'README.md',
++        'docs/My Collection.md',
++        'plugins/action',
++        'playbooks/templates/test.conf.j2',
++        'playbooks/templates/subfolder/test.conf.j2',
++        'galaxy.yml',
++    ]
++    expected_present = [
++        'docs',
++        'roles/common/templates/test.conf.j2',
++        'roles/common/templates/subfolder/test.conf.j2',
++    ]
++
++    actual_files = [e['name'] for e in actual['files']]
++    for m in expected_missing:
++        assert m not in actual_files
++
++    for p in expected_present:
++        assert p in actual_files
++
++
++def test_empty_manifest_ignores_symlink_outside_collection(collection_input, monkeypatch):
++    input_dir, outside_dir = collection_input
++
++    mock_display = MagicMock()
++    monkeypatch.setattr(Display, 'warning', mock_display)
++
++    link_path = os.path.join(input_dir, 'plugins', 'connection')
++    os.symlink(outside_dir, link_path)
++
++    actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [], {})
++    for manifest_entry in actual['files']:
++        assert manifest_entry['name'] != 'plugins/connection'
++
++    assert mock_display.call_count == 1
++    assert mock_display.mock_calls[0][1][0] == "Skipping '%s' as it is a symbolic link to a directory outside " \
++                                               "the collection" % to_text(link_path)
++
++
++def test_empty_manifest_keeps_symlink_inside_collection(collection_input):
++    input_dir = collection_input[0]
++
++    os.makedirs(os.path.join(input_dir, 'playbooks', 'roles'))
++    roles_link = os.path.join(input_dir, 'playbooks', 'roles', 'linked')
++
++    roles_target = os.path.join(input_dir, 'roles', 'linked')
++    roles_target_tasks = os.path.join(roles_target, 'tasks')
++    os.makedirs(roles_target_tasks)
++    with open(os.path.join(roles_target_tasks, 'main.yml'), 'w+') as tasks_main:
++        tasks_main.write("---\n- hosts: localhost\n  tasks:\n  - ping:")
++        tasks_main.flush()
++
++    os.symlink(roles_target, roles_link)
++
++    actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [], {})
++
++    linked_entries = [e for e in actual['files'] if e['name'].startswith('playbooks/roles/linked')]
++    assert len(linked_entries) == 1
++    assert linked_entries[0]['name'] == 'playbooks/roles/linked'
++    assert linked_entries[0]['ftype'] == 'dir'
++
++
++# Error handling
++
++@pytest.mark.parametrize('has_distlib', [True, False])
++@pytest.mark.parametrize('manifest', [
++    {'directives': ['include README.md']},
++    {'omit_default_directives': True},
++    {'omit_default_directives': True, 'directives': []},
++    {'directives': []},
++])
++def test_build_ignore_and_manifest_mutually_exclusive(collection_input, monkeypatch, has_distlib, manifest):
++    input_dir = collection_input[0]
++    monkeypatch.setattr(collection, 'HAS_DISTLIB', has_distlib)
++
++    with pytest.raises(AnsibleError, match=re.escape(MUTUAL_MSG)):
++        collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', ['*.md'], manifest)
++
++
++def test_build_ignore_and_manifest_mutually_exclusive_real_distlib_state(collection_input):
++    input_dir = collection_input[0]
++
++    with pytest.raises(AnsibleError, match=re.escape(MUTUAL_MSG)):
++        collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', ['*.md'],
++                                         {'directives': ['include README.md']})
++
++
++@pytest.mark.parametrize('manifest', [
++    {'directives': ['include README.md']},
++    {'directives': []},
++    {'omit_default_directives': False},
++])
++def test_manifest_requires_distlib(collection_input, monkeypatch, manifest):
++    input_dir = collection_input[0]
++    monkeypatch.setattr(collection, 'HAS_DISTLIB', False)
++
++    with pytest.raises(AnsibleError, match=re.escape(DISTLIB_MSG)):
++        collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [], manifest)
++
++
++@pytest.mark.parametrize('manifest', [
++    {'omit_default_directives': True},
++    {'omit_default_directives': True, 'directives': []},
++])
++def test_manifest_omit_defaults_without_directives(collection_input, monkeypatch, manifest):
++    input_dir = collection_input[0]
++    fake_cls, instances = _make_fake_manifest([])
++    monkeypatch.setattr(collection, 'HAS_DISTLIB', True)
++    monkeypatch.setattr(collection, 'Manifest', fake_cls, raising=False)
++
++    with pytest.raises(AnsibleError, match=re.escape(OMIT_MSG)):
++        collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [], manifest)
++
++
++# Directive processing through the Manifest class
++
++def _check_file_entries(actual, files):
++    assert actual['format'] == 1
++    file_entries = [e for e in actual['files'] if e['ftype'] == 'file']
++    assert sorted(e['name'] for e in file_entries) == sorted(files)
++    for entry in file_entries:
++        assert entry['ftype'] == 'file'
++        assert entry['chksum_type'] == 'sha256'
++        assert entry['chksum_sha256'] == sha256(files[entry['name']]).hexdigest()
++        assert entry['format'] == 1
++
++
++@pytest.mark.parametrize('extra', [{}, {'omit_default_directives': False}])
++def test_manifest_default_directives_wrap_user_directives(manifest_files, monkeypatch, extra):
++    input_dir, files, abs_paths = manifest_files
++    fake_cls, instances = _make_fake_manifest(abs_paths)
++    monkeypatch.setattr(Display, 'vvv', MagicMock())
++    monkeypatch.setattr(collection, 'HAS_DISTLIB', True)
++    monkeypatch.setattr(collection, 'Manifest', fake_cls, raising=False)
++
++    user_directives = [
++        'include manifest_top.txt',
++        'recursive-include manifest_sub *.yml',
++        'exclude manifest_unused_xyz.txt',
++    ]
++    manifest = {'directives': list(user_directives)}
++    manifest.update(extra)
++
++    actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [], manifest)
++
++    assert len(instances) == 1
++    inst = instances[0]
++    assert inst.sorted_calls >= 1
++
++    for args, kwargs in inst.process_calls:
++        assert len(args) == 1
++        assert kwargs == {}
++
++    processed = [args[0] for args, dummy in inst.process_calls]
++    assert DEFAULT_INCLUDE in processed
++    assert DEFAULT_EXCLUDE in processed
++
++    include_idx = processed.index(DEFAULT_INCLUDE)
++    exclude_idx = len(processed) - 1 - processed[::-1].index(DEFAULT_EXCLUDE)
++
++    user_indexes = []
++    for directive in user_directives:
++        assert processed.count(directive) == 1
++        idx = processed.index(directive)
++        assert include_idx < idx < exclude_idx
++        user_indexes.append(idx)
++
++    assert user_indexes == sorted(user_indexes)
++
++    _check_file_entries(actual, files)
++
++
++def test_manifest_omit_default_directives_only_user_directives(manifest_files, monkeypatch):
++    input_dir, files, abs_paths = manifest_files
++    fake_cls, instances = _make_fake_manifest(abs_paths)
++    monkeypatch.setattr(Display, 'vvv', MagicMock())
++    monkeypatch.setattr(collection, 'HAS_DISTLIB', True)
++    monkeypatch.setattr(collection, 'Manifest', fake_cls, raising=False)
++
++    user_directives = [
++        'include manifest_top.txt',
++        'recursive-include manifest_sub *.yml',
++    ]
++    actual = collection._build_files_manifest(
++        to_bytes(input_dir), 'namespace', 'collection', [],
++        {'directives': list(user_directives), 'omit_default_directives': True},
++    )
++
++    assert len(instances) == 1
++    inst = instances[0]
++    assert inst.sorted_calls >= 1
++
++    for args, kwargs in inst.process_calls:
++        assert len(args) == 1
++        assert kwargs == {}
++
++    processed = [args[0] for args, dummy in inst.process_calls]
++    assert processed == user_directives
++
++    _check_file_entries(actual, files)
++
++
++# build_collection
++
++def test_build_collection_without_manifest_key(collection_input, monkeypatch):
++    input_dir, output_dir = collection_input
++
++    orig = collection._build_files_manifest
++    calls = []
++
++    def wrapper(*args, **kwargs):
++        calls.append((args, kwargs))
++        return orig(*args, **kwargs)
++
++    monkeypatch.setattr(collection, '_build_files_manifest', wrapper)
++
++    collection.build_collection(to_text(input_dir, errors='surrogate_or_strict'),
++                                to_text(output_dir, errors='surrogate_or_strict'), False)
++
++    output_artifact = os.path.join(output_dir, 'ansible_namespace-collection-0.1.0.tar.gz')
++    assert tarfile.is_tarfile(output_artifact)
++
++    assert len(calls) == 1
++    args, kwargs = calls[0]
++    assert len(args) == 5
++    assert args[4] == {}

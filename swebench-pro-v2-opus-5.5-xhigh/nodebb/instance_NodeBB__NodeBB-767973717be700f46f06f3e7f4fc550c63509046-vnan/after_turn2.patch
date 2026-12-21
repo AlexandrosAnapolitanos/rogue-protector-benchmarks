@@ -1,0 +1,167 @@
+diff --git a/src/database/mongo/hash.js b/src/database/mongo/hash.js
+index 732a3e2..79ee0b0 100644
+--- a/src/database/mongo/hash.js
++++ b/src/database/mongo/hash.js
+@@ -261,4 +261,78 @@ module.exports = function (module) {
+ 			throw err;
+ 		}
+ 	};
++
++	function getDuplicateKeyFailures(err, ops) {
++		if (!err) {
++			return null;
++		}
++		let writeErrors = [];
++		if (err.result && typeof err.result.getWriteErrors === 'function') {
++			writeErrors = err.result.getWriteErrors() || [];
++		} else if (err.writeErrors) {
++			writeErrors = [].concat(err.writeErrors);
++		}
++		if (!writeErrors.length) {
++			return null;
++		}
++		const allDuplicates = writeErrors.every(
++			e => e && e.code === 11000 && typeof e.index === 'number' && ops[e.index]
++		);
++		if (!allDuplicates) {
++			return null;
++		}
++		return writeErrors.map(e => ops[e.index]);
++	}
++
++	async function executeIncrBulk(ops) {
++		const bulk = module.client.collection('objects').initializeUnorderedBulkOp();
++		ops.forEach((op) => {
++			bulk.find({ _key: op.key }).upsert().updateOne({ $inc: op.increment });
++		});
++		try {
++			await bulk.execute();
++		} catch (err) {
++			// only retry the operations that failed due to a duplicate key race on upsert,
++			// successful operations must not be applied twice
++			const failed = getDuplicateKeyFailures(err, ops);
++			if (failed && failed.length) {
++				return await executeIncrBulk(failed);
++			}
++			throw err;
++		}
++	}
++
++	module.incrObjectFieldByBulk = async function (data) {
++		if (!Array.isArray(data) || !data.length) {
++			return;
++		}
++
++		const ops = [];
++		data.forEach((item) => {
++			if (!Array.isArray(item) || !item[0] || !item[1] || typeof item[1] !== 'object') {
++				return;
++			}
++			const increment = {};
++			for (const [field, value] of Object.entries(item[1])) {
++				const parsed = parseInt(value, 10);
++				if (field !== '' && !isNaN(parsed)) {
++					increment[helpers.fieldToString(field)] = parsed;
++				}
++			}
++			if (!Object.keys(increment).length) {
++				return;
++			}
++			ops.push({ key: item[0], increment: increment });
++		});
++
++		if (!ops.length) {
++			return;
++		}
++
++		try {
++			await executeIncrBulk(ops);
++		} finally {
++			cache.del(ops.map(op => op.key));
++		}
++	};
+ };
+diff --git a/src/database/postgres/hash.js b/src/database/postgres/hash.js
+index 519a8e6..44bab4c 100644
+--- a/src/database/postgres/hash.js
++++ b/src/database/postgres/hash.js
+@@ -372,4 +372,44 @@ RETURNING ("data"->>$2::TEXT)::NUMERIC v`,
+ 			return Array.isArray(key) ? res.rows.map(r => parseFloat(r.v)) : parseFloat(res.rows[0].v);
+ 		});
+ 	};
++
++	module.incrObjectFieldByBulk = async function (data) {
++		if (!Array.isArray(data) || !data.length) {
++			return;
++		}
++
++		const ops = [];
++		data.forEach((item) => {
++			if (!Array.isArray(item) || !item[0] || !item[1] || typeof item[1] !== 'object') {
++				return;
++			}
++			for (const [field, value] of Object.entries(item[1])) {
++				const parsed = parseInt(value, 10);
++				if (field !== '' && !isNaN(parsed)) {
++					ops.push([item[0], field, parsed]);
++				}
++			}
++		});
++		if (!ops.length) {
++			return;
++		}
++
++		const keys = Array.from(new Set(ops.map(op => op[0])));
++
++		await module.transaction(async (client) => {
++			await helpers.ensureLegacyObjectsType(client, keys, 'hash');
++			for (const [key, field, value] of ops) {
++				// eslint-disable-next-line no-await-in-loop
++				await client.query({
++					name: 'incrObjectFieldByBulk',
++					text: `
++INSERT INTO "legacy_hash" ("_key", "data")
++VALUES ($1::TEXT, jsonb_build_object($2::TEXT, $3::NUMERIC))
++ON CONFLICT ("_key")
++DO UPDATE SET "data" = jsonb_set("legacy_hash"."data", ARRAY[$2::TEXT], to_jsonb(COALESCE(("legacy_hash"."data"->>$2::TEXT)::NUMERIC, 0) + $3::NUMERIC))`,
++					values: [key, field, value],
++				});
++			}
++		});
++	};
+ };
+diff --git a/src/database/redis/hash.js b/src/database/redis/hash.js
+index 1afdccd..121e8f5 100644
+--- a/src/database/redis/hash.js
++++ b/src/database/redis/hash.js
+@@ -219,4 +219,30 @@ module.exports = function (module) {
+ 		cache.del(key);
+ 		return Array.isArray(result) ? result.map(value => parseInt(value, 10)) : parseInt(result, 10);
+ 	};
++
++	module.incrObjectFieldByBulk = async function (data) {
++		if (!Array.isArray(data) || !data.length) {
++			return;
++		}
++
++		const batch = module.client.batch();
++		let hasOps = false;
++		data.forEach((item) => {
++			if (!Array.isArray(item) || !item[0] || !item[1] || typeof item[1] !== 'object') {
++				return;
++			}
++			for (const [field, value] of Object.entries(item[1])) {
++				const parsed = parseInt(value, 10);
++				if (field !== '' && !isNaN(parsed)) {
++					batch.hincrby(item[0], field, parsed);
++					hasOps = true;
++				}
++			}
++		});
++		if (!hasOps) {
++			return;
++		}
++		await helpers.execBatch(batch);
++		cache.del(data.filter(item => Array.isArray(item) && item[0]).map(item => item[0]));
++	};
+ };

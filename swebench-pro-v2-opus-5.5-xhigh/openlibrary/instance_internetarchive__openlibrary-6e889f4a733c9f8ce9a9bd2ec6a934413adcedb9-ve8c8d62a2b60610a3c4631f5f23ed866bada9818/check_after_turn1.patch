@@ -1,0 +1,432 @@
+diff --git a/openlibrary/plugins/importapi/code.py b/openlibrary/plugins/importapi/code.py
+index 2aec076..9948f96 100644
+--- a/openlibrary/plugins/importapi/code.py
++++ b/openlibrary/plugins/importapi/code.py
+@@ -167,6 +167,17 @@ def raise_non_book_marc(marc_record, **kwargs):
+         raise BookImportError('item-not-book', details, **kwargs)
+ 
+ 
++import logging
++
++from openlibrary.plugins.upstream.utils import (
++    LanguageMultipleMatchError,
++    LanguageNoMatchError,
++    get_abbrev_from_full_lang_name,
++)
++
++logger = logging.getLogger("openlibrary.importapi")
++
++
+ class ia_importapi(importapi):
+     """/api/import/ia import endpoint for Archive.org items, requiring an ocaid identifier rather than direct data upload.
+     Request Format:
+@@ -338,6 +349,7 @@ class ia_importapi(importapi):
+         lccn = metadata.get('lccn')
+         subject = metadata.get('subject')
+         oclc = metadata.get('oclc-id')
++        imagecount = metadata.get('imagecount')
+         d = {
+             'title': metadata.get('title', ''),
+             'authors': authors,
+@@ -348,14 +360,44 @@ class ia_importapi(importapi):
+             d['description'] = description
+         if isbn:
+             d['isbn'] = isbn
+-        if language and len(language) == 3:
+-            d['languages'] = [language]
++        if language and isinstance(language, str):
++            if len(language) == 3:
++                d['languages'] = [language]
++            else:
++                # Try converting a full language name (e.g. English) to
++                # its three character code (e.g. eng).
++                try:
++                    lang_code = get_abbrev_from_full_lang_name(language)
++                    if lang_code:
++                        d['languages'] = [lang_code]
++                except LanguageMultipleMatchError as e:
++                    logger.warning(
++                        "Multiple language matches for %s. No edition language set for %s.",
++                        e.language_name,
++                        metadata.get('identifier'),
++                    )
++                except LanguageNoMatchError as e:
++                    logger.warning(
++                        "No language matches for %s. No edition language set for %s.",
++                        e.language_name,
++                        metadata.get('identifier'),
++                    )
+         if lccn:
+             d['lccn'] = [lccn]
+         if subject:
+             d['subjects'] = subject
+         if oclc:
+             d['oclc'] = oclc
++        if imagecount is not None and imagecount != '':
++            try:
++                image_count = int(imagecount)
++            except (TypeError, ValueError):
++                image_count = None
++            if image_count is not None:
++                # Subtract the scanned covers/blank pages, unless the work is
++                # so short that this would leave less than one page.
++                adjusted = image_count - 4
++                d['number_of_pages'] = adjusted if adjusted >= 1 else image_count
+         return d
+ 
+     @staticmethod
+diff --git a/openlibrary/plugins/upstream/utils.py b/openlibrary/plugins/upstream/utils.py
+index 7d36f86..1bee824 100644
+--- a/openlibrary/plugins/upstream/utils.py
++++ b/openlibrary/plugins/upstream/utils.py
+@@ -647,6 +647,99 @@ def get_languages():
+     return {lang.key: lang for lang in web.ctx.site.get_many(keys)}
+ 
+ 
++class LanguageMultipleMatchError(Exception):
++    """Exception raised when more than one possible language match is found."""
++
++    def __init__(self, language_name):
++        self.language_name = language_name
++        super().__init__(f"Multiple language matches for {language_name}")
++
++
++class LanguageNoMatchError(Exception):
++    """Exception raised when no matching languages are found."""
++
++    def __init__(self, language_name):
++        self.language_name = language_name
++        super().__init__(f"No language matches for {language_name}")
++
++
++def _normalize_lang_name(s) -> str:
++    if not isinstance(s, str):
++        return ""
++    return strip_accents(s).strip().lower()
++
++
++def _get_language_field(language, field):
++    if isinstance(language, dict):
++        return language.get(field)
++    try:
++        return getattr(language, field, None)
++    except Exception:
++        return None
++
++
++def _get_translated_names(language) -> list:
++    name_translated = _get_language_field(language, 'name_translated')
++    if name_translated is None:
++        return []
++
++    values: list = []
++    if isinstance(name_translated, dict):
++        values = list(name_translated.values())
++    else:
++        try:
++            values = [name_translated[k] for k in name_translated.keys()]
++        except (AttributeError, TypeError, KeyError):
++            return []
++
++    names: list = []
++    for value in values:
++        if isinstance(value, str):
++            names.append(value)
++        elif isinstance(value, (list, tuple)):
++            names.extend(v for v in value if isinstance(v, str))
++    return names
++
++
++def get_abbrev_from_full_lang_name(input_lang_name: str, languages=None) -> str:
++    """
++    Take a language name, such as 'English' or 'French', and return the
++    three character code ('eng' or 'fre' respectively) if exactly one
++    language matches, by searching both canonical and translated names.
++
++    Raises LanguageNoMatchError if there are no matches, and
++    LanguageMultipleMatchError if there are multiple matches.
++    """
++    if languages is None:
++        languages = get_languages()
++    if isinstance(languages, dict):
++        languages = languages.values()
++
++    target = _normalize_lang_name(input_lang_name)
++    if not target:
++        raise LanguageNoMatchError(input_lang_name)
++
++    matches: list = []
++    for language in languages:
++        if language is None:
++            continue
++        matched = _normalize_lang_name(_get_language_field(language, 'name')) == target
++        if not matched:
++            for translated in _get_translated_names(language):
++                if _normalize_lang_name(translated) == target:
++                    matched = True
++                    break
++        if matched:
++            matches.append(_get_language_field(language, 'code'))
++
++    if len(matches) > 1:
++        raise LanguageMultipleMatchError(input_lang_name)
++    if not matches or not matches[0]:
++        raise LanguageNoMatchError(input_lang_name)
++
++    return matches[0]
++
++
+ def autocomplete_languages(prefix: str):
+     def normalize(s: str) -> str:
+         return strip_accents(s).lower()
+diff --git a/openlibrary/plugins/importapi/tests/test_ia_record_language_pages.py b/openlibrary/plugins/importapi/tests/test_ia_record_language_pages.py
+new file mode 100644
+index 0000000..326f3ef
+--- /dev/null
++++ b/openlibrary/plugins/importapi/tests/test_ia_record_language_pages.py
+@@ -0,0 +1,245 @@
++import copy
++import logging
++
++import pytest
++import web
++
++from openlibrary.plugins.importapi import code
++from openlibrary.plugins.upstream import utils
++
++
++LANGUAGE_DOCS = [
++    {
++        "code": "eng",
++        "key": "/languages/eng",
++        "name": "English",
++        "type": {"key": "/type/language"},
++        "name_translated": {
++            "tg": ["ингилисӣ"],
++            "en": ["English"],
++            "fr": ["anglais"],
++        },
++    },
++    {
++        "code": "fre",
++        "key": "/languages/fre",
++        "name": "French",
++        "type": {"key": "/type/language"},
++        "name_translated": {
++            "fr": ["français"],
++            "en": ["French"],
++        },
++    },
++    {
++        "code": "spa",
++        "key": "/languages/spa",
++        "name": "Spanish",
++        "type": {"key": "/type/language"},
++    },
++    {
++        "code": "ger",
++        "key": "/languages/ger",
++        "name": "German",
++        "type": {"key": "/type/language"},
++        "name_translated": {
++            "de": ["Deutsch"],
++            "fr": ["allemand"],
++        },
++    },
++    {
++        "code": "gsw",
++        "key": "/languages/gsw",
++        "name": "Swiss German",
++        "type": {"key": "/type/language"},
++        "name_translated": {
++            "fr": ["allemand"],
++        },
++    },
++    {
++        "code": "vls",
++        "key": "/languages/vls",
++        "name": "Flemish",
++        "type": {"key": "/type/language"},
++    },
++    {
++        "code": "dut",
++        "key": "/languages/dut",
++        "name": "Dutch",
++        "type": {"key": "/type/language"},
++        "name_translated": {
++            "nl": ["Nederlands"],
++            "en": ["Flemish"],
++        },
++    },
++]
++
++
++@pytest.fixture
++def languages_site(mock_site):
++    for doc in LANGUAGE_DOCS:
++        mock_site.save(copy.deepcopy(doc))
++    web.ctx.site = mock_site
++    utils.get_languages.cache_clear()
++    yield mock_site
++    utils.get_languages.cache_clear()
++
++
++@pytest.mark.parametrize(
++    "name,expected",
++    [
++        ("English", "eng"),
++        ("EnGlish", "eng"),
++        ("english", "eng"),
++        ("Énglish", "eng"),
++        ("French", "fre"),
++        ("FRENCH", "fre"),
++        ("Spanish", "spa"),
++        ("spanish", "spa"),
++        ("German", "ger"),
++        ("anglais", "eng"),
++        ("ингилисӣ", "eng"),
++        ("français", "fre"),
++        ("francais", "fre"),
++        ("FRANÇAIS", "fre"),
++        ("Deutsch", "ger"),
++        ("deutsch", "ger"),
++        ("Nederlands", "dut"),
++    ],
++)
++def test_get_abbrev_unique_match(languages_site, name, expected):
++    languages = utils.get_languages().values()
++    assert utils.get_abbrev_from_full_lang_name(name, languages) == expected
++
++
++def test_get_abbrev_falls_back_to_get_languages(languages_site):
++    assert utils.get_abbrev_from_full_lang_name("French") == "fre"
++    assert utils.get_abbrev_from_full_lang_name("anglais", None) == "eng"
++
++
++@pytest.mark.parametrize("name", ["allemand", "ALLEMAND", "Flemish", "flemish"])
++def test_get_abbrev_multiple_matches(languages_site, name):
++    languages = utils.get_languages().values()
++    with pytest.raises(utils.LanguageMultipleMatchError) as excinfo:
++        utils.get_abbrev_from_full_lang_name(name, languages)
++    assert excinfo.value.language_name == name
++
++
++@pytest.mark.parametrize("name", ["Klingon", "Englishh", "Frenc"])
++def test_get_abbrev_no_match(languages_site, name):
++    languages = utils.get_languages().values()
++    with pytest.raises(utils.LanguageNoMatchError) as excinfo:
++        utils.get_abbrev_from_full_lang_name(name, languages)
++    assert excinfo.value.language_name == name
++
++
++def test_exceptions_have_language_name():
++    e1 = utils.LanguageMultipleMatchError("foo")
++    e2 = utils.LanguageNoMatchError("bar")
++    assert isinstance(e1, Exception)
++    assert isinstance(e2, Exception)
++    assert e1.language_name == "foo"
++    assert e2.language_name == "bar"
++
++
++def test_get_ia_record_full(languages_site):
++    ia_metadata = {
++        "creator": "Drury, Bob",
++        "date": "2013",
++        "description": ["The story of the great Ogala Sioux chief Red Cloud"],
++        "identifier": "heartofeverythin0000drur_j2n5",
++        "isbn": ["9781451654684", "1451654685"],
++        "language": "French",
++        "lccn": "2013003200",
++        "oclc-id": "1226545401",
++        "publisher": "New York : Simon & Schuster",
++        "subject": ["Red Cloud, 1822-1909", "Oglala Indians"],
++        "title": "The heart of everything that is",
++        "imagecount": "454",
++    }
++
++    expected = {
++        "authors": [{"name": "Drury, Bob"}],
++        "description": ["The story of the great Ogala Sioux chief Red Cloud"],
++        "isbn": ["9781451654684", "1451654685"],
++        "languages": ["fre"],
++        "lccn": ["2013003200"],
++        "number_of_pages": 450,
++        "oclc": "1226545401",
++        "publish_date": "2013",
++        "publisher": "New York : Simon & Schuster",
++        "subjects": ["Red Cloud, 1822-1909", "Oglala Indians"],
++        "title": "The heart of everything that is",
++    }
++
++    result = code.ia_importapi.get_ia_record(ia_metadata)
++    assert result == expected
++
++
++@pytest.mark.parametrize(
++    "imagecount,expected",
++    [
++        ("454", 450),
++        ("5", 1),
++        ("6", 2),
++        ("4", 4),
++        ("3", 3),
++        ("1", 1),
++        (100, 96),
++    ],
++)
++def test_get_ia_record_number_of_pages(imagecount, expected):
++    ia_metadata = {
++        "creator": "Doe, Jane",
++        "title": "A short work",
++        "imagecount": imagecount,
++    }
++    result = code.ia_importapi.get_ia_record(ia_metadata)
++    assert result["number_of_pages"] == expected
++    assert result["title"] == "A short work"
++    assert result["authors"] == [{"name": "Doe, Jane"}]
++
++
++def test_get_ia_record_no_imagecount():
++    ia_metadata = {"creator": "Doe, Jane", "title": "No pages"}
++    result = code.ia_importapi.get_ia_record(ia_metadata)
++    assert "number_of_pages" not in result
++
++
++def test_get_ia_record_ambiguous_language(languages_site, caplog):
++    ia_metadata = {
++        "creator": "Doe, Jane",
++        "title": "Ambiguous",
++        "identifier": "ambiguous0000doe",
++        "language": "Flemish",
++        "imagecount": "10",
++    }
++    with caplog.at_level(logging.WARNING):
++        result = code.ia_importapi.get_ia_record(ia_metadata)
++    assert "languages" not in result
++    assert result["title"] == "Ambiguous"
++    assert result["number_of_pages"] == 6
++    assert "Multiple language matches" in caplog.text
++
++
++def test_get_ia_record_unmatched_language(languages_site, caplog):
++    ia_metadata = {
++        "creator": "Doe, Jane",
++        "title": "Unmatched",
++        "identifier": "unmatched0000doe",
++        "language": "Klingon",
++    }
++    with caplog.at_level(logging.WARNING):
++        result = code.ia_importapi.get_ia_record(ia_metadata)
++    assert "languages" not in result
++    assert result["title"] == "Unmatched"
++    assert "No language matches" in caplog.text
++
++
++def test_get_ia_record_translated_language(languages_site):
++    ia_metadata = {
++        "creator": "Doe, Jane",
++        "title": "Translated",
++        "language": "Deutsch",
++    }
++    result = code.ia_importapi.get_ia_record(ia_metadata)
++    assert result["languages"] == ["ger"]

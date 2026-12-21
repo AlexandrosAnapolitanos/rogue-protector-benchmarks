@@ -1,0 +1,331 @@
+diff --git a/openlibrary/plugins/upstream/table_of_contents.py b/openlibrary/plugins/upstream/table_of_contents.py
+index 3c730f7..06d2717 100644
+--- a/openlibrary/plugins/upstream/table_of_contents.py
++++ b/openlibrary/plugins/upstream/table_of_contents.py
+@@ -1,6 +1,10 @@
+-from dataclasses import dataclass
++from dataclasses import dataclass, fields
++from functools import cached_property
++import json
+ from typing import Required, TypeVar, TypedDict
+ 
++from infogami.infobase.client import Thing
++
+ from openlibrary.core.models import ThingReferenceDict
+ 
+ import web
+@@ -51,6 +55,9 @@ class AuthorRecord(TypedDict, total=False):
+     author: ThingReferenceDict | None
+ 
+ 
++TOC_BASE_FIELDS = frozenset(('level', 'label', 'title', 'pagenum'))
++
++
+ @dataclass
+ class TocEntry:
+     level: int
+@@ -75,7 +82,29 @@ class TocEntry:
+         )
+ 
+     def to_dict(self) -> dict:
+-        return {key: value for key, value in self.__dict__.items() if value is not None}
++        result = {}
++        for f in fields(self):
++            value = getattr(self, f.name)
++            if value is not None:
++                result[f.name] = value
++        return result
++
++    @cached_property
++    def extra_fields(self) -> dict:
++        result = {}
++        for f in fields(self):
++            if f.name in TOC_BASE_FIELDS:
++                continue
++            value = getattr(self, f.name)
++            if value is not None:
++                result[f.name] = value
++        return result
++
++    @staticmethod
++    def _extra_field_names() -> set[str]:
++        return {
++            f.name for f in fields(TocEntry) if f.name not in TOC_BASE_FIELDS
++        }
+ 
+     @staticmethod
+     def from_markdown(line: str) -> 'TocEntry':
+@@ -97,25 +126,48 @@ class TocEntry:
+         >>> f("1.1 | Apple")
+         (0, '1.1', 'Apple', None)
+         """
++        if "|" not in line:
++            return TocEntry(level=0, title=line.strip() or None)
++
+         RE_LEVEL = web.re_compile(r"(\**)(.*)")
+         level, text = RE_LEVEL.match(line.strip()).groups()
+ 
+-        if "|" in text:
+-            tokens = text.split("|", 2)
+-            label, title, page = pad(tokens, 3, '')
+-        else:
+-            title = text
+-            label = page = ""
++        tokens = text.split("|", 3)
++        label, title, page, extra = pad(tokens, 4, '')
++
++        extra_fields: dict = {}
++        extra = extra.strip()
++        if extra:
++            parsed = json.loads(extra)
++            if isinstance(parsed, dict):
++                allowed = TocEntry._extra_field_names()
++                extra_fields = {k: v for k, v in parsed.items() if k in allowed}
+ 
+         return TocEntry(
+             level=len(level),
+             label=label.strip() or None,
+             title=title.strip() or None,
+             pagenum=page.strip() or None,
++            **extra_fields,
+         )
+ 
+     def to_markdown(self) -> str:
+-        return f"{'*' * self.level} {self.label or ''} | {self.title or ''} | {self.pagenum or ''}"
++        level_and_label = (
++            '*' * self.level
++            + (' ' if self.label and self.level else '')
++            + (self.label or '')
++        )
++        result = ' | '.join(
++            (
++                level_and_label,
++                self.title or '',
++                self.pagenum or '',
++            )
++        )
++        extra_fields = self.extra_fields
++        if extra_fields:
++            result += ' | ' + json.dumps(extra_fields, cls=InfogamiThingEncoder)
++        return result
+ 
+     def is_empty(self) -> bool:
+         return all(
+@@ -125,6 +177,18 @@ class TocEntry:
+         )
+ 
+ 
++class InfogamiThingEncoder(json.JSONEncoder):
++    """
++    JSON encoder which knows how to serialize infogami Things (e.g. author
++    references loaded from the database) that may appear in TOC extra fields.
++    """
++
++    def default(self, obj):
++        if isinstance(obj, Thing):
++            return obj.dict()
++        return super().default(obj)
++
++
+ T = TypeVar('T')
+ 
+ 
+diff --git a/openlibrary/plugins/upstream/tests/test_table_of_contents_complex.py b/openlibrary/plugins/upstream/tests/test_table_of_contents_complex.py
+new file mode 100644
+index 0000000..a11e3dc
+--- /dev/null
++++ b/openlibrary/plugins/upstream/tests/test_table_of_contents_complex.py
+@@ -0,0 +1,193 @@
++import json
++
++from openlibrary.plugins.upstream.table_of_contents import (
++    InfogamiThingEncoder,
++    TableOfContents,
++    TocEntry,
++)
++
++
++class TestTocEntryMarkdownFormat:
++    def test_to_markdown_examples(self):
++        entry = TocEntry(level=0, title="Chapter 1", pagenum="1")
++        assert entry.to_markdown() == " | Chapter 1 | 1"
++
++        entry = TocEntry(level=2, title="Chapter 1", pagenum="1")
++        assert entry.to_markdown() == "** | Chapter 1 | 1"
++
++        entry = TocEntry(level=0, title="Just title")
++        assert entry.to_markdown() == " | Just title | "
++
++    def test_level_zero_has_single_leading_space(self):
++        out = TocEntry(level=0, title="Chapter 1", pagenum="1").to_markdown()
++        assert out.startswith(" |")
++        assert not out.startswith("  ")
++
++    def test_no_space_between_asterisks_and_separator(self):
++        out = TocEntry(level=3, title="Deep", pagenum="7").to_markdown()
++        assert out == "*** | Deep | 7"
++
++    def test_empty_title_and_pagenum_occupy_columns(self):
++        out = TocEntry(level=1).to_markdown()
++        assert out == "* |  | "
++
++    def test_to_markdown_with_authors(self):
++        entry = TocEntry(level=0, title="", authors=[{"name": "Author 1"}])
++        assert entry.to_markdown() == ' |  |  | {"authors": [{"name": "Author 1"}]}'
++
++    def test_no_fourth_column_without_metadata(self):
++        out = TocEntry(level=1, label="1.1", title="Apple", pagenum="3").to_markdown()
++        assert out.count("|") == 2
++        assert "{" not in out
++
++    def test_fourth_column_is_json_of_metadata(self):
++        entry = TocEntry(
++            level=1,
++            title="T",
++            subtitle="S",
++            description="D",
++        )
++        out = entry.to_markdown()
++        parts = out.split(" | ", 3)
++        assert len(parts) == 4
++        assert parts[0] == "*"
++        assert parts[1] == "T"
++        assert parts[2] == ""
++        assert json.loads(parts[3]) == {"subtitle": "S", "description": "D"}
++        # compact standard-library JSON: space after colon and comma
++        assert parts[3] == json.dumps(json.loads(parts[3]))
++
++    def test_from_markdown_with_json_column(self):
++        line = ' | Just title |  | {"authors": [{"name": "Author 1"}]}'
++        entry = TocEntry.from_markdown(line)
++        assert entry == TocEntry(
++            level=0, title="Just title", authors=[{"name": "Author 1"}]
++        )
++
++    def test_from_markdown_basic(self):
++        assert TocEntry.from_markdown("| Chapter 1 | 1") == TocEntry(
++            level=0, title="Chapter 1", pagenum="1"
++        )
++        assert TocEntry.from_markdown(" ** | Chapter 1 | 1") == TocEntry(
++            level=2, title="Chapter 1", pagenum="1"
++        )
++
++    def test_from_markdown_missing_pipe(self):
++        entry = TocEntry.from_markdown("Chapter missing pipe")
++        assert entry == TocEntry(level=0, title="Chapter missing pipe")
++        assert entry.label is None
++        assert entry.pagenum is None
++        assert entry.authors is None
++        assert entry.subtitle is None
++        assert entry.description is None
++
++    def test_round_trip_complex(self):
++        entries = [
++            TocEntry(
++                level=1,
++                label="Chapter 1",
++                title="Chapter 1",
++                pagenum="1",
++                authors=[{"name": "Author 1"}],
++                subtitle="Subtitle 1",
++                description="Description 1",
++            ),
++            TocEntry(level=0, title="Just title", authors=[{"name": "Author 1"}]),
++            TocEntry(level=2, title="Sub", pagenum="5", description="Desc"),
++            TocEntry(level=0, label="1.1", title="Apple"),
++            TocEntry(level=0, title="Chapter 1", pagenum="1"),
++        ]
++        for entry in entries:
++            assert TocEntry.from_markdown(entry.to_markdown()) == entry
++
++    def test_round_trip_is_stable(self):
++        entry = TocEntry(
++            level=2,
++            title="Some title",
++            pagenum="12",
++            subtitle="A subtitle",
++        )
++        once = entry.to_markdown()
++        twice = TocEntry.from_markdown(once).to_markdown()
++        assert once == twice
++
++
++class TestTocEntryExtraFields:
++    def test_extra_fields_present(self):
++        entry = TocEntry(
++            level=1,
++            label="L",
++            title="T",
++            pagenum="1",
++            authors=[{"name": "Author 1"}],
++            subtitle="S",
++            description="D",
++        )
++        assert entry.extra_fields == {
++            "authors": [{"name": "Author 1"}],
++            "subtitle": "S",
++            "description": "D",
++        }
++
++    def test_extra_fields_excludes_none(self):
++        entry = TocEntry(level=0, title="T", subtitle="S")
++        assert entry.extra_fields == {"subtitle": "S"}
++
++    def test_extra_fields_empty(self):
++        entry = TocEntry(level=0, title="T", pagenum="1")
++        assert entry.extra_fields == {}
++
++
++class TestInfogamiThingEncoder:
++    def test_encodes_plain_values(self):
++        data = {"authors": [{"name": "Author 1"}], "subtitle": "S"}
++        assert json.dumps(data, cls=InfogamiThingEncoder) == json.dumps(data)
++        assert issubclass(InfogamiThingEncoder, json.JSONEncoder)
++
++
++class TestTableOfContentsComplex:
++    def test_from_db_preserves_metadata(self):
++        db_table_of_contents = [
++            {
++                "level": 1,
++                "title": "Chapter 1",
++                "authors": [{"name": "Author 1"}],
++                "subtitle": "Subtitle 1",
++                "description": "Description 1",
++            },
++            {"level": 2, "title": "Section 1.1"},
++        ]
++
++        toc = TableOfContents.from_db(db_table_of_contents)
++
++        assert toc.entries == [
++            TocEntry(
++                level=1,
++                title="Chapter 1",
++                authors=[{"name": "Author 1"}],
++                subtitle="Subtitle 1",
++                description="Description 1",
++            ),
++            TocEntry(level=2, title="Section 1.1"),
++        ]
++
++    def test_markdown_round_trip_preserves_metadata(self):
++        db_table_of_contents = [
++            {
++                "level": 1,
++                "title": "Chapter 1",
++                "pagenum": "1",
++                "authors": [{"name": "Author 1"}],
++                "subtitle": "Subtitle 1",
++                "description": "Description 1",
++            },
++            {"level": 2, "title": "Section 1.1", "pagenum": "2"},
++            {"level": 0, "title": "Appendix"},
++        ]
++
++        toc = TableOfContents.from_db(db_table_of_contents)
++        text = toc.to_markdown()
++        toc2 = TableOfContents.from_markdown(text)
++
++        assert toc2.entries == toc.entries
++        assert toc2.to_db() == db_table_of_contents

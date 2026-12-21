@@ -1,0 +1,1188 @@
+diff --git a/openlibrary/catalog/marc/marc_base.py b/openlibrary/catalog/marc/marc_base.py
+index 55ddc12..211025a 100644
+--- a/openlibrary/catalog/marc/marc_base.py
++++ b/openlibrary/catalog/marc/marc_base.py
+@@ -1,4 +1,7 @@
++from __future__ import annotations
++
+ import re
++from collections.abc import Iterator
+ 
+ re_isbn = re.compile(r'([^ ()]+[\dX])(?: \((?:v\. (\d+)(?: : )?)?(.*)\))?')
+ # handle ISBN like: 1402563884c$26.95
+@@ -18,6 +21,71 @@ class NoTitle(MarcException):
+     pass
+ 
+ 
++class MarcFieldBase:
++    """
++    Common interface for a single MARC data field.
++
++    Shared by the MARC binary (BinaryDataField) and MARCXML (DataField)
++    implementations, so the same parsing code can consume fields from
++    either kind of record without special-casing it.
++
++    Subclasses must implement ind1(), ind2() and get_all_subfields().
++    """
++
++    rec: MarcBase | None
++
++    def ind1(self) -> str:
++        raise NotImplementedError
++
++    def ind2(self) -> str:
++        raise NotImplementedError
++
++    def remove_brackets(self) -> None:
++        """
++        Remove initial and final square brackets from the field content.
++        No-op unless implemented by a subclass.
++        """
++
++    def get_all_subfields(self) -> Iterator[tuple[str, str]]:
++        """
++        Yields every (code, value) subfield pair of the field, in order.
++        """
++        raise NotImplementedError
++
++    def get_subfields(self, want: str) -> Iterator[tuple[str, str]]:
++        """
++        Yields the (code, value) subfield pairs whose code is in want.
++        """
++        wanted = set(want)
++        for k, v in self.get_all_subfields():
++            if k in wanted:
++                yield k, v
++
++    def get_subfield_values(self, want: str) -> list[str]:
++        """
++        Returns the stripped values of the subfields whose code is in want.
++        """
++        return [v.strip() for _, v in self.get_subfields(want) if v]
++
++    def get_contents(self, want: str) -> dict[str, list[str]]:
++        """
++        Returns the subfields whose code is in want, grouped by code.
++        """
++        contents: dict[str, list[str]] = {}
++        for k, v in self.get_subfields(want):
++            if v:
++                contents.setdefault(k, []).append(v)
++        return contents
++
++    def get_lower_subfield_values(self) -> Iterator[str]:
++        """
++        Yields the values of all subfields whose code is a lowercase letter.
++        """
++        for k, v in self.get_all_subfields():
++            if k.islower():
++                yield v
++
++
+ class MarcBase:
+     def read_isbn(self, f):
+         found = []
+@@ -30,11 +98,65 @@ class MarcBase:
+             found.append(m.group(1))
+         return found
+ 
++    def read_fields(self, want=None):
++        """
++        :param want list | None: list of str, 3 digit MARC field ids, or None for all fields
++        :return: Iterator of (tag, value) tuples, value being a str for
++                 control fields, and a MarcFieldBase for data fields.
++        """
++        raise NotImplementedError
++
+     def build_fields(self, want):
++        """
++        Deprecated: get_fields() now reads fields directly from the record.
++        Retained for backwards compatibility.
++        """
+         self.fields = {}
+         want = set(want)
+         for tag, line in self.read_fields(want):
+             self.fields.setdefault(tag, []).append(line)
+ 
+-    def get_fields(self, tag):
+-        return [self.decode_field(i) for i in self.fields.get(tag, [])]
++    def get_fields(self, tag: str) -> list:
++        """
++        Returns the record's field objects for the requested tag.
++        """
++        return [v for _, v in self.read_fields([tag])]
++
++    def get_control(self, tag: str) -> str | None:
++        """
++        Returns the value of the first matching control field as a string.
++
++        Control fields are non-repeatable, but some records carry duplicate
++        008s. In that case a 40 character value is preferred, and of the
++        candidates, the one with the fewest whitespace characters is returned.
++        """
++        values = [v for _, v in self.read_fields([tag]) if isinstance(v, str)]
++        if not values:
++            return None
++        if tag == '008' and len(values) > 1:
++            candidates = [v for v in values if len(v) == 40] or values
++            return min(candidates, key=lambda v: sum(1 for c in v if c.isspace()))
++        return values[0]
++
++    def get_linkage(self, original: str, link: str) -> MarcFieldBase | None:
++        """
++        Finds the alternate script 880 field linked to an original field.
++
++        :param original str: The original field tag, e.g. '245'
++        :param link str: The original field's $6 linkage, e.g. '880-01'.
++            A bare '880' (no occurrence number) matches the first 880 field
++            naming `original` as its source, e.g. an unlinked '260-00' field.
++        :return: the linked alternate script (880) field, or None
++        """
++        occurrence = ''
++        link = link.strip()
++        if '-' in link:
++            occurrence = link.split('-', 1)[1].split('/', 1)[0].strip()
++        target = f'{original}-{occurrence}'
++        for _, f in self.read_fields(['880']):
++            if isinstance(f, str):
++                continue
++            linkage = f.get_subfield_values('6')
++            if linkage and linkage[0].startswith(target):
++                return f
++        return None
+diff --git a/openlibrary/catalog/marc/marc_binary.py b/openlibrary/catalog/marc/marc_binary.py
+index 6b7764f..1c21057 100644
+--- a/openlibrary/catalog/marc/marc_binary.py
++++ b/openlibrary/catalog/marc/marc_binary.py
+@@ -2,7 +2,12 @@ from pymarc import MARC8ToUnicode
+ from unicodedata import normalize
+ 
+ from openlibrary.catalog.marc import mnemonics
+-from openlibrary.catalog.marc.marc_base import MarcBase, MarcException, BadMARC
++from openlibrary.catalog.marc.marc_base import (
++    MarcBase,
++    MarcFieldBase,
++    MarcException,
++    BadMARC,
++)
+ 
+ 
+ marc8 = MARC8ToUnicode(quiet=True)
+@@ -38,7 +43,7 @@ def handle_wrapped_lines(_iter):
+     assert not cur_lines
+ 
+ 
+-class BinaryDataField:
++class BinaryDataField(MarcFieldBase):
+     def __init__(self, rec, line):
+         """
+         :param rec MarcBinary:
+@@ -62,10 +67,16 @@ class BinaryDataField:
+         return normalize('NFC', data.decode('utf8'))
+ 
+     def ind1(self):
+-        return self.line[0]
++        """
++        :rtype: str
++        """
++        return chr(self.line[0])
+ 
+     def ind2(self):
+-        return self.line[1]
++        """
++        :rtype: str
++        """
++        return chr(self.line[1])
+ 
+     def remove_brackets(self):
+         # TODO: remove this from MARCBinary,
+@@ -90,30 +101,12 @@ class BinaryDataField:
+             if i and code in want:
+                 yield code, self.translate(i[1:])
+ 
+-    def get_contents(self, want):
+-        contents = {}
+-        for k, v in self.get_subfields(want):
+-            if v:
+-                contents.setdefault(k, []).append(v)
+-        return contents
+-
+-    def get_subfield_values(self, want):
+-        """
+-        :rtype: list[str]
+-        """
+-        return [v for k, v in self.get_subfields(want)]
+-
+     def get_all_subfields(self):
+         for i in self.line[3:-1].split(b'\x1f'):
+             if i:
+                 j = self.translate(i)
+                 yield j[0], j[1:]
+ 
+-    def get_lower_subfield_values(self):
+-        for k, v in self.get_all_subfields():
+-            if k.islower():
+-                yield v
+-
+ 
+ class MarcBinary(MarcBase):
+     def __init__(self, data):
+diff --git a/openlibrary/catalog/marc/marc_xml.py b/openlibrary/catalog/marc/marc_xml.py
+index 2f72775..24091a3 100644
+--- a/openlibrary/catalog/marc/marc_xml.py
++++ b/openlibrary/catalog/marc/marc_xml.py
+@@ -1,7 +1,7 @@
+ from lxml import etree
+ from unicodedata import normalize
+ 
+-from openlibrary.catalog.marc.marc_base import MarcBase, MarcException
++from openlibrary.catalog.marc.marc_base import MarcBase, MarcFieldBase, MarcException
+ 
+ data_tag = '{http://www.loc.gov/MARC21/slim}datafield'
+ control_tag = '{http://www.loc.gov/MARC21/slim}controlfield'
+@@ -33,9 +33,14 @@ def get_text(e):
+     return norm(e.text) if e.text else ''
+ 
+ 
+-class DataField:
+-    def __init__(self, element):
++class DataField(MarcFieldBase):
++    def __init__(self, rec, element):
++        """
++        :param rec MarcXml | None: The record this field belongs to, if any
++        :param element etree._Element: A MARCXML datafield element
++        """
+         assert element.tag == data_tag
++        self.rec = rec
+         self.element = element
+ 
+     def remove_brackets(self):
+@@ -64,32 +69,10 @@ class DataField:
+                 raise BadSubtag
+             yield k, i
+ 
+-    def get_lower_subfield_values(self):
+-        for k, v in self.read_subfields():
+-            if k.islower():
+-                yield get_text(v)
+-
+     def get_all_subfields(self):
+         for k, v in self.read_subfields():
+             yield k, get_text(v)
+ 
+-    def get_subfields(self, want):
+-        want = set(want)
+-        for k, v in self.read_subfields():
+-            if k not in want:
+-                continue
+-            yield k, get_text(v)
+-
+-    def get_subfield_values(self, want):
+-        return [v for k, v in self.get_subfields(want)]
+-
+-    def get_contents(self, want):
+-        contents = {}
+-        for k, v in self.get_subfields(want):
+-            if v:
+-                contents.setdefault(k, []).append(v)
+-        return contents
+-
+ 
+ class MarcXml(MarcBase):
+     def __init__(self, record):
+@@ -114,8 +97,12 @@ class MarcXml(MarcBase):
+                 raise BlankTag
+             yield i.attrib['tag'], i
+ 
+-    def read_fields(self, want):
+-        want = set(want)
++    def read_fields(self, want=None):
++        """
++        :param want list | None: list of str, 3 digit MARC field ids, or None for all fields
++        :return: Generator of (tag (str), field (str if control field, otherwise DataField))
++        """
++        want = set(want) if want is not None else None
+ 
+         # http://www.archive.org/download/abridgedacademy00levegoog/abridgedacademy00levegoog_marc.xml
+ 
+@@ -134,12 +121,15 @@ class MarcXml(MarcBase):
+                 if tag[0] != '9' and non_digit:
+                     raise BadSubtag
+ 
+-            if i.attrib['tag'] not in want:
++            if want is not None and tag not in want:
+                 continue
+-            yield i.attrib['tag'], i
++            yield tag, self.decode_field(i)
+ 
+     def decode_field(self, field):
++        # Fields yielded by read_fields() are already decoded
++        if isinstance(field, (MarcFieldBase, str)):
++            return field
+         if field.tag == control_tag:
+             return get_text(field)
+         if field.tag == data_tag:
+-            return DataField(field)
++            return DataField(self, field)
+diff --git a/openlibrary/catalog/marc/parse.py b/openlibrary/catalog/marc/parse.py
+index 8d64c47..2b74a95 100644
+--- a/openlibrary/catalog/marc/parse.py
++++ b/openlibrary/catalog/marc/parse.py
+@@ -219,38 +219,78 @@ def read_work_titles(rec):
+     return remove_duplicates(found)
+ 
+ 
+-def read_title(rec):
++def title_from_list(title_parts, delim=' '):
++    """
++    Joins title parts with delim after stripping typical trailing
++    cataloging punctuation from each part.
++
++    :param list[str] title_parts:
++    :param str delim:
++    :rtype: str
++    """
+     # For cataloging punctuation complexities, see https://www.oclc.org/bibformats/en/onlinecataloging.html#punctuation
+     STRIP_CHARS = r' /,;:='  # Typical trailing punctuation for 245 subfields in ISBD cataloging standards
+-    fields = rec.get_fields('245') or rec.get_fields('740')
++    return delim.join(remove_trailing_dot(s.strip(STRIP_CHARS)) for s in title_parts)
++
++
++def read_title(rec):
++    tag = '245'
++    fields = rec.get_fields(tag)
++    if not fields:
++        tag = '740'
++        fields = rec.get_fields(tag)
+     if not fields:
+         raise NoTitle('No Title found in either 245 or 740 fields.')
+     # example MARC record with multiple titles:
+     # https://openlibrary.org/show-marc/marc_western_washington_univ/wwu_bibs.mrc_revrev.mrc:299505697:862
+-    contents = fields[0].get_contents(['a', 'b', 'c', 'h', 'n', 'p', 's'])
+-    bnps = [i for i in fields[0].get_subfield_values(['b', 'n', 'p', 's']) if i]
++    field = fields[0]
++    contents = field.get_contents('ach')
++    linkages = field.get_contents('6')
++    bnps = [i for i in field.get_subfield_values('bnps') if i]
++    alternate = None
++    if '6' in linkages:
++        alternate = rec.get_linkage(tag, linkages['6'][0])
+     ret = {}
+     title = None
+     # MARC record with 245a missing:
+     # https://openlibrary.org/show-marc/marc_western_washington_univ/wwu_bibs.mrc_revrev.mrc:516779055:1304
+     if 'a' in contents:
+-        title = ' '.join(x.strip(STRIP_CHARS) for x in contents['a'])
++        title = title_from_list(contents['a'])
+     elif bnps:
+-        title = bnps.pop(0).strip(STRIP_CHARS)
++        title = title_from_list([bnps.pop(0)])
+     # talis_openlibrary_contribution/talis-openlibrary-contribution.mrc:183427199:255
+-    if title in ('See.', 'See also.'):
++    if title in ('See', 'See also', 'See.', 'See also.'):
+         raise SeeAlsoAsTitle('Title is: %s' % title)
+     # talis_openlibrary_contribution/talis-openlibrary-contribution.mrc:5654086:483
+-    if title is None:
+-        subfields = list(fields[0].get_all_subfields())
+-        title = ' '.join(v for k, v in subfields)
++    if not title:
++        subfields = [v for k, v in field.get_all_subfields() if k != '6']
++        title = remove_trailing_dot(' '.join(subfields))
+         if not title:  # ia:scrapbooksofmoun03tupp
+             raise NoTitle('No title found from joining subfields.')
+-    ret['title'] = remove_trailing_dot(title)
++
++    # Original script title from a linked 880 alternate script field
++    alt_title = ''
++    if alternate:
++        alt_title = title_from_list(alternate.get_subfield_values('a'))
++    if alt_title:
++        ret['title'] = alt_title
++        # keep the Latin script title as an alternate title
++        ret['other_titles'] = [title]
++    else:
++        ret['title'] = title
++
++    # Subtitle
++    subtitle = None
+     if bnps:
+-        ret['subtitle'] = ' : '.join(
+-            remove_trailing_dot(x.strip(STRIP_CHARS)) for x in bnps
+-        )
++        subtitle = title_from_list(bnps, delim=' : ')
++    elif alternate:
++        alt_bnps = alternate.get_subfield_values('bnps')
++        if alt_bnps:
++            subtitle = title_from_list(alt_bnps, delim=' : ')
++    # Discard subtitles which consist entirely of a bracketed cataloging note
++    if subtitle is not None and not re_bracket_field.match(subtitle):
++        ret['subtitle'] = subtitle
++
+     if 'c' in contents:
+         ret['by_statement'] = remove_trailing_dot(' '.join(contents['c']))
+     if 'h' in contents:
+@@ -337,16 +377,29 @@ def read_pub_date(rec):
+ 
+ 
+ def read_publisher(rec):
++    def publisher_name(s):
++        name = s.strip(" /,;:")
++        # '[s.n.]' (sine nomine) is the standard abbreviation for an unknown
++        # publisher; make sure its brackets survive punctuation removal.
++        if name.strip('[]').lower() == 's.n.':
++            name = '[s.n.]'
++        return name
++
+     fields = rec.get_fields('260') or rec.get_fields('264')[:1]
++    if not fields:
++        # No Latin script publication field; use an alternate script
++        # 880 field naming 260 as its source, if present.
++        alternate = rec.get_linkage('260', '880')
++        fields = [alternate] if alternate else []
+     if not fields:
+         return
+     publisher = []
+     publish_places = []
+     for f in fields:
+         f.remove_brackets()
+-        contents = f.get_contents(['a', 'b'])
++        contents = f.get_contents('ab')
+         if 'b' in contents:
+-            publisher += [x.strip(" /,;:") for x in contents['b']]
++            publisher += [publisher_name(x) for x in contents['b']]
+         if 'a' in contents:
+             publish_places += [x.strip(" /.,;:") for x in contents['a'] if x]
+     edition = {}
+@@ -357,20 +410,44 @@ def read_publisher(rec):
+     return edition
+ 
+ 
+-def read_author_person(f):
+-    f.remove_brackets()
++def name_from_list(name_parts):
++    """
++    Joins author name parts into a single name, removing cataloging
++    suffixes such as '[from old catalog]', surrounding brackets and
++    trailing punctuation from each part.
++
++    :param list[str] name_parts:
++    :rtype: str
++    """
++    STRIP_CHARS = r' /,;:[]'
++    cleaned = (
++        strip_foc(part.strip(' /,;:')).strip(STRIP_CHARS) for part in name_parts
++    )
++    return remove_trailing_dot(' '.join(part for part in cleaned if part))
++
++
++def read_author_person(field, tag='100'):
++    """
++    Reads an author from a MARC 100 Main Entry - Personal Name,
++    700 Added Entry - Personal Name, or 720 Added Entry - Uncontrolled Name
++    field, and returns an author import dict.
++
++    :param field: MARC data field
++    :param str tag: The field's tag, used to find linked 880 alternate scripts
++    :rtype: dict | None
++    """
++    field.remove_brackets()
+     author = {}
+-    contents = f.get_contents(['a', 'b', 'c', 'd', 'e'])
++    contents = field.get_contents('abcde6')
+     if 'a' not in contents and 'c' not in contents:
+-        return  # should at least be a name or title
+-    name = [v.strip(' /,;:') for v in f.get_subfield_values(['a', 'b', 'c'])]
++        return None  # should at least be a name or title
+     if 'd' in contents:
+         author = pick_first_date(strip_foc(d).strip(',') for d in contents['d'])
+         if 'death_date' in author and author['death_date']:
+             death_date = author['death_date']
+             if re_number_dot.search(death_date):
+                 author['death_date'] = death_date[:-1]
+-    author['name'] = ' '.join(name)
++    author['name'] = name_from_list(field.get_subfield_values('abc'))
+     author['entity_type'] = 'person'
+     subfields = [
+         ('a', 'personal_name'),
+@@ -380,14 +457,18 @@ def read_author_person(f):
+     ]
+     for subfield, field_name in subfields:
+         if subfield in contents:
+-            author[field_name] = remove_trailing_dot(
+-                ' '.join([x.strip(' /,;:') for x in contents[subfield]])
+-            )
++            author[field_name] = name_from_list(contents[subfield])
+     if 'q' in contents:
+         author['fuller_name'] = ' '.join(contents['q'])
+-    for f in 'name', 'personal_name':
+-        if f in author:
+-            author[f] = remove_trailing_dot(strip_foc(author[f]))
++    if '6' in contents:
++        # alternate script name may exist in a linked 880 field
++        rec = getattr(field, 'rec', None)
++        if rec is not None:
++            link = rec.get_linkage(tag, contents['6'][0])
++            if link:
++                alt_name = link.get_subfield_values('a')
++                if alt_name:
++                    author['alternate_names'] = [name_from_list(alt_name)]
+     return author
+ 
+ 
+@@ -482,13 +563,10 @@ def read_series(rec):
+ 
+ def read_notes(rec):
+     found = []
+-    for tag in range(500, 595):
++    for tag in range(500, 590):
+         if tag in (505, 520):
+             continue
+-        fields = rec.get_fields(str(tag))
+-        if not fields:
+-            continue
+-        for f in fields:
++        for f in rec.get_fields(str(tag)) or []:
+             found.append(' '.join(f.get_lower_subfield_values()).strip())
+     if found:
+         return '\n\n'.join(found)
+@@ -568,35 +646,29 @@ def read_contributions(rec):
+ 
+     if not skip_authors:
+         for tag, f in rec.read_fields(['700', '710', '711', '720']):
+-            f = rec.decode_field(f)
+             if tag in ('700', '720'):
+                 if 'authors' not in ret or last_name_in_245c(rec, f):
+-                    ret.setdefault('authors', []).append(read_author_person(f))
++                    ret.setdefault('authors', []).append(
++                        read_author_person(f, tag=tag)
++                    )
+                     skip_authors.add(tuple(f.get_subfields(want[tag])))
+                 continue
+             elif 'authors' in ret:
+                 break
+             if tag == '710':
+-                name = [v.strip(' /,;:') for v in f.get_subfield_values(want[tag])]
+-                ret['authors'] = [
+-                    {'entity_type': 'org', 'name': remove_trailing_dot(' '.join(name))}
+-                ]
++                name = name_from_list(f.get_subfield_values(want[tag]))
++                ret['authors'] = [{'entity_type': 'org', 'name': name}]
+                 skip_authors.add(tuple(f.get_subfields(want[tag])))
+                 break
+             if tag == '711':
+-                name = [v.strip(' /,;:') for v in f.get_subfield_values(want[tag])]
+-                ret['authors'] = [
+-                    {
+-                        'entity_type': 'event',
+-                        'name': remove_trailing_dot(' '.join(name)),
+-                    }
+-                ]
++                name = name_from_list(f.get_subfield_values(want[tag]))
++                ret['authors'] = [{'entity_type': 'event', 'name': name}]
+                 skip_authors.add(tuple(f.get_subfields(want[tag])))
+                 break
+ 
+     for tag, f in rec.read_fields(['700', '710', '711', '720']):
+         sub = want[tag]
+-        cur = tuple(rec.decode_field(f).get_subfields(sub))
++        cur = tuple(f.get_subfields(sub))
+         if tuple(cur) in skip_authors:
+             continue
+         name = remove_trailing_dot(' '.join(strip_foc(i[1]) for i in cur).strip(','))
+@@ -651,6 +723,61 @@ def update_edition(rec, edition, func, field):
+         edition[field] = v
+ 
+ 
++# The following readers supersede any earlier definitions in this module.
++def read_authors(rec):
++    """
++    Reads authors from the MARC 100 (person), 110 (organization)
++    and 111 (event) main entry fields.
++
++    :param (MarcBinary | MarcXml) rec:
++    :rtype: list[dict] | None
++    """
++    fields_100 = rec.get_fields('100') or []
++    fields_110 = rec.get_fields('110') or []
++    fields_111 = rec.get_fields('111') or []
++    if not (fields_100 or fields_110 or fields_111):
++        return None
++    # talis_openlibrary_contribution/talis-openlibrary-contribution.mrc:11601515:773 has two authors:
++    # 100 1  $aDowling, James Walter Frederick.
++    # 111 2  $aConference on Civil Engineering Problems Overseas.
++    found = [a for a in (read_author_person(f, tag='100') for f in fields_100) if a]
++    for f in fields_110:
++        name = name_from_list(f.get_subfield_values('ab'))
++        found.append({'entity_type': 'org', 'name': name})
++    for f in fields_111:
++        name = name_from_list(f.get_subfield_values('acdn'))
++        found.append({'entity_type': 'event', 'name': name})
++    return found or None
++
++
++def read_series(rec):
++    """
++    Reads series statements from 440, 490 and 830 fields.
++    Trailing punctuation is removed from every subfield value used,
++    and duplicate series are removed, preserving the original order.
++
++    :param (MarcBinary | MarcXml) rec:
++    :rtype: list[str]
++    """
++    found = []
++    for tag in ('440', '490', '830'):
++        for f in rec.get_fields(tag) or []:
++            this = []
++            for v in f.get_subfield_values('av'):
++                v = v.rstrip('.,; ')
++                if v:
++                    this.append(v)
++            if this:
++                found.append(' -- '.join(this))
++    seen = set()
++    series = []
++    for s in found:
++        if s not in seen:
++            seen.add(s)
++            series.append(s)
++    return series
++
++
+ def read_edition(rec):
+     """
+     Converts MARC record object into a dict representation of an edition
+@@ -661,20 +788,12 @@ def read_edition(rec):
+     :return: Edition representation
+     """
+     handle_missing_008 = True
+-    rec.build_fields(FIELDS_WANTED)
+     edition = {}
+-    tag_008 = rec.get_fields('008')
+-    if len(tag_008) == 0:
+-        if not handle_missing_008:
+-            raise BadMARC("single '008' field required")
+-    if len(tag_008) > 1:
+-        len_40 = [f for f in tag_008 if len(f) == 40]
+-        if len_40:
+-            tag_008 = len_40
+-        tag_008 = [min(tag_008, key=lambda f: f.count(' '))]
+-    if len(tag_008) == 1:
+-        # assert len(tag_008[0]) == 40
+-        f = re_bad_char.sub(' ', tag_008[0])
++    tag_008 = rec.get_control('008')
++    if tag_008 is None and not handle_missing_008:
++        raise BadMARC("single '008' field required")
++    if tag_008 is not None:
++        f = re_bad_char.sub(' ', tag_008)
+         if not f:
+             raise BadMARC("'008' field must not be blank")
+         publish_date = f[7:11]
+@@ -716,7 +835,7 @@ def read_edition(rec):
+     edition.update(subjects_for_work(rec))
+ 
+     try:
+-        edition.update(read_title(rec))
++        title_data = read_title(rec)
+     except NoTitle:
+         if 'work_titles' in edition:
+             assert len(edition['work_titles']) == 1
+@@ -724,6 +843,15 @@ def read_edition(rec):
+             del edition['work_titles']
+         else:
+             raise
++    else:
++        # Latin script titles displaced by linked 880 original script titles
++        # are combined with, not replaced by, other alternate titles (246/730/740)
++        alternate_titles = title_data.pop('other_titles', [])
++        edition.update(title_data)
++        if alternate_titles:
++            edition['other_titles'] = alternate_titles + edition.get(
++                'other_titles', []
++            )
+ 
+     for func in (read_publisher, read_isbn, read_pagination):
+         v = func(rec)
+diff --git a/openlibrary/catalog/marc/tests/test_marc_880.py b/openlibrary/catalog/marc/tests/test_marc_880.py
+new file mode 100644
+index 0000000..000aefa
+--- /dev/null
++++ b/openlibrary/catalog/marc/tests/test_marc_880.py
+@@ -0,0 +1,478 @@
++import os
++from xml.sax.saxutils import escape
++
++from lxml import etree
++
++from openlibrary.catalog.marc.marc_base import MarcFieldBase
++from openlibrary.catalog.marc.marc_binary import BinaryDataField, MarcBinary
++from openlibrary.catalog.marc.marc_xml import DataField, MarcXml
++from openlibrary.catalog.marc.parse import (
++    name_from_list,
++    read_author_person,
++    read_edition,
++    read_title,
++    title_from_list,
++)
++
++NS = 'http://www.loc.gov/MARC21/slim'
++bin_data = '%s/test_data/bin_input/' % os.path.dirname(__file__)
++
++# 40 character 008 with no trailing whitespace: 1915, mau, eng
++DEFAULT_008 = '821207s1915    mau' + ' ' * 17 + 'eng d'
++
++
++def df(tag, subfields, ind1=' ', ind2=' '):
++    subs = ''.join(
++        f'<subfield code="{code}">{escape(value)}</subfield>'
++        for code, value in subfields
++    )
++    return f'<datafield tag="{tag}" ind1="{ind1}" ind2="{ind2}">{subs}</datafield>'
++
++
++def cf(tag, value):
++    return f'<controlfield tag="{tag}">{escape(value)}</controlfield>'
++
++
++def make_record(*fields, controls=None):
++    if controls is None:
++        controls = [cf('008', DEFAULT_008)]
++    body = ''.join(controls) + ''.join(fields)
++    xml = (
++        f'<record xmlns="{NS}">'
++        '<leader>00000nam a2200000 a 4500</leader>'
++        f'{body}</record>'
++    )
++    return MarcXml(etree.fromstring(xml))
++
++
++def standalone_field(tag, subfields, ind1=' ', ind2=' '):
++    xml = df(tag, subfields, ind1, ind2).replace(
++        '<datafield ', f'<datafield xmlns="{NS}" ', 1
++    )
++    return DataField(None, etree.fromstring(xml))
++
++
++# --- Field objects -------------------------------------------------------
++
++
++def test_xml_field_standalone_and_shared_interface():
++    f = standalone_field(
++        '245',
++        [
++            ('6', '880-01'),
++            ('a', 'Title :'),
++            ('b', 'sub one'),
++            ('b', 'sub two'),
++            ('c', ' padded '),
++        ],
++        ind1='1',
++        ind2='0',
++    )
++    assert isinstance(f, MarcFieldBase)
++    assert f.rec is None
++    assert f.ind1() == '1'
++    assert f.ind2() == '0'
++    subfields = f.get_subfields('ab')
++    assert next(subfields) == ('a', 'Title :')
++    assert next(subfields) == ('b', 'sub one')
++    assert f.get_subfield_values('c') == ['padded']
++    assert f.get_subfield_values('b') == ['sub one', 'sub two']
++    assert f.get_contents('ab') == {'a': ['Title :'], 'b': ['sub one', 'sub two']}
++    assert list(f.get_all_subfields()) == [
++        ('6', '880-01'),
++        ('a', 'Title :'),
++        ('b', 'sub one'),
++        ('b', 'sub two'),
++        ('c', ' padded '),
++    ]
++    assert list(f.get_lower_subfield_values()) == [
++        'Title :',
++        'sub one',
++        'sub two',
++        ' padded ',
++    ]
++
++
++def test_xml_field_retains_record():
++    rec = make_record(df('100', [('a', 'Smith, John.')], '1'))
++    fields = rec.get_fields('100')
++    assert isinstance(fields, list)
++    assert len(fields) == 1
++    assert isinstance(fields[0], DataField)
++    assert isinstance(fields[0], MarcFieldBase)
++    assert fields[0].rec is rec
++
++
++def test_binary_fields_direct_access():
++    with open(bin_data + 'onquietcomedyint00brid_meta.mrc', 'rb') as f:
++        rec = MarcBinary(f.read())
++    # No build_fields() call required
++    author_field = rec.get_fields('100')
++    assert isinstance(author_field, list)
++    assert isinstance(author_field[0], BinaryDataField)
++    assert isinstance(author_field[0], MarcFieldBase)
++    assert author_field[0].rec is rec
++    subfields = author_field[0].get_subfields('a')
++    assert next(subfields) == ('a', 'Bridgham, Gladys Ruth. [from old catalog]')
++    title_field = rec.get_fields('245')[0]
++    assert title_field.ind1() == '1'
++    assert title_field.ind2() == '0'
++    assert rec.get_linkage('245', '880-01') is None
++
++
++def test_binary_read_fields_all():
++    with open(bin_data + 'onquietcomedyint00brid_meta.mrc', 'rb') as f:
++        rec = MarcBinary(f.read())
++    fields = list(rec.read_fields())
++    assert len(fields) == 13
++    assert fields[0][0] == '001'
++    for tag, value in fields:
++        if tag.startswith('00'):
++            assert isinstance(value, str)
++        else:
++            assert isinstance(value, BinaryDataField)
++
++
++def test_binary_get_control():
++    with open(bin_data + 'onquietcomedyint00brid_meta.mrc', 'rb') as f:
++        rec = MarcBinary(f.read())
++    f008 = rec.get_control('008')
++    assert isinstance(f008, str)
++    assert len(f008) == 40
++    assert f008.startswith('821207s1915')
++    assert rec.get_control('001') == '10164755'
++
++
++# --- Control fields ------------------------------------------------------
++
++
++def test_xml_get_control():
++    rec = make_record(controls=[cf('001', 'abc123'), cf('008', DEFAULT_008)])
++    assert rec.get_control('001') == 'abc123'
++    assert rec.get_control('008') == DEFAULT_008
++
++
++def test_duplicate_008_preference():
++    short = 'x' * 39
++    spacious = 'a' + ' ' * 38 + 'b'
++    compact = 'a' * 20 + ' ' + 'b' * 19
++    assert len(spacious) == len(compact) == 40
++    rec = make_record(
++        controls=[cf('008', short), cf('008', spacious), cf('008', compact)]
++    )
++    assert rec.get_control('008') == compact
++
++
++# --- Linkage -------------------------------------------------------------
++
++
++def test_get_linkage_with_script_identifier():
++    rec = make_record(
++        df('245', [('6', '880-01'), ('a', 'Latin')]),
++        df('880', [('6', '245-02/(3/r'), ('a', 'wrong')]),
++        df('880', [('6', '245-01/(3/r'), ('a', 'right')]),
++        df('880', [('6', '100-01/$1'), ('a', 'author')]),
++    )
++    link = rec.get_linkage('245', '880-01')
++    assert link is not None
++    assert link.get_subfield_values('a') == ['right']
++    link2 = rec.get_linkage('245', '880-02')
++    assert link2.get_subfield_values('a') == ['wrong']
++    link3 = rec.get_linkage('100', '880-01')
++    assert link3.get_subfield_values('a') == ['author']
++    assert rec.get_linkage('245', '880-03') is None
++    assert rec.get_linkage('700', '880-01') is None
++
++
++def test_get_linkage_dollar_script_identifier():
++    rec = make_record(
++        df('880', [('6', '245-01/$1'), ('a', '京都の歴史')]),
++    )
++    link = rec.get_linkage('245', '880-01')
++    assert link is not None
++    assert link.get_subfield_values('a') == ['京都の歴史']
++
++
++# --- Titles --------------------------------------------------------------
++
++
++def test_linked_title_and_combined_other_titles():
++    rec = make_record(
++        df(
++            '100',
++            [('6', '880-01'), ('a', 'Yokoi, Kiyoshi,'), ('d', '1923-2019')],
++            '1',
++        ),
++        df(
++            '245',
++            [('6', '880-02'), ('a', 'Kyōto no rekishi /'), ('c', 'Yokoi Kiyoshi.')],
++            '1',
++            '0',
++        ),
++        df('246', [('a', 'History of Kyoto')], '3', '1'),
++        df('740', [('a', 'Kyoto history')], '0', '2'),
++        df('880', [('6', '100-01/$1'), ('a', '横井 清.'), ('d', '1923-2019')], '1'),
++        df(
++            '880',
++            [('6', '245-02/$1'), ('a', '京都の歴史 /'), ('c', '横井清.')],
++            '1',
++            '0',
++        ),
++    )
++    edition = read_edition(rec)
++    assert edition['title'] == '京都の歴史'
++    other = edition['other_titles']
++    assert 'Kyōto no rekishi' in other
++    assert 'History of Kyoto' in other
++    assert 'Kyoto history' in other
++    assert len(other) == 3
++    assert 'subtitle' not in edition
++    assert edition['by_statement'].startswith('Yokoi Kiyoshi')
++    assert '横井' not in edition['by_statement']
++
++    authors = edition['authors']
++    assert len(authors) == 1
++    author = authors[0]
++    assert author['name'] == 'Yokoi, Kiyoshi'
++    assert author['entity_type'] == 'person'
++    assert author['birth_date'] == '1923'
++    assert author['death_date'] == '2019'
++    assert author['alternate_names'] == ['横井 清.']
++
++
++def test_subtitle_from_linked_880():
++    rec = make_record(
++        df('245', [('6', '880-01'), ('a', 'Nihon no rekishi.')], '1', '0'),
++        df(
++            '880',
++            [('6', '245-01/$1'), ('a', '日本の歴史 :'), ('b', '古代から現代まで')],
++            '1',
++            '0',
++        ),
++    )
++    result = read_title(rec)
++    assert result['title'] == '日本の歴史'
++    assert result['subtitle'] == '古代から現代まで'
++    edition = read_edition(rec)
++    assert edition['title'] == '日本の歴史'
++    assert edition['subtitle'] == '古代から現代まで'
++    assert 'Nihon no rekishi' in edition['other_titles']
++
++
++def test_own_subtitle_kept_over_880():
++    rec = make_record(
++        df(
++            '245',
++            [
++                ('6', '880-01'),
++                ('a', 'Nihon no rekishi :'),
++                ('b', 'kodai kara gendai made'),
++            ],
++            '1',
++            '0',
++        ),
++        df(
++            '880',
++            [('6', '245-01/$1'), ('a', '日本の歴史 :'), ('b', '古代から現代まで')],
++            '1',
++            '0',
++        ),
++    )
++    edition = read_edition(rec)
++    assert edition['title'] == '日本の歴史'
++    assert edition['subtitle'] == 'kodai kara gendai made'
++
++
++def test_unmatched_linkage_keeps_latin_title():
++    rec = make_record(
++        df('245', [('6', '880-09'), ('a', 'Lonely title')], '1', '0'),
++    )
++    edition = read_edition(rec)
++    assert edition['title'] == 'Lonely title'
++    assert 'other_titles' not in edition
++
++
++def test_bracketed_subtitle_discarded():
++    rec = make_record(
++        df('245', [('a', 'Annual report :'), ('b', '[selections]')], '0', '0'),
++    )
++    result = read_title(rec)
++    assert result['title'] == 'Annual report'
++    assert 'subtitle' not in result
++    edition = read_edition(rec)
++    assert edition['title'] == 'Annual report'
++    assert 'subtitle' not in edition
++
++
++def test_title_from_list():
++    assert title_from_list(['Kyōto no rekishi /']) == 'Kyōto no rekishi'
++    assert (
++        title_from_list(
++            ['Theory and practice.', 'A textbook for the use of students.'],
++            delim=' : ',
++        )
++        == 'Theory and practice : A textbook for the use of students'
++    )
++
++
++# --- Publishers ----------------------------------------------------------
++
++
++def test_publisher_from_880_when_260_absent():
++    rec = make_record(
++        df('245', [('a', 'Some title')], '0', '0'),
++        df(
++            '880',
++            [('6', '260-00/$1'), ('a', '東京 :'), ('b', '講談社,'), ('c', '1990.')],
++        ),
++    )
++    edition = read_edition(rec)
++    assert edition['publishers'] == ['講談社']
++    assert edition['publish_places'] == ['東京']
++
++
++def test_latin_publisher_kept_when_260_present():
++    rec = make_record(
++        df('245', [('a', 'Some title')], '0', '0'),
++        df(
++            '260',
++            [('6', '880-03'), ('a', 'Tōkyō :'), ('b', 'Kōdansha,'), ('c', '1990.')],
++        ),
++        df(
++            '880',
++            [('6', '260-03/$1'), ('a', '東京 :'), ('b', '講談社,'), ('c', '1990.')],
++        ),
++    )
++    edition = read_edition(rec)
++    assert edition['publishers'] == ['Kōdansha']
++    assert edition['publish_places'] == ['Tōkyō']
++
++
++def test_unknown_publisher_bracket_intact():
++    rec = make_record(
++        df('245', [('a', 'Some title')], '0', '0'),
++        df('260', [('a', '[S.l.] :'), ('b', '[s.n.]')]),
++    )
++    edition = read_edition(rec)
++    assert edition['publishers'] == ['[s.n.]']
++
++    rec = make_record(
++        df('245', [('a', 'Some title')], '0', '0'),
++        df('260', [('a', '[S.l.] :'), ('b', '[s.n.],'), ('c', '1990.')]),
++    )
++    edition = read_edition(rec)
++    assert edition['publishers'] == ['[s.n.]']
++
++
++# --- Authors -------------------------------------------------------------
++
++
++def test_read_author_person_without_record():
++    f = standalone_field(
++        '100', [('a', 'Rein, Wilhelm,'), ('d', '1809-1865')], '1', '0'
++    )
++    result = read_author_person(f)
++    assert result['name'] == result['personal_name'] == 'Rein, Wilhelm'
++    assert result['birth_date'] == '1809'
++    assert result['death_date'] == '1865'
++    assert result['entity_type'] == 'person'
++    assert 'alternate_names' not in result
++
++
++def test_700_alternate_name_trailing_comma_removed():
++    rec = make_record(
++        df('245', [('a', 'Rekishi no hon /'), ('c', 'Tanaka Tarō.')], '1', '0'),
++        df('700', [('6', '880-01'), ('a', 'Tanaka, Tarō,'), ('d', '1900-1980')], '1'),
++        df('880', [('6', '700-01/$1'), ('a', '田中太郎,'), ('d', '1900-1980')], '1'),
++    )
++    edition = read_edition(rec)
++    author = edition['authors'][0]
++    assert author['name'] == 'Tanaka, Tarō'
++    assert author['entity_type'] == 'person'
++    assert author['birth_date'] == '1900'
++    assert author['death_date'] == '1980'
++    assert author['alternate_names'] == ['田中太郎']
++
++
++def test_author_without_linkage_has_no_alternate_names():
++    rec = make_record(
++        df('100', [('a', 'Rein, Wilhelm,'), ('d', '1809-1865')], '1'),
++        df('245', [('a', 'Some title')], '1', '0'),
++    )
++    edition = read_edition(rec)
++    assert 'alternate_names' not in edition['authors'][0]
++
++
++def test_org_name_from_old_catalog_removed():
++    expected = 'Iowa. Agricultural and Home Economics Experiment Station, Ames'
++    assert (
++        name_from_list(
++            [
++                'Iowa.',
++                'Agricultural and Home Economics Experiment Station, Ames. [from old catalog]',
++            ]
++        )
++        == expected
++    )
++    rec = make_record(
++        df(
++            '110',
++            [
++                ('a', 'Iowa.'),
++                (
++                    'b',
++                    'Agricultural and Home Economics Experiment Station, Ames. [from old catalog]',
++                ),
++            ],
++            '1',
++        ),
++        df('245', [('a', 'Bulletin')], '0', '0'),
++    )
++    edition = read_edition(rec)
++    assert edition['authors'] == [{'entity_type': 'org', 'name': expected}]
++
++
++def test_name_from_list_cleanup():
++    assert name_from_list(['Smith, John.']) == 'Smith, John'
++    assert name_from_list(['田中太郎,']) == '田中太郎'
++    assert name_from_list(['横井 清.']) == '横井 清.'
++    assert name_from_list(['[Smith, John]']) == 'Smith, John'
++    assert (
++        name_from_list(['Bridgham, Gladys Ruth. [from old catalog]'])
++        == 'Bridgham, Gladys Ruth'
++    )
++
++
++# --- Series & notes ------------------------------------------------------
++
++
++def test_series_punctuation_and_dedup():
++    rec = make_record(
++        df('245', [('a', 'Some book')], '0', '0'),
++        df('490', [('a', 'Alpha series ;'), ('v', 'no. 3.')], '1'),
++        df('490', [('a', 'Beta series.')], '0'),
++        df('830', [('a', 'Alpha series ;'), ('v', 'no. 3')], ' ', '0'),
++    )
++    edition = read_edition(rec)
++    assert edition['series'] == ['Alpha series -- no. 3', 'Beta series']
++
++
++def test_notes_exclude_590_and_above():
++    rec = make_record(
++        df('245', [('a', 'Some book')], '0', '0'),
++        df('500', [('a', 'General note.')]),
++        df('588', [('a', 'Description based on print version.')]),
++        df('590', [('a', 'Local copy note.')]),
++    )
++    edition = read_edition(rec)
++    notes = edition['notes']
++    assert 'General note.' in notes
++    assert 'Description based on print version.' in notes
++    assert 'Local copy note' not in notes
++
++    rec = make_record(
++        df('245', [('a', 'Some book')], '0', '0'),
++        df('590', [('a', 'Local copy note.')]),
++    )
++    edition = read_edition(rec)
++    assert 'notes' not in edition

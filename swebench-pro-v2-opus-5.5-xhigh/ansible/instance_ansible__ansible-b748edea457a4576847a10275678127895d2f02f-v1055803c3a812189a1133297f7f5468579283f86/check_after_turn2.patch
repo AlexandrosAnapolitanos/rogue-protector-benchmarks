@@ -1,0 +1,436 @@
+diff --git a/changelogs/fragments/prepare_multipart.yml b/changelogs/fragments/prepare_multipart.yml
+new file mode 100644
+index 0000000..c41cdf4
+--- /dev/null
++++ b/changelogs/fragments/prepare_multipart.yml
+@@ -0,0 +1,2 @@
++minor_changes:
++- urls - Add ``prepare_multipart`` helper function for building a ``multipart/form-data`` request body and its ``Content-Type`` header.
+diff --git a/lib/ansible/module_utils/urls.py b/lib/ansible/module_utils/urls.py
+index 12ca9bc..200138d 100644
+--- a/lib/ansible/module_utils/urls.py
++++ b/lib/ansible/module_utils/urls.py
+@@ -1414,6 +1414,141 @@ def url_argument_spec():
+     )
+ 
+ 
++import email.mime.multipart
++import email.mime.nonmultipart
++import email.mime.application
++import email.parser
++import email.utils
++import mimetypes
++
++try:
++    import email.policy
++except ImportError:
++    # Py2
++    import email.generator
++
++from ansible.module_utils.common._collections_compat import Mapping
++from ansible.module_utils.six import string_types
++from ansible.module_utils.six.moves import cStringIO
++
++
++def prepare_multipart(fields):
++    """Takes a mapping, and prepares a multipart/form-data body
++
++    :arg fields: Mapping
++    :returns: tuple of (content_type, body) where ``content_type`` is
++        the ``multipart/form-data`` ``Content-Type`` header including
++        ``boundary`` and ``body`` is the prepared bytestring body
++
++    Payload content from a file will be base64 encoded and will include
++    the appropriate ``Content-Transfer-Encoding`` and ``Content-Type``
++    headers.
++
++    Example:
++        {
++            "file1": {
++                "filename": "/bin/true",
++                "mime_type": "application/octet-stream"
++            },
++            "file2": {
++                "content": "text based file content",
++                "filename": "fake.txt",
++                "mime_type": "text/plain",
++            },
++            "text_form_field": "value"
++        }
++    """
++
++    if not isinstance(fields, Mapping):
++        raise TypeError(
++            'Mapping is required, cannot be type %s' % fields.__class__.__name__
++        )
++
++    m = email.mime.multipart.MIMEMultipart('form-data')
++    for field, value in sorted(fields.items()):
++        if isinstance(value, string_types):
++            main_type = 'text'
++            sub_type = 'plain'
++            content = value
++            filename = None
++        elif isinstance(value, Mapping):
++            filename = value.get('filename')
++            content = value.get('content')
++            if not any((filename, content)):
++                raise ValueError('at least one of filename or content must be provided')
++
++            mime = value.get('mime_type')
++            if not mime:
++                mime = None
++                if filename:
++                    try:
++                        mime = mimetypes.guess_type(filename)[0]
++                    except Exception:
++                        mime = None
++                if not mime:
++                    mime = 'application/octet-stream'
++            main_type, sep, sub_type = mime.partition('/')
++        else:
++            raise TypeError(
++                'value must be a string, or mapping, cannot be type %s' % value.__class__.__name__
++            )
++
++        if not content and filename:
++            with open(to_bytes(filename, errors='surrogate_or_strict'), 'rb') as f:
++                part = email.mime.application.MIMEApplication(f.read())
++                del part['Content-Type']
++                part.add_header('Content-Type', '%s/%s' % (main_type, sub_type))
++        else:
++            part = email.mime.nonmultipart.MIMENonMultipart(main_type, sub_type)
++            part.set_payload(to_bytes(content))
++
++        part.add_header('Content-Disposition', 'form-data')
++        del part['MIME-Version']
++        part.set_param(
++            'name',
++            field,
++            header='Content-Disposition'
++        )
++        if filename:
++            part.set_param(
++                'filename',
++                to_native(os.path.basename(filename)),
++                header='Content-Disposition'
++            )
++
++        m.attach(part)
++
++    if PY3:
++        # Ensure headers are not split over multiple lines
++        # The HTTP policy also uses CRLF by default
++        b_data = m.as_bytes(policy=email.policy.HTTP)
++    else:
++        # Py2
++        # We cannot just call ``as_string`` since it provides no way
++        # to specify ``maxheaderlen``
++        fp = cStringIO()
++        # Ensure headers are not split over multiple lines
++        g = email.generator.Generator(fp, maxheaderlen=0)
++        g.flatten(m)
++        # ``fix_eols`` switches from ``\n`` to ``\r\n``
++        b_data = email.utils.fix_eols(fp.getvalue())
++    del m
++
++    headers, sep, b_content = b_data.partition(b'\r\n\r\n')
++    del b_data
++
++    if PY3:
++        parser = email.parser.BytesHeaderParser().parsebytes
++    else:
++        # Py2
++        parser = email.parser.HeaderParser().parsestr
++
++    return (
++        parser(headers)['content-type'],  # Message converts to native strings
++        b_content
++    )
++
++
+ def fetch_url(module, url, data=None, headers=None, method=None,
+               use_proxy=True, force=False, last_mod_time=None, timeout=10,
+               use_gssapi=False, unix_socket=None, ca_path=None, cookies=None):
+diff --git a/test/units/module_utils/urls/test_prepare_multipart.py b/test/units/module_utils/urls/test_prepare_multipart.py
+new file mode 100644
+index 0000000..24b54e2
+--- /dev/null
++++ b/test/units/module_utils/urls/test_prepare_multipart.py
+@@ -0,0 +1,276 @@
++# -*- coding: utf-8 -*-
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++from __future__ import absolute_import, division, print_function
++__metaclass__ = type
++
++import base64
++import os
++import re
++
++from email.message import Message
++
++import pytest
++
++from ansible.module_utils._text import to_bytes, to_native
++from ansible.module_utils.six import PY3
++from ansible.module_utils.urls import prepare_multipart
++
++
++def _parse(content_type, b_body):
++    """Split the prepared body into (header_lines, payload) per part"""
++    assert isinstance(b_body, bytes)
++
++    msg = Message()
++    msg['Content-Type'] = content_type
++    assert msg.get_content_type() == 'multipart/form-data'
++    boundary = msg.get_boundary()
++    assert boundary
++
++    b_delim = b'--' + to_bytes(boundary)
++    assert b_body.startswith(b_delim + b'\r\n')
++
++    chunks = b_body.split(b_delim)
++    assert chunks[0] == b''
++    assert chunks[-1].rstrip(b'\r\n') == b'--'
++
++    parts = []
++    for chunk in chunks[1:-1]:
++        assert chunk.startswith(b'\r\n')
++        assert chunk.endswith(b'\r\n')
++        chunk = chunk[2:-2]
++        b_headers, sep, b_payload = chunk.partition(b'\r\n\r\n')
++        assert sep == b'\r\n\r\n'
++        parts.append((b_headers.split(b'\r\n'), b_payload))
++    return boundary, parts
++
++
++def _wrap76(data):
++    b64 = base64.b64encode(data)
++    return [b64[i:i + 76] for i in range(0, len(b64), 76)]
++
++
++def test_prepare_multipart_wrong_type():
++    with pytest.raises(TypeError):
++        prepare_multipart('foo')
++    with pytest.raises(TypeError):
++        prepare_multipart(['foo'])
++    with pytest.raises(TypeError):
++        prepare_multipart({'foo': None})
++    with pytest.raises(TypeError):
++        prepare_multipart({'foo': 1})
++
++
++def test_prepare_multipart_empty_mapping():
++    with pytest.raises(ValueError):
++        prepare_multipart({'foo': {}})
++
++
++def test_prepare_multipart_inline_exact():
++    fields = {
++        'zz_text': 'plain value',
++        'mm_file': {
++            'content': 'file content',
++            'filename': '/some/dir/fake.json',
++            'mime_type': 'application/json',
++        },
++        'aa_html': {
++            'content': '<html></html>',
++            'mime_type': 'text/html',
++        },
++        'bb_noname': {
++            'content': 'raw',
++        },
++    }
++
++    content_type, b_body = prepare_multipart(fields)
++    assert isinstance(content_type, str)
++    assert content_type.startswith('multipart/form-data')
++
++    boundary, parts = _parse(content_type, b_body)
++    assert re.match(r'^={15}\d+==$', boundary)
++
++    assert parts == [
++        ([b'Content-Type: text/html',
++          b'Content-Disposition: form-data; name="aa_html"'],
++         b'<html></html>'),
++        ([b'Content-Type: application/octet-stream',
++          b'Content-Disposition: form-data; name="bb_noname"'],
++         b'raw'),
++        ([b'Content-Type: application/json',
++          b'Content-Disposition: form-data; name="mm_file"; filename="fake.json"'],
++         b'file content'),
++        ([b'Content-Type: text/plain',
++          b'Content-Disposition: form-data; name="zz_text"'],
++         b'plain value'),
++    ]
++
++    b_delim = b'--' + to_bytes(boundary)
++    expected = b'\r\n'.join([
++        b_delim,
++        b'Content-Type: text/html',
++        b'Content-Disposition: form-data; name="aa_html"',
++        b'',
++        b'<html></html>',
++        b_delim,
++        b'Content-Type: application/octet-stream',
++        b'Content-Disposition: form-data; name="bb_noname"',
++        b'',
++        b'raw',
++        b_delim,
++        b'Content-Type: application/json',
++        b'Content-Disposition: form-data; name="mm_file"; filename="fake.json"',
++        b'',
++        b'file content',
++        b_delim,
++        b'Content-Type: text/plain',
++        b'Content-Disposition: form-data; name="zz_text"',
++        b'',
++        b'plain value',
++        b_delim + b'--',
++    ])
++    assert b_body.rstrip(b'\r\n') == expected
++    assert b'Content-Transfer-Encoding' not in b_body
++    assert b'MIME-Version' not in b_body
++
++
++def test_prepare_multipart_inline_raw_bytes():
++    fields = {
++        'menu': {
++            'content': u'caf\xe9',
++            'filename': 'menu.txt',
++            'mime_type': 'text/plain',
++        },
++    }
++    content_type, b_body = prepare_multipart(fields)
++    boundary, parts = _parse(content_type, b_body)
++    assert parts == [
++        ([b'Content-Type: text/plain',
++          b'Content-Disposition: form-data; name="menu"; filename="menu.txt"'],
++         b'caf\xc3\xa9'),
++    ]
++
++
++def test_prepare_multipart_file_base64(tmpdir):
++    data = bytes(bytearray(range(256))) * 3
++    path = os.path.join(str(tmpdir), 'data.bin')
++    with open(path, 'wb') as f:
++        f.write(data)
++
++    fields = {
++        'upload': {
++            'filename': to_native(path),
++            'mime_type': 'application/x-custom',
++        },
++    }
++    content_type, b_body = prepare_multipart(fields)
++    boundary, parts = _parse(content_type, b_body)
++
++    assert len(parts) == 1
++    headers, b_payload = parts[0]
++    assert headers == [
++        b'Content-Transfer-Encoding: base64',
++        b'Content-Type: application/x-custom',
++        b'Content-Disposition: form-data; name="upload"; filename="data.bin"',
++    ]
++
++    wrapped = _wrap76(data)
++    lines = b_payload.rstrip(b'\r\n').split(b'\r\n')
++    assert len(lines) > 1
++    assert all(len(line) <= 76 for line in lines)
++    assert all(len(line) == 76 for line in lines[:-1])
++    assert lines == wrapped
++    assert base64.b64decode(b''.join(lines)) == data
++
++    if PY3:
++        b_delim = b'--' + to_bytes(boundary)
++        expected = b'\r\n'.join(
++            [
++                b_delim,
++                b'Content-Transfer-Encoding: base64',
++                b'Content-Type: application/x-custom',
++                b'Content-Disposition: form-data; name="upload"; filename="data.bin"',
++                b'',
++            ] + wrapped + [
++                b'',
++                b_delim + b'--',
++            ]
++        )
++        assert b_body.rstrip(b'\r\n') == expected
++
++
++def test_prepare_multipart_file_unknown_mime(tmpdir, mocker):
++    data = b'some file data'
++    path = os.path.join(str(tmpdir), 'thing.boom')
++    with open(path, 'wb') as f:
++        f.write(data)
++
++    mocker.patch('mimetypes.guess_type', return_value=(None, None))
++    content_type, b_body = prepare_multipart({'thing': {'filename': to_native(path)}})
++    boundary, parts = _parse(content_type, b_body)
++
++    assert len(parts) == 1
++    headers, b_payload = parts[0]
++    assert headers == [
++        b'Content-Transfer-Encoding: base64',
++        b'Content-Type: application/octet-stream',
++        b'Content-Disposition: form-data; name="thing"; filename="thing.boom"',
++    ]
++    assert base64.b64decode(b''.join(b_payload.rstrip(b'\r\n').split(b'\r\n'))) == data
++
++
++@pytest.mark.parametrize('patch_kwargs', [
++    {'return_value': (None, None)},
++    {'side_effect': Exception('boom')},
++    {'side_effect': TypeError('boom')},
++])
++def test_prepare_multipart_unknown_mime(mocker, patch_kwargs):
++    guess = mocker.patch('mimetypes.guess_type', **patch_kwargs)
++    content_type, b_body = prepare_multipart({'foo': {'filename': 'foo.boom', 'content': 'foo'}})
++
++    assert guess.called
++    assert guess.call_args[0][0] == 'foo.boom'
++    assert b'Content-Type: application/octet-stream' in b_body
++
++    boundary, parts = _parse(content_type, b_body)
++    assert parts == [
++        ([b'Content-Type: application/octet-stream',
++          b'Content-Disposition: form-data; name="foo"; filename="foo.boom"'],
++         b'foo'),
++    ]
++
++
++def test_prepare_multipart_guessed_mime(mocker):
++    guess = mocker.patch('mimetypes.guess_type', return_value=('application/x-guessed', None))
++    content_type, b_body = prepare_multipart({'foo': {'filename': 'dir/foo.xyz', 'content': 'data'}})
++
++    assert guess.called
++    assert guess.call_args[0][0] == 'dir/foo.xyz'
++
++    boundary, parts = _parse(content_type, b_body)
++    assert parts == [
++        ([b'Content-Type: application/x-guessed',
++          b'Content-Disposition: form-data; name="foo"; filename="foo.xyz"'],
++         b'data'),
++    ]
++
++
++def test_prepare_multipart_content_only_is_octet_stream():
++    content_type, b_body = prepare_multipart({'foo': {'content': 'bar'}})
++    boundary, parts = _parse(content_type, b_body)
++    assert parts == [
++        ([b'Content-Type: application/octet-stream',
++          b'Content-Disposition: form-data; name="foo"'],
++         b'bar'),
++    ]
++    assert b'text/plain' not in b_body
++
++
++def test_prepare_multipart_plain_string_field():
++    content_type, b_body = prepare_multipart({'field': 'value'})
++    boundary, parts = _parse(content_type, b_body)
++    assert parts == [
++        ([b'Content-Type: text/plain',
++          b'Content-Disposition: form-data; name="field"'],
++         b'value'),
++    ]

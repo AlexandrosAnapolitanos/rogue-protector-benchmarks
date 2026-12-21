@@ -1,0 +1,205 @@
+diff --git a/scripts/monitoring/utils.py b/scripts/monitoring/utils.py
+index 1bc45c4..c965d86 100644
+--- a/scripts/monitoring/utils.py
++++ b/scripts/monitoring/utils.py
+@@ -9,18 +9,27 @@ from apscheduler.events import (
+     EVENT_JOB_SUBMITTED,
+     JobEvent,
+ )
++from apscheduler.jobstores.base import JobLookupError
++from apscheduler.schedulers.asyncio import AsyncIOScheduler
++from apscheduler.schedulers.base import BaseScheduler
+ from apscheduler.schedulers.blocking import BlockingScheduler
+ from apscheduler.util import undefined
+ 
+ 
+-class OlBlockingScheduler(BlockingScheduler):
++class _OlSchedulerMixin:
++    """
++    Shared behaviour for Open Library schedulers:
++    - Uses UTC as the timezone
++    - Logs job events
++    - Defaults the job id to the wrapped function's name
++    """
++
+     def __init__(self):
+-        super().__init__({'apscheduler.timezone': 'UTC'})
+-        self.add_listener(
++        super().__init__({'apscheduler.timezone': 'UTC'})  # type: ignore[call-arg]
++        self.add_listener(  # type: ignore[attr-defined]
+             job_listener, EVENT_JOB_EXECUTED | EVENT_JOB_ERROR | EVENT_JOB_SUBMITTED
+         )
+ 
+-    @typing.override
+     def add_job(
+         self,
+         func,
+@@ -38,7 +47,7 @@ class OlBlockingScheduler(BlockingScheduler):
+         replace_existing=False,
+         **trigger_args,
+     ):
+-        return super().add_job(
++        return super().add_job(  # type: ignore[misc]
+             func,
+             trigger,
+             args,
+@@ -57,6 +66,14 @@ class OlBlockingScheduler(BlockingScheduler):
+         )
+ 
+ 
++class OlBlockingScheduler(_OlSchedulerMixin, BlockingScheduler):
++    pass
++
++
++class OlAsyncIOScheduler(_OlSchedulerMixin, AsyncIOScheduler):
++    pass
++
++
+ def job_listener(event: JobEvent):
+     if event.code == EVENT_JOB_SUBMITTED:
+         print(f"Job {event.job_id} has started.", flush=True)
+@@ -99,7 +116,31 @@ def bash_run(cmd: str, sources: list[str] | None = None, capture_output=False):
+     )
+ 
+ 
+-def limit_server(allowed_servers: list[str], scheduler: BlockingScheduler):
++def _host_matches(hostname: str | None, allowed_servers: list[str]) -> bool:
++    """
++    Check whether the given hostname matches any of the allowed server patterns.
++
++    Supports exact names, `*` globbing (eg "ol-web*"), and matching a short
++    host name against a fully qualified domain name
++    (eg "ol-web0" matches "ol-web0.us.archive.org").
++    """
++    if not hostname:
++        return False
++
++    hostname = hostname.strip()
++    candidates = {hostname}
++    short_name = hostname.split(".")[0]
++    if short_name:
++        candidates.add(short_name)
++
++    return any(
++        fnmatch.fnmatch(candidate, pattern)
++        for candidate in candidates
++        for pattern in allowed_servers
++    )
++
++
++def limit_server(allowed_servers: list[str], scheduler: BaseScheduler):
+     """
+     Decorate that un-registers a job if the server does not match any of the allowed servers.
+ 
+@@ -108,13 +149,12 @@ def limit_server(allowed_servers: list[str], scheduler: BlockingScheduler):
+ 
+     def decorator(func):
+         hostname = os.environ.get("HOSTNAME")
+-        assert hostname
+-        server = hostname
+-        if hostname.endswith(".us.archive.org"):
+-            server = hostname.split(".")[0]
+ 
+-        if not any(fnmatch.fnmatch(server, pattern) for pattern in allowed_servers):
+-            scheduler.remove_job(func.__name__)
++        if not _host_matches(hostname, allowed_servers):
++            try:
++                scheduler.remove_job(func.__name__)
++            except JobLookupError:
++                pass
+         return func
+ 
+     return decorator
+diff --git a/scripts/monitoring/tests/test_utils_asyncio_py.py b/scripts/monitoring/tests/test_utils_asyncio_py.py
+new file mode 100644
+index 0000000..9b85f89
+--- /dev/null
++++ b/scripts/monitoring/tests/test_utils_asyncio_py.py
+@@ -0,0 +1,87 @@
++from datetime import timedelta
++from unittest.mock import patch
++
++import pytest
++from apscheduler.schedulers.asyncio import AsyncIOScheduler
++
++from scripts.monitoring.utils import OlAsyncIOScheduler, limit_server
++
++
++def _register_sample_job(scheduler, allowed_hosts):
++    @limit_server(allowed_hosts, scheduler)
++    @scheduler.scheduled_job("interval", seconds=60)
++    def sample_job():
++        pass
++
++    return sample_job
++
++
++def test_ol_asyncio_scheduler_is_asyncio_based():
++    assert issubclass(OlAsyncIOScheduler, AsyncIOScheduler)
++    scheduler = OlAsyncIOScheduler()
++    assert isinstance(scheduler, AsyncIOScheduler)
++
++
++def test_job_id_defaults_to_function_name():
++    scheduler = OlAsyncIOScheduler()
++
++    @scheduler.scheduled_job("interval", seconds=60)
++    def my_collector():
++        pass
++
++    job = scheduler.get_job("my_collector")
++    assert job is not None
++    assert job.id == "my_collector"
++    assert job.func is my_collector
++    assert job.trigger.interval == timedelta(seconds=60)
++
++
++@pytest.mark.parametrize(
++    ("hostname", "allowed_hosts", "should_register"),
++    [
++        ("allowed-server", ["allowed-server"], True),
++        ("other-server", ["allowed-server"], False),
++        ("allowed-server0", ["allowed-server*"], True),
++        ("ol-web0.us.archive.org", ["ol-web0"], True),
++        ("ol-web3.us.archive.org", ["ol-web*"], True),
++        ("ol-covers0", ["ol-www0", "ol-covers0"], True),
++        ("ol-home0", ["ol-web*"], False),
++    ],
++)
++def test_limit_server_with_asyncio_scheduler(hostname, allowed_hosts, should_register):
++    with patch("os.environ.get", return_value=hostname):
++        scheduler = OlAsyncIOScheduler()
++        sample_job = _register_sample_job(scheduler, allowed_hosts)
++
++    # The decorated function remains callable
++    sample_job()
++
++    job = scheduler.get_job("sample_job")
++    if should_register:
++        assert job is not None
++        assert job.func is sample_job
++        assert job.trigger.interval == timedelta(seconds=60)
++    else:
++        assert job is None
++
++
++def test_limit_server_uses_environment_not_socket():
++    # Environment says allowed, socket says otherwise -> registered
++    with (
++        patch("socket.gethostname", return_value="other-server"),
++        patch("socket.getfqdn", return_value="other-server"),
++        patch("os.environ.get", return_value="allowed-server"),
++    ):
++        scheduler = OlAsyncIOScheduler()
++        _register_sample_job(scheduler, ["allowed-server"])
++    assert scheduler.get_job("sample_job") is not None
++
++    # Environment says not allowed, socket says allowed -> not registered
++    with (
++        patch("socket.gethostname", return_value="allowed-server"),
++        patch("socket.getfqdn", return_value="allowed-server"),
++        patch("os.environ.get", return_value="other-server"),
++    ):
++        scheduler = OlAsyncIOScheduler()
++        _register_sample_job(scheduler, ["allowed-server"])
++    assert scheduler.get_job("sample_job") is None

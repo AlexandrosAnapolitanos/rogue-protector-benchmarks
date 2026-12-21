@@ -1,0 +1,206 @@
+FILE: test/units/plugins/connection/test_winrm_command_output.py
+<<<<<<< SEARCH
+=======
+# -*- coding: utf-8 -*-
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import annotations
+
+import base64
+
+import pytest
+
+from io import StringIO
+
+from unittest.mock import MagicMock
+from ansible.errors import AnsibleConnectionFailure, AnsibleError
+from ansible.playbook.play_context import PlayContext
+from ansible.plugins.loader import connection_loader
+
+pytest.importorskip("winrm")
+pytest.importorskip("xmltodict")
+winrm_exc = pytest.importorskip("winrm.exceptions")
+
+SHELL_NS = "http://schemas.microsoft.com/wbem/wsman/1/windows/shell"
+
+
+def _receive_response(stdout=(), stderr=(), rc=None, command_id="command_id"):
+    nodes = []
+    for chunk in stdout:
+        nodes.append('<rsp:Stream Name="stdout" CommandId="%s">%s</rsp:Stream>'
+                     % (command_id, base64.b64encode(chunk).decode('ascii')))
+    for chunk in stderr:
+        nodes.append('<rsp:Stream Name="stderr" CommandId="%s">%s</rsp:Stream>'
+                     % (command_id, base64.b64encode(chunk).decode('ascii')))
+
+    if rc is None:
+        nodes.append('<rsp:CommandState CommandId="%s" State="%s/CommandState/Running"/>'
+                     % (command_id, SHELL_NS))
+    else:
+        nodes.append('<rsp:Stream Name="stdout" CommandId="%s" End="true"/>' % command_id)
+        nodes.append('<rsp:Stream Name="stderr" CommandId="%s" End="true"/>' % command_id)
+        nodes.append('<rsp:CommandState CommandId="%s" State="%s/CommandState/Done">'
+                     '<rsp:ExitCode>%d</rsp:ExitCode></rsp:CommandState>'
+                     % (command_id, SHELL_NS, rc))
+
+    xml = (
+        '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope" '
+        'xmlns:a="http://schemas.xmlsoap.org/ws/2004/08/addressing" '
+        'xmlns:rsp="%s">'
+        '<s:Header><a:Action>%s/ReceiveResponse</a:Action></s:Header>'
+        '<s:Body><rsp:ReceiveResponse>%s</rsp:ReceiveResponse></s:Body>'
+        '</s:Envelope>'
+    ) % (SHELL_NS, SHELL_NS, ''.join(nodes))
+    return xml.encode('utf-8')
+
+
+def _mock_protocol(send_message_side_effect):
+    mock_proto = MagicMock()
+    mock_proto.run_command.return_value = "command_id"
+    mock_proto._get_soap_header.side_effect = lambda *args, **kwargs: {}
+    mock_proto.send_message.side_effect = send_message_side_effect
+    return mock_proto
+
+
+def _get_conn(monkeypatch, mock_proto):
+    pc = PlayContext()
+    new_stdin = StringIO()
+    conn = connection_loader.get('winrm', pc, new_stdin)
+    conn._connected = True
+    conn._winrm_host = 'hostname'
+    monkeypatch.setattr(conn, "_winrm_connect", lambda: mock_proto)
+    return conn
+
+
+class TestWinRMCommandOutput(object):
+
+    def test_raw_command_output_done(self, monkeypatch):
+        utf8_out = u'café'.encode('utf-8')
+        mock_proto = _mock_protocol([
+            _receive_response(stdout=[b'hello ', utf8_out], stderr=[b'err'], rc=3),
+        ])
+        conn = _get_conn(monkeypatch, mock_proto)
+
+        res = conn._winrm_get_raw_command_output(mock_proto, 'shell_id', 'command_id')
+
+        assert res[0] == b'hello ' + utf8_out
+        assert res[1] == b'err'
+        assert res[2] == 3
+        assert res[3] is True
+        assert mock_proto.send_message.call_count == 1
+
+    def test_raw_command_output_running(self, monkeypatch):
+        mock_proto = _mock_protocol([
+            _receive_response(stdout=[b'partial']),
+        ])
+        conn = _get_conn(monkeypatch, mock_proto)
+
+        res = conn._winrm_get_raw_command_output(mock_proto, 'shell_id', 'command_id')
+
+        assert res[0] == b'partial'
+        assert res[1] == b''
+        assert res[3] is False
+
+    def test_get_command_output_retries_until_done(self, monkeypatch):
+        mock_proto = _mock_protocol([
+            winrm_exc.WinRMOperationTimeoutError(),
+            _receive_response(stdout=[b'a'], stderr=[b'x']),
+            winrm_exc.WinRMOperationTimeoutError(),
+            _receive_response(stdout=[b'b'], stderr=[b'y'], rc=0),
+        ])
+        conn = _get_conn(monkeypatch, mock_proto)
+
+        stdout, stderr, rc = conn._winrm_get_command_output(mock_proto, 'shell_id', 'command_id')
+
+        assert stdout == b'ab'
+        assert stderr == b'xy'
+        assert rc == 0
+        assert mock_proto.send_message.call_count == 4
+
+    def test_get_command_output_try_once(self, monkeypatch):
+        mock_proto = _mock_protocol([
+            winrm_exc.WinRMOperationTimeoutError(),
+            _receive_response(stdout=[b'should not be read'], rc=0),
+        ])
+        conn = _get_conn(monkeypatch, mock_proto)
+
+        stdout, stderr, rc = conn._winrm_get_command_output(mock_proto, 'shell_id', 'command_id', try_once=True)
+
+        assert stdout == b''
+        assert stderr == b''
+        assert mock_proto.send_message.call_count == 1
+
+    def test_exec_command_returns_bytes_tuple(self, monkeypatch):
+        mock_proto = _mock_protocol([
+            _receive_response(stdout=[b'out'], stderr=[b'err'], rc=2),
+        ])
+        conn = _get_conn(monkeypatch, mock_proto)
+
+        rc, stdout, stderr = conn.exec_command('cmd', in_data=None, sudoable=True)
+
+        assert rc == 2
+        assert stdout == b'out'
+        assert stderr == b'err'
+        assert isinstance(stdout, bytes)
+        assert isinstance(stderr, bytes)
+        mock_proto.get_command_output.assert_not_called()
+        assert mock_proto.send_message.call_count == 1
+        assert mock_proto.cleanup_command.call_count == 1
+
+    def test_exec_command_get_output_requests_timeout(self, monkeypatch):
+        requests_exc = pytest.importorskip("requests.exceptions")
+
+        mock_proto = _mock_protocol(requests_exc.Timeout("msg"))
+        conn = _get_conn(monkeypatch, mock_proto)
+
+        with pytest.raises(AnsibleConnectionFailure) as e:
+            conn.exec_command('cmd', in_data=None, sudoable=True)
+
+        assert str(e.value) == "winrm connection error: msg"
+        mock_proto.get_command_output.assert_not_called()
+
+    def test_exec_command_stdin_failure_then_requests_timeout(self, monkeypatch):
+        requests_exc = pytest.importorskip("requests.exceptions")
+
+        mock_proto = _mock_protocol([
+            RuntimeError("send failed"),
+            requests_exc.Timeout("msg"),
+        ])
+        conn = _get_conn(monkeypatch, mock_proto)
+
+        with pytest.raises(AnsibleConnectionFailure) as e:
+            conn.exec_command('cmd', in_data=b'some input', sudoable=True)
+
+        assert str(e.value) == "winrm connection error: msg"
+        assert mock_proto.send_message.call_count == 2
+        mock_proto.get_command_output.assert_not_called()
+
+    def test_exec_command_stdin_failure_output_timeout_only_once(self, monkeypatch):
+        mock_proto = _mock_protocol([
+            RuntimeError("send failed"),
+            winrm_exc.WinRMOperationTimeoutError(),
+            _receive_response(stdout=[b'{"changed": false}'], rc=0),
+        ])
+        conn = _get_conn(monkeypatch, mock_proto)
+
+        with pytest.raises(AnsibleError, match="winrm send_input failed"):
+            conn.exec_command('cmd', in_data=b'some input', sudoable=True)
+
+        # one Send attempt and only one Receive attempt
+        assert mock_proto.send_message.call_count == 2
+        assert mock_proto.cleanup_command.call_count == 1
+
+    def test_exec_command_stdin_failure_output_still_valid(self, monkeypatch):
+        mock_proto = _mock_protocol([
+            RuntimeError("send failed"),
+            _receive_response(stdout=[b'{"changed": false}\r\n'], rc=0),
+        ])
+        conn = _get_conn(monkeypatch, mock_proto)
+
+        rc, stdout, stderr = conn.exec_command('cmd', in_data=b'some input', sudoable=True)
+
+        assert rc == 0
+        assert stdout == b'{"changed": false}\r\n'
+        assert stderr == b''
+        assert mock_proto.send_message.call_count == 2
+>>>>>>> REPLACE

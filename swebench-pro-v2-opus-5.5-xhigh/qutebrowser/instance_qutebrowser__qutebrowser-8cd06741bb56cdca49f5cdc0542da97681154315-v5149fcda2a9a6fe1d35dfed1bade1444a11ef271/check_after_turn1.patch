@@ -1,0 +1,266 @@
+diff --git a/qutebrowser/browser/webengine/darkmode.py b/qutebrowser/browser/webengine/darkmode.py
+index e332e5c..d0338b3 100644
+--- a/qutebrowser/browser/webengine/darkmode.py
++++ b/qutebrowser/browser/webengine/darkmode.py
+@@ -107,6 +107,16 @@ Qt 6.5
+ 
+ - IncreaseTextContrast removed:
+   https://chromium-review.googlesource.com/c/chromium/src/+/3821841
++
++Qt 6.6
++------
++
++- New ImageClassifierPolicy, allowing to select a simpler (non-ML-based)
++  classifier for the "smart" image policy:
++  0: kNumColorsWithMlFallback (default)
++  1: kTransparencyAndNumColors
++  Exposed in qutebrowser as the "smart-simple" value of
++  colors.webpage.darkmode.policy.images.
+ """
+ 
+ import os
+@@ -131,6 +141,7 @@ class Variant(enum.Enum):
+     qt_515_2 = enum.auto()
+     qt_515_3 = enum.auto()
+     qt_64 = enum.auto()
++    qt_66 = enum.auto()
+ 
+ 
+ # Mapping from a colors.webpage.darkmode.algorithm setting value to
+@@ -157,6 +168,18 @@ _IMAGE_POLICIES = {
+     'always': 0,  # kFilterAll
+     'never': 1,  # kFilterNone
+     'smart': 2,  # kFilterSmart
++    'smart-simple': 2,  # kFilterSmart
++}
++
++# Mapping from a colors.webpage.darkmode.policy.images setting value to
++# Chromium's DarkModeImageClassifierPolicy enum values (Qt 6.6+).
++# None means the switch is not passed to Chromium at all, as the classifier is
++# only relevant for the smart image policy.
++_IMAGE_CLASSIFIERS: Mapping[str, Optional[int]] = {
++    'always': None,
++    'never': None,
++    'smart': 0,  # kNumColorsWithMlFallback
++    'smart-simple': 1,  # kTransparencyAndNumColors
+ }
+ 
+ # Mapping from a colors.webpage.darkmode.policy.page setting value to
+@@ -184,15 +207,25 @@ class _Setting:
+ 
+     option: str
+     chromium_key: str
+-    mapping: Optional[Mapping[Any, Union[str, int]]] = None
++    mapping: Optional[Mapping[Any, Union[str, int, None]]] = None
+ 
+-    def _value_str(self, value: Any) -> str:
++    def _value_str(self, value: Any) -> Optional[str]:
+         if self.mapping is None:
+             return str(value)
+-        return str(self.mapping[value])
++        mapped = self.mapping[value]
++        if mapped is None:
++            return None
++        return str(mapped)
+ 
+-    def chromium_tuple(self, value: Any) -> Tuple[str, str]:
+-        return self.chromium_key, self._value_str(value)
++    def chromium_tuple(self, value: Any) -> Optional[Tuple[str, str]]:
++        """Get the (key, value) pair to pass to Chromium.
++
++        Returns None if the setting should not be passed at all.
++        """
++        value_str = self._value_str(value)
++        if value_str is None:
++            return None
++        return self.chromium_key, value_str
+ 
+     def with_prefix(self, prefix: str) -> '_Setting':
+         return _Setting(
+@@ -310,6 +343,9 @@ _DEFINITIONS: MutableMapping[Variant, _Definition] = {
+ _DEFINITIONS[Variant.qt_64] = _DEFINITIONS[Variant.qt_515_3].copy_replace_setting(
+     'threshold.foreground', 'ForegroundBrightnessThreshold',
+ )
++_DEFINITIONS[Variant.qt_66] = _DEFINITIONS[Variant.qt_64].copy_add_setting(
++    _Setting('policy.images', 'ImageClassifierPolicy', _IMAGE_CLASSIFIERS),
++)
+ 
+ 
+ _SettingValType = Union[str, usertypes.Unset]
+@@ -333,7 +369,12 @@ _PREFERRED_COLOR_SCHEME_DEFINITIONS: Mapping[Variant, Mapping[_SettingValType, s
+     Variant.qt_64: {
+         "dark": "0",
+         "light": "1",
+-    }
++    },
++
++    Variant.qt_66: {
++        "dark": "0",
++        "light": "1",
++    },
+ }
+ 
+ 
+@@ -346,7 +387,9 @@ def _variant(versions: version.WebEngineVersions) -> Variant:
+         except KeyError:
+             log.init.warning(f"Ignoring invalid QUTE_DARKMODE_VARIANT={env_var}")
+ 
+-    if versions.webengine >= utils.VersionNumber(6, 4):
++    if versions.webengine >= utils.VersionNumber(6, 6):
++        return Variant.qt_66
++    elif versions.webengine >= utils.VersionNumber(6, 4):
+         return Variant.qt_64
+     elif (versions.webengine == utils.VersionNumber(5, 15, 2) and
+             versions.chromium_major == 87):
+@@ -409,6 +452,11 @@ def settings(
+         if isinstance(value, usertypes.Unset):
+             continue
+ 
+-        result[switch_name].append(setting.chromium_tuple(value))
++        chromium_pair = setting.chromium_tuple(value)
++        if chromium_pair is None:
++            # Intentionally suppressed for this value
++            continue
++
++        result[switch_name].append(chromium_pair)
+ 
+     return result
+diff --git a/qutebrowser/config/configdata.yml b/qutebrowser/config/configdata.yml
+index 51c6881..c88fabb 100644
+--- a/qutebrowser/config/configdata.yml
++++ b/qutebrowser/config/configdata.yml
+@@ -3296,6 +3296,10 @@ colors.webpage.darkmode.policy.images:
+     valid_values:
+       - always: Apply dark mode filter to all images.
+       - never: Never apply dark mode filter to any images.
++      - smart-simple: "Like 'smart', but with QtWebEngine 6.6 or newer, use a
++          simpler (non-ML) image classifier based on the number of colors and
++          transparency. Behaves exactly like 'smart' with QtWebEngine 6.5 and
++          older."
+       - smart: "Apply dark mode based on image content. Not available with Qt
+         5.15.0."
+   desc: >-
+diff --git a/tests/unit/browser/webengine/test_darkmode_image_classifier.py b/tests/unit/browser/webengine/test_darkmode_image_classifier.py
+new file mode 100644
+index 0000000..c5f84ea
+--- /dev/null
++++ b/tests/unit/browser/webengine/test_darkmode_image_classifier.py
+@@ -0,0 +1,118 @@
++# SPDX-FileCopyrightText: Florian Bruhin (The Compiler) <mail@qutebrowser.org>
++#
++# SPDX-License-Identifier: GPL-3.0-or-later
++
++"""Tests for the QtWebEngine 6.6 dark mode image classifier policy."""
++
++import pytest
++
++from qutebrowser.config import configdata
++from qutebrowser.utils import usertypes, version
++from qutebrowser.browser.webengine import darkmode
++from qutebrowser.misc import objects
++
++
++@pytest.fixture(autouse=True)
++def patch_backend(monkeypatch):
++    monkeypatch.setattr(objects, 'backend', usertypes.Backend.QtWebEngine)
++    monkeypatch.delenv('QUTE_DARKMODE_VARIANT', raising=False)
++
++
++@pytest.mark.parametrize('value, webengine_version, expected', [
++    # Qt 6.5 and older: no classifier policy at all
++    ('always', '6.5', [('ImagePolicy', '0')]),
++    ('never', '6.5', [('ImagePolicy', '1')]),
++    ('smart', '6.5', [('ImagePolicy', '2')]),
++    ('smart-simple', '6.5', [('ImagePolicy', '2')]),
++    ('smart', '6.4', [('ImagePolicy', '2')]),
++    ('smart-simple', '6.4', [('ImagePolicy', '2')]),
++    ('smart', '6.2.0', [('ImagePolicy', '2')]),
++    ('smart-simple', '6.2.0', [('ImagePolicy', '2')]),
++    ('smart-simple', '5.15.3', [('ImagePolicy', '2')]),
++
++    # Qt 6.6
++    ('always', '6.6', [('ImagePolicy', '0')]),
++    ('never', '6.6', [('ImagePolicy', '1')]),
++    ('smart', '6.6', [('ImagePolicy', '2'), ('ImageClassifierPolicy', '0')]),
++    ('smart-simple', '6.6',
++     [('ImagePolicy', '2'), ('ImageClassifierPolicy', '1')]),
++    ('smart-simple', '6.6.1',
++     [('ImagePolicy', '2'), ('ImageClassifierPolicy', '1')]),
++])
++def test_image_policy(config_stub, value, webengine_version, expected):
++    config_stub.val.colors.webpage.darkmode.enabled = True
++    config_stub.val.colors.webpage.darkmode.policy.images = value
++
++    versions = version.WebEngineVersions.from_pyqt(webengine_version)
++    darkmode_settings = darkmode.settings(versions=versions, special_flags=[])
++
++    assert sorted(darkmode_settings['dark-mode-settings']) == sorted(expected)
++    assert ('forceDarkModeEnabled', 'true') in darkmode_settings['blink-settings']
++
++
++@pytest.mark.parametrize('value', ['smart', 'smart-simple'])
++def test_image_policy_qt_515_2(config_stub, value):
++    config_stub.val.colors.webpage.darkmode.enabled = True
++    config_stub.val.colors.webpage.darkmode.policy.images = value
++
++    versions = version.WebEngineVersions.from_pyqt('5.15.2')
++    darkmode_settings = darkmode.settings(versions=versions, special_flags=[])
++
++    assert darkmode_settings['blink-settings'] == [
++        ('preferredColorScheme', '2'),
++        ('forceDarkModeEnabled', 'true'),
++        ('forceDarkModeImagePolicy', '2'),
++    ]
++    for settings_list in darkmode_settings.values():
++        for key, _val in settings_list:
++            assert 'ImageClassifierPolicy' not in key
++
++
++def test_default_image_policy_qt_66(config_stub):
++    config_stub.val.colors.webpage.darkmode.enabled = True
++
++    versions = version.WebEngineVersions.from_pyqt('6.6')
++    darkmode_settings = darkmode.settings(versions=versions, special_flags=[])
++
++    assert sorted(darkmode_settings['dark-mode-settings']) == sorted([
++        ('ImagePolicy', '2'),
++        ('ImageClassifierPolicy', '0'),
++    ])
++
++
++def test_disabled_qt_66(config_stub):
++    config_stub.val.colors.webpage.darkmode.policy.images = 'smart-simple'
++
++    versions = version.WebEngineVersions.from_pyqt('6.6')
++    darkmode_settings = darkmode.settings(versions=versions, special_flags=[])
++
++    assert not darkmode_settings.get('dark-mode-settings')
++
++
++@pytest.mark.parametrize('webengine_version, expected', [
++    ('5.15.2', darkmode.Variant.qt_515_2),
++    ('5.15.3', darkmode.Variant.qt_515_3),
++    ('6.2.0', darkmode.Variant.qt_515_3),
++    ('6.4', darkmode.Variant.qt_64),
++    ('6.5', darkmode.Variant.qt_64),
++    ('6.5.2', darkmode.Variant.qt_64),
++    ('6.6', darkmode.Variant.qt_66),
++    ('6.6.1', darkmode.Variant.qt_66),
++])
++def test_variant(webengine_version, expected):
++    versions = version.WebEngineVersions.from_pyqt(webengine_version)
++    assert darkmode._variant(versions) == expected
++
++
++def test_variant_override_qt_66(monkeypatch):
++    versions = version.WebEngineVersions.from_pyqt('5.15.3')
++    monkeypatch.setenv('QUTE_DARKMODE_VARIANT', 'qt_66')
++    assert darkmode._variant(versions) == darkmode.Variant.qt_66
++
++
++def test_smart_simple_valid_value(configdata_init):
++    opt = configdata.DATA['colors.webpage.darkmode.policy.images']
++    for value in ['always', 'never', 'smart', 'smart-simple']:
++        assert opt.typ.to_py(value) == value
++    desc = opt.typ.valid_values.descriptions['smart-simple']
++    assert '6.6' in desc

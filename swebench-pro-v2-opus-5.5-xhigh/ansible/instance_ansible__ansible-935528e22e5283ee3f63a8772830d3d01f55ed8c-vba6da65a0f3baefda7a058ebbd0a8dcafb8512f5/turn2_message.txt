@@ -1,0 +1,2065 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# Title SSH Connection Options Are Not Consistently Applied
+
+## Description
+The SSH connection plugin does not consistently honor the effective option values supplied through Ansible's supported configuration sources. As a result, file transfer selection, retry behavior, and persistent-connection reset may ignore settings provided through command-line arguments, configuration files, environment variables, or inventory variables.
+SSH connection operations should consistently apply the resolved configuration when constructing commands, selecting between SFTP and SCP, retrying failed operations, and determining whether an active persistent connection exists before attempting to reset it.
+
+## Requirements
+- The retry count, host key checking flag, `ssh_transfer_method`, and `scp_if_ssh` options must be read from the connection plugin's effective option store (so that values injected through the option store are honored) rather than from process-global configuration constants.
+
+- When `ssh_transfer_method` is set to a non-`None` value (`smart`, `sftp`, `scp`, or `piped`), that value must exclusively determine the mechanism used by `put_file` and `fetch_file`; `scp_if_ssh` must not affect the selection.
+
+- When `ssh_transfer_method` is `None`, a truthy `scp_if_ssh` value must select SCP, a falsy value must select SFTP, and `"smart"` must try SFTP first and fall back to SCP if SFTP fails.
+
+- `exec_command`, `put_file`, and `fetch_file` must use the effective `retries` value for every invocation and make no more than `retries + 1` attempts.
+
+- Connection and subprocess exceptions must trigger another attempt while retries remain. After the attempt limit is reached, the final exception must propagate to the caller.
+
+- If an `sshpass` process exits with status code `5`, the connection must immediately raise `AnsibleAuthenticationFailure` without making additional attempts.
+
+- The authentication failure message must be `Invalid/incorrect username/password. Skipping remaining <N> retries to prevent account lockout: <stderr>`, where `<N>` is the effective retry count and `<stderr>` is the captured standard error with its trailing newline removed.
+
+- Existing SSH behavior must remain compatible when no overriding configuration value is supplied.
+
+## New Interfaces
+No new interfaces are introduced
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/plugins/connection/ssh.py — _file_transport_command (starts at line 1082)
+```
+def _file_transport_command(self, in_path, out_path, sftp_action):
+        # scp and sftp require square brackets for IPv6 addresses, but
+        # accept them for hostnames and IPv4 addresses too.
+        host = '[%s]' % self.host
+
+        smart_methods = ['sftp', 'scp', 'piped']
+
+        # Windows does not support dd so we cannot use the piped method
+        if getattr(self._shell, "_IS_WINDOWS", False):
+            smart_methods.remove('piped')
+
+        # Transfer methods to try
+        methods = []
+
+        # Use the transfer_method option if set, otherwise use scp_if_ssh
+        ssh_transfer_method = self._play_context.ssh_transfer_method
+        if ssh_transfer_method is not None:
+            if not (ssh_transfer_method in ('smart', 'sftp', 'scp', 'piped')):
+                raise AnsibleOptionsError('transfer_method needs to be one of [smart|sftp|scp|piped]')
+            if ssh_transfer_method == 'smart':
+                methods = smart_methods
+            else:
+                methods = [ssh_transfer_method]
+        else:
+            # since this can be a non-bool now, we need to handle it correctly
+            scp_if_ssh = C.DEFAULT_SCP_IF_SSH
+            if not isinstance(scp_if_ssh, bool):
+                scp_if_ssh = scp_if_ssh.lower()
+                if scp_if_ssh in BOOLEANS:
+                    scp_if_ssh = boolean(scp_if_ssh, strict=False)
+                elif scp_if_ssh != 'smart':
+                    raise AnsibleOptionsError('scp_if_ssh needs to be one of [smart|True|False]')
+            if scp_if_ssh == 'smart':
+                methods = smart_methods
+            elif scp_if_ssh is True:
+                methods = ['scp']
+            else:
+                methods = ['sftp']
+
+        for method in methods:
+            returncode = stdout = stderr = None
+            if method == 'sftp':
+                cmd = self._build_command(self.get_option('sftp_executable'), 'sftp', to_bytes(host))
+                in_data = u"{0} {1} {2}\n".format(sftp_action, shlex_quote(in_path), shlex_quote(out_path))
+                in_data = to_bytes(in_data, nonstring='passthru')
+                (returncode, stdout, stderr) = self._bare_run(cmd, in_data, checkrc=False)
+            elif method == 'scp':
+                scp = self.get_option('scp_executable')
+
+                if sftp_action == 'get':
+                    cmd = self._build_command(scp, 'scp', u'{0}:{1}'.format(host, self._shell.quote(in_path)), out_path)
+                else:
+                    cmd = self._build_command(scp, 'scp', in_path, u'{0}:{1}'.format(host, self._shell.quote(out_path)))
+                in_data = None
+                (returncode, stdout, stderr) = self._bare_run(cmd, in_data, checkrc=False)
+            elif method == 'piped':
+                if sftp_action == 'get':
+                    # we pass sudoable=False to disable pty allocation, which
+                    # would end up mixing stdout/stderr and screwing with newlines
+                    (returncode, stdout, stderr) = self.exec_command('dd if=%s bs=%s' % (in_path, BUFSIZE), sudoable=False)
+                    with open(to_bytes(out_path, errors='surrogate_or_strict'), 'wb+') as out_file:
+                        out_file.write(stdout)
+                else:
+                    with open(to_bytes(in_path, errors='surrogate_or_strict'), 'rb') as f:
+                        in_data = to_bytes(f.read(), nonstring='passthru')
+                    if not in_data:
+                        count = ' count=0'
+                    else:
+                        count = ''
+                    (returncode, stdout, stderr) = self.exec_command('dd of=%s bs=%s%s' % (out_path, BUFSIZE, count), in_data=in_data, sudoable=False)
+
+            # Check the return code and rollover to next method if failed
+            if returncode == 0:
+                return (returncode, stdout, stderr)
+            else:
+                # If not in smart mode, the data will be printed by the raise below
+                if len(methods) > 1:
+                    display.warning(u'%s transfer mechanism failed on %s. Use ANSIBLE_DEBUG=1 to see detailed information' % (method, host))
+                    display.debug(u'%s' % to_text(stdout))
+                    display.debug(u'%s' % to_text(stderr))
+
+        if returncode == 255:
+            raise AnsibleConnectionFailure("Failed to connect to the host via %s: %s" % (method, to_native(stderr)))
+        else:
+            raise AnsibleError("failed to transfer file to %s %s:\n%s\n%s" %
+                               (to_native(in_path), to_native(out_path), to_native(stdout), to_native(stderr)))
+```
+
+### lib/ansible/plugins/connection/ssh.py — _ssh_retry (starts at line 377)
+```
+def _ssh_retry(func):
+    """
+    Decorator to retry ssh/scp/sftp in the case of a connection failure
+
+    Will retry if:
+    * an exception is caught
+    * ssh returns 255
+    Will not retry if
+    * sshpass returns 5 (invalid password, to prevent account lockouts)
+    * remaining_tries is < 2
+    * retries limit reached
+    """
+    @wraps(func)
+    def wrapped(self, *args, **kwargs):
+        remaining_tries = int(C.ANSIBLE_SSH_RETRIES) + 1
+        cmd_summary = u"%s..." % to_text(args[0])
+        conn_password = self.get_option('password') or self._play_context.password
+        for attempt in range(remaining_tries):
+            cmd = args[0]
+            if attempt != 0 and conn_password and isinstance(cmd, list):
+                # If this is a retry, the fd/pipe for sshpass is closed, and we need a new one
+                self.sshpass_pipe = os.pipe()
+                cmd[1] = b'-d' + to_bytes(self.sshpass_pipe[0], nonstring='simplerepr', errors='surrogate_or_strict')
+
+            try:
+                try:
+                    return_tuple = func(self, *args, **kwargs)
+                    if self._play_context.no_log:
+                        display.vvv(u'rc=%s, stdout and stderr censored due to no log' % return_tuple[0], host=self.host)
+                    else:
+                        display.vvv(return_tuple, host=self.host)
+                    # 0 = success
+                    # 1-254 = remote command return code
+                    # 255 could be a failure from the ssh command itself
+                except (AnsibleControlPersistBrokenPipeError):
+                    # Retry one more time because of the ControlPersist broken pipe (see #16731)
+                    cmd = args[0]
+                    if conn_password and isinstance(cmd, list):
+                        # This is a retry, so the fd/pipe for sshpass is closed, and we need a new one
+                        self.sshpass_pipe = os.pipe()
+                        cmd[1] = b'-d' + to_bytes(self.sshpass_pipe[0], nonstring='simplerepr', errors='surrogate_or_strict')
+                    display.vvv(u"RETRYING BECAUSE OF CONTROLPERSIST BROKEN PIPE")
+                    return_tuple = func(self, *args, **kwargs)
+
+                remaining_retries = remaining_tries - attempt - 1
+                _handle_error(remaining_retries, cmd[0], return_tuple, self._play_context.no_log, self.host)
+
+                break
+
+            # 5 = Invalid/incorrect password from sshpass
+            except AnsibleAuthenticationFailure:
+                # Raising this exception, which is subclassed from AnsibleConnectionFailure, prevents further retries
+                raise
+
+            except (AnsibleConnectionFailure, Exception) as e:
+
+                if attempt == remaining_tries - 1:
+                    raise
+                else:
+                    pause = 2 ** attempt - 1
+                    if pause > 30:
+                        pause = 30
+
+                    if isinstance(e, AnsibleConnectionFailure):
+                        msg = u"ssh_retry: attempt: %d, ssh return code is 255. cmd (%s), pausing for %d seconds" % (attempt + 1, cmd_summary, pause)
+                    else:
+                        msg = (u"ssh_retry: attempt: %d, caught exception(%s) from cmd (%s), "
+                               u"pausing for %d seconds" % (attempt + 1, to_text(e), cmd_summary, pause))
+
+                    display.vv(msg, host=self.host)
+
+                    time.sleep(pause)
+                    continue
+
+        return return_tuple
+    return wrapped
+```
+
+### test/units/plugins/connection/test_ssh.py — test_incorrect_password (starts at line 530)
+```
+def test_incorrect_password(self, monkeypatch):
+        monkeypatch.setattr(C, 'HOST_KEY_CHECKING', False)
+        monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 5)
+        monkeypatch.setattr('time.sleep', lambda x: None)
+
+        self.mock_popen_res.stdout.read.side_effect = [b'']
+        self.mock_popen_res.stderr.read.side_effect = [b'Permission denied, please try again.\r\n']
+        type(self.mock_popen_res).returncode = PropertyMock(side_effect=[5] * 4)
+
+        self.mock_selector.select.side_effect = [
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ)],
+            [],
+        ]
+
+        self.mock_selector.get_map.side_effect = lambda: True
+
+        self.conn._build_command = MagicMock()
+        self.conn._build_command.return_value = [b'sshpass', b'-d41', b'ssh', b'-C']
+        self.conn.get_option = MagicMock()
+        self.conn.get_option.return_value = True
+
+        exception_info = pytest.raises(AnsibleAuthenticationFailure, self.conn.exec_command, 'sshpass', 'some data')
+        assert exception_info.value.message == ('Invalid/incorrect username/password. Skipping remaining 5 retries to prevent account lockout: '
+                                                'Permission denied, please try again.')
+        assert self.mock_popen.call_count == 1
+```
+
+### lib/ansible/plugins/connection/ssh.py — _handle_error (starts at line 322)
+```
+def _handle_error(remaining_retries, command, return_tuple, no_log, host, display=display):
+
+    # sshpass errors
+    if command == b'sshpass':
+        # Error 5 is invalid/incorrect password. Raise an exception to prevent retries from locking the account.
+        if return_tuple[0] == 5:
+            msg = 'Invalid/incorrect username/password. Skipping remaining {0} retries to prevent account lockout:'.format(remaining_retries)
+            if remaining_retries <= 0:
+                msg = 'Invalid/incorrect password:'
+            if no_log:
+                msg = '{0} <error censored due to no log>'.format(msg)
+            else:
+                msg = '{0} {1}'.format(msg, to_native(return_tuple[2]).rstrip())
+            raise AnsibleAuthenticationFailure(msg)
+
+        # sshpass returns codes are 1-6. We handle 5 previously, so this catches other scenarios.
+        # No exception is raised, so the connection is retried - except when attempting to use
+        # sshpass_prompt with an sshpass that won't let us pass -P, in which case we fail loudly.
+        elif return_tuple[0] in [1, 2, 3, 4, 6]:
+            msg = 'sshpass error:'
+            if no_log:
+                msg = '{0} <error censored due to no log>'.format(msg)
+            else:
+                details = to_native(return_tuple[2]).rstrip()
+                if "sshpass: invalid option -- 'P'" in details:
+                    details = 'Installed sshpass version does not support customized password prompts. ' \
+                              'Upgrade sshpass to use sshpass_prompt, or otherwise switch to ssh keys.'
+                    raise AnsibleError('{0} {1}'.format(msg, details))
+                msg = '{0} {1}'.format(msg, details)
+
+    if return_tuple[0] == 255:
+        SSH_ERROR = True
+        for signature in b_NOT_SSH_ERRORS:
+            if signature in return_tuple[1]:
+                SSH_ERROR = False
+                break
+
+        if SSH_ERROR:
+            msg = "Failed to connect to the host via ssh:"
+            if no_log:
+                msg = '{0} <error censored due to no log>'.format(msg)
+            else:
+                msg = '{0} {1}'.format(msg, to_native(return_tuple[2]).rstrip())
+            raise AnsibleConnectionFailure(msg)
+
+    # For other errors, no exception is raised so the connection is retried and we only log the messages
+    if 1 <= return_tuple[0] <= 254:
+        msg = u"Failed to connect to the host via ssh:"
+        if no_log:
+            msg = u'{0} <error censored due to no log>'.format(msg)
+        else:
+            msg = u'{0} {1}'.format(msg, to_text(return_tuple[2]).rstrip())
+        display.vvv(msg, host=host)
+```
+
+### lib/ansible/plugins/connection/paramiko_ssh.py — put_file (starts at line 453)
+```
+def put_file(self, in_path, out_path):
+        ''' transfer a file from local to remote '''
+
+        super(Connection, self).put_file(in_path, out_path)
+
+        display.vvv("PUT %s TO %s" % (in_path, out_path), host=self._play_context.remote_addr)
+
+        if not os.path.exists(to_bytes(in_path, errors='surrogate_or_strict')):
+            raise AnsibleFileNotFound("file or module does not exist: %s" % in_path)
+
+        try:
+            self.sftp = self.ssh.open_sftp()
+        except Exception as e:
+            raise AnsibleError("failed to open a SFTP connection (%s)" % e)
+
+        try:
+            self.sftp.put(to_bytes(in_path, errors='surrogate_or_strict'), to_bytes(out_path, errors='surrogate_or_strict'))
+        except IOError:
+            raise AnsibleError("failed to transfer file to %s" % out_path)
+```
+
+### lib/ansible/plugins/cliconf/__init__.py — get_file (starts at line 353)
+```
+def get_file(self, source=None, destination=None, proto='scp', timeout=30):
+        """Fetch file over scp/sftp from remote device
+        :param source: Source file path
+        :param destination: Destination file path
+        :param proto: Protocol to be used for file transfer,
+                      supported protocol: scp and sftp
+        :param timeout: Specifies the wait time to receive response from
+                        remote host before triggering timeout exception
+        :return: None
+        """
+        """Fetch file over scp/sftp from remote device"""
+        ssh = self._connection.paramiko_conn._connect_uncached()
+        if proto == 'scp':
+            if not HAS_SCP:
+                raise AnsibleError("Required library scp is not installed.  Please install it using `pip install scp`")
+            try:
+                with SCPClient(ssh.get_transport(), socket_timeout=timeout) as scp:
+                    scp.get(source, destination)
+            except EOFError:
+                # This appears to be benign.
+                pass
+        elif proto == 'sftp':
+            with ssh.open_sftp() as sftp:
+                sftp.get(source, destination)
+```
+
+### test/units/plugins/connection/test_ssh.py — test_retry_then_success (starts at line 557)
+```
+def test_retry_then_success(self, monkeypatch):
+        monkeypatch.setattr(C, 'HOST_KEY_CHECKING', False)
+        monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 3)
+
+        monkeypatch.setattr('time.sleep', lambda x: None)
+
+        self.mock_popen_res.stdout.read.side_effect = [b"", b"my_stdout\n", b"second_line"]
+        self.mock_popen_res.stderr.read.side_effect = [b"", b"my_stderr"]
+        type(self.mock_popen_res).returncode = PropertyMock(side_effect=[255] * 3 + [0] * 4)
+
+        self.mock_selector.select.side_effect = [
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ)],
+            [],
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ)],
+            []
+        ]
+        self.mock_selector.get_map.side_effect = lambda: True
+
+        self.conn._build_command = MagicMock()
+        self.conn._build_command.return_value = 'ssh'
+        self.conn.get_option = MagicMock()
+        self.conn.get_option.return_value = True
+
+        return_code, b_stdout, b_stderr = self.conn.exec_command('ssh', 'some data')
+        assert return_code == 0
+        assert b_stdout == b'my_stdout\nsecond_line'
+        assert b_stderr == b'my_stderr'
+```
+
+### lib/ansible/plugins/connection/ssh.py — _build_command
+```
+def _build_command(self, binary, subsystem, *other_args):
+        '''
+        Takes a executable (ssh, scp, sftp or wrapper) and optional extra arguments and returns the remote command
+        wrapped in local ssh shell commands and ready for execution.
+
+        :arg binary: actual executable to use to execute command.
+        :arg subsystem: type of executable provided, ssh/sftp/scp, needed because wrappers for ssh might have diff names.
+        :arg other_args: dict of, value pairs passed as arguments to the ssh binary
+
+        '''
+
+        b_command = []
+        conn_password = self.get_option('password') or self._play_context.password
+
+        #
+        # First, the command to invoke
+        #
+
+        # If we want to use password authentication, we have to set up a pipe to
+        # write the password to sshpass.
+
+        if conn_password:
+            if not self._sshpass_available():
+                raise AnsibleError("to use the 'ssh' connection type with passwords, you must install the sshpass program")
+
+            self.sshpass_pipe = os.pipe()
+            b_command += [b'sshpass', b'-d' + to_bytes(self.sshpass_pipe[0], nonstring='simplerepr', errors='surrogate_or_strict')]
+
+            password_prompt = self.get_option('sshpass_prompt')
+            if password_prompt:
+                b_command += [b'-P', to_bytes(password_prompt, errors='surrogate_or_strict')]
+
+        b_command += [to_bytes(binary, errors='surrogate_or_strict')]
+
+        #
+        # Next, additional arguments based on the configuration.
+        #
+
+        # sftp batch mode allows us to correctly catch failed transfers, but can
+        # be disabled if the client side doesn't support the option. However,
+        # sftp batch mode does not prompt for passwords so it must be disabled
+        # if not using controlpersist and using sshpass
+        if subsystem == 'sftp' and C.DEFAULT_SFTP_BATCH_MODE:
+            if conn_password:
+                b_args = [b'-o', b'BatchMode=no']
+                self._add_args(b_command, b_args, u'disable batch mode for sshpass')
+            b_command += [b'-b', b'-']
+
+        if self._play_context.verbosity > 3:
+            b_command.append(b'-vvv')
+
+        #
+        # Next, we add [ssh_connection]ssh_args from ansible.cfg.
+        #
+
+        ssh_args = self.get_option('ssh_args')
+        if ssh_args:
+            b_args = [to_bytes(a, errors='surrogate_or_strict') for a in
+                      self._split_ssh_args(ssh_args)]
+            self._add_args(b_command, b_args, u"ansible.cfg set ssh_args")
+
+        # Now we add various arguments controlled by configuration file settings
+        # (e.g. host_key_checking) or inventory variables (ansible_ssh_port) or
+        # a combination thereof.
+
+        if not C.HOST_KEY_CHECKING:
+            b_args = (b"-o", b"StrictHostKeyChecking=no")
+            self._add_args(b_command, b_args, u"ANSIBLE_HOST_KEY_CHECKING/host_key_checking disabled")
+
+        if self._play_context.port is not None:
+            b_args = (b"-o", b"Port=" + to_bytes(self._play_context.port, nonstring='simplerepr', errors='surrogate_or_strict'))
+            self._add_args(b_command, b_args, u"ANSIBLE_REMOTE_PORT/remote_port/ansible_port set")
+
+        key = self._play_context.private_key_file
+        if key:
+            b_args = (b"-o", b'IdentityFile="' + to_bytes(os.path.expanduser(key), errors='surrogate_or_strict') + b'"')
+            self._add_args(b_command, b_args, u"ANSIBLE_PRIVATE_KEY_FILE/private_key_file/ansible_ssh_private_key_file set")
+
+        if not conn_password:
+            self._add_args(
+                b_command, (
+                    b"-o", b"KbdInteractiveAuthentication=no",
+                    b"-o", b"PreferredAuthentications=gssapi-with-mic,gssapi-keyex,hostbased,publickey",
+                    b"-o", b"PasswordAuthentication=no"
+                ),
+                u"ansible_password/ansible_ssh_password not set"
+            )
+
+        user = self._play_context.remote_user
+        if user:
+            self._add_args(
+                b_command,
+                (b"-o", b'User="%s"' % to_bytes(self._play_context.remote_user, errors='surrogate_or_strict')),
+                u"ANSIBLE_REMOTE_USER/remote_user/ansible_user/user/-u set"
+            )
+
+        self._add_args(
+            b_command,
+            (b"-o", b"ConnectTimeout=" + to_bytes(self._play_context.timeout, errors='surrogate_or_strict', nonstring='simplerepr')),
+            u"ANSIBLE_TIMEOUT/timeout set"
+        )
+
+        # Add in any common or binary-specific arguments from the PlayContext
+        # (i.e. inventory or task settings or overrides on the command line).
+
+        for opt in (u'ssh_common_args', u'{0}_extra_args'.format(subsystem)):
+            attr = getattr(self._play_context, opt, None)
+            if attr is not None:
+                b_args = [to_bytes(a, errors='surrogate_or_strict') for a in self._split_ssh_args(attr)]
+                self._add_args(b_command, b_args, u"PlayContext set %s" % opt)
+
+        # Check if ControlPersist is enabled and add a ControlPath if one hasn't
+        # already been set.
+
+        controlpersist, controlpath = self._persistence_controls(b_command)
+
+        if controlpersist:
+            self._persistent = True
+
+            if not controlpath:
+                cpdir = unfrackpath(self.control_path_dir)
+                b_cpdir = to_bytes(cpdir, errors='surrogate_or_strict')
+
+                # The directory must exist and be writable.
+                makedirs_safe(b_cpdir, 0o700)
+                if not os.access(b_cpdir, os.W_OK):
+                    raise AnsibleError("Cannot write to ControlPath %s" % to_native(cpdir))
+
+                if not self.control_path:
+                    self.control_path = self._create_control_path(
+                        self.host,
+                        self.port,
+                        self.user
+                    )
+                b_args = (b"-o", b"ControlPath=" + to_bytes(self.control_path % dict(directory=cpdir), errors='surrogate_or_strict'))
+                self._add_args(b_command, b_args, u"found only ControlPersist; added ControlPath")
+
+        # Finally, we add any caller-supplied extras.
+        if other_args:
+            b_command += [to_bytes(a) for a in other_args]
+
+        return b_command
+```
+
+### lib/ansible/plugins/connection/ssh.py — Connection
+```
+class Connection(ConnectionBase):
+    ''' ssh based connections '''
+    transport = 'ssh'
+    has_pipelining = True
+    def __init__(self, *args, **kwargs):
+        super(Connection, self).__init__(*args, **kwargs)
+
+        self.host = self._play_context.remote_addr
+        self.port = self._play_context.port
+        self.user = self._play_context.remote_user
+        self.control_path = C.ANSIBLE_SSH_CONTROL_PATH
+        self.control_path_dir = C.ANSIBLE_SSH_CONTROL_PATH_DIR
+
+        # Windows operates differently from a POSIX connection/shell plugin,
+        # we need to set various properties to ensure SSH on Windows continues
+        # to work
+        if getattr(self._shell, "_IS_WINDOWS", False):
+            self.has_native_async = True
+            self.always_pipeline_modules = True
+            self.module_implementation_preferences = ('.ps1', '.exe', '')
+            self.allow_executable = False
+    def _connect(self):
+        ...
+    @staticmethod
+    def _create_control_path(host, port, user, connection=None, pid=None):
+        ...
+    @staticmethod
+    def _sshpass_available():
+        ...
+    @staticmethod
+    def _persistence_controls(b_command):
+        ...
+    def _add_args(self, b_command, b_args, explanation):
+        ...
+    def _build_command(self, binary, subsystem, *other_args):
+        ...
+    def _send_initial_data(self, fh, in_data, ssh_process):
+        ...
+    @staticmethod
+    def _terminate_process(p):
+        ...
+    def _examine_output(self, source, state, b_chunk, sudoable):
+        ...
+    def _bare_run(self, cmd, in_data, sudoable=True, checkrc=True):
+        ...
+    @_ssh_retry
+    def _run(self, cmd, in_data, sudoable=True, checkrc=True):
+        ...
+    @_ssh_retry
+    def _file_transport_command(self, in_path, out_path, sftp_action):
+        ...
+    def _escape_win_path(self, path):
+        ...
+    def exec_command(self, cmd, in_data=None, sudoable=True):
+        ...
+    def put_file(self, in_path, out_path):
+        ...
+    def fetch_file(self, in_path, out_path):
+        ...
+    def reset(self):
+        ...
+    def close(self):
+        ...
+```
+
+### lib/ansible/plugins/connection/ssh.py — _bare_run
+```
+def _bare_run(self, cmd, in_data, sudoable=True, checkrc=True):
+        '''
+        Starts the command and communicates with it until it ends.
+        '''
+
+        # We don't use _shell.quote as this is run on the controller and independent from the shell plugin chosen
+        display_cmd = u' '.join(shlex_quote(to_text(c)) for c in cmd)
+        display.vvv(u'SSH: EXEC {0}'.format(display_cmd), host=self.host)
+
+        # Start the given command. If we don't need to pipeline data, we can try
+        # to use a pseudo-tty (ssh will have been invoked with -tt). If we are
+        # pipelining data, or can't create a pty, we fall back to using plain
+        # old pipes.
+
+        p = None
+
+        if isinstance(cmd, (text_type, binary_type)):
+            cmd = to_bytes(cmd)
+        else:
+            cmd = list(map(to_bytes, cmd))
+
+        conn_password = self.get_option('password') or self._play_context.password
+
+        if not in_data:
+            try:
+                # Make sure stdin is a proper pty to avoid tcgetattr errors
+                master, slave = pty.openpty()
+                if PY3 and conn_password:
+                    # pylint: disable=unexpected-keyword-arg
+                    p = subprocess.Popen(cmd, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=self.sshpass_pipe)
+                else:
+                    p = subprocess.Popen(cmd, stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                stdin = os.fdopen(master, 'wb', 0)
+                os.close(slave)
+            except (OSError, IOError):
+                p = None
+
+        if not p:
+            try:
+                if PY3 and conn_password:
+                    # pylint: disable=unexpected-keyword-arg
+                    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE, pass_fds=self.sshpass_pipe)
+                else:
+                    p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.PIPE)
+                stdin = p.stdin
+            except (OSError, IOError) as e:
+                raise AnsibleError('Unable to execute ssh command line on a controller due to: %s' % to_native(e))
+
+        # If we are using SSH password authentication, write the password into
+        # the pipe we opened in _build_command.
+
+        if conn_password:
+            os.close(self.sshpass_pipe[0])
+            try:
+                os.write(self.sshpass_pipe[1], to_bytes(conn_password) + b'\n')
+            except OSError as e:
+                # Ignore broken pipe errors if the sshpass process has exited.
+                if e.errno != errno.EPIPE or p.poll() is None:
+                    raise
+            os.close(self.sshpass_pipe[1])
+
+        #
+        # SSH state machine
+        #
+
+        # Now we read and accumulate output from the running process until it
+        # exits. Depending on the circumstances, we may also need to write an
+        # escalation password and/or pipelined input to the process.
+
+        states = [
+            'awaiting_prompt', 'awaiting_escalation', 'ready_to_send', 'awaiting_exit'
+        ]
+
+        # Are we requesting privilege escalation? Right now, we may be invoked
+        # to execute sftp/scp with sudoable=True, but we can request escalation
+        # only when using ssh. Otherwise we can send initial data straightaway.
+
+        state = states.index('ready_to_send')
+        if to_bytes(self.get_option('ssh_executable')) in cmd and sudoable:
+            prompt = getattr(self.become, 'prompt', None)
+            if prompt:
+                # We're requesting escalation with a password, so we have to
+                # wait for a password prompt.
+                state = states.index('awaiting_prompt')
+                display.debug(u'Initial state: %s: %s' % (states[state], to_text(prompt)))
+            elif self.become and self.become.success:
+                # We're requesting escalation without a password, so we have to
+                # detect success/failure before sending any initial data.
+                state = states.index('awaiting_escalation')
+                display.debug(u'Initial state: %s: %s' % (states[state], to_text(self.become.success)))
+
+        # We store accumulated stdout and stderr output from the process here,
+        # but strip any privilege escalation prompt/confirmation lines first.
+        # Output is accumulated into tmp_*, complete lines are extracted into
+        # an array, then checked and removed or copied to stdout or stderr. We
+        # set any flags based on examining the output in self._flags.
+
+        b_stdout = b_stderr = b''
+        b_tmp_stdout = b_tmp_stderr = b''
+
+        self._flags = dict(
+            become_prompt=False, become_success=False,
+            become_error=False, become_nopasswd_error=False
+        )
+
+        # select timeout should be longer than the connect timeout, otherwise
+        # they will race each other when we can't connect, and the connect
+        # timeout usually fails
+        timeout = 2 + self._play_context.timeout
+        for fd in (p.stdout, p.stderr):
+            fcntl.fcntl(fd, fcntl.F_SETFL, fcntl.fcntl(fd, fcntl.F_GETFL) | os.O_NONBLOCK)
+
+        # TODO: bcoca would like to use SelectSelector() when open
+        # filehandles is low, then switch to more efficient ones when higher.
+        # select is faster when filehandles is low.
+        selector = selectors.DefaultSelector()
+        selector.register(p.stdout, selectors.EVENT_READ)
+        selector.register(p.stderr, selectors.EVENT_READ)
+
+        # If we can send initial data without waiting for anything, we do so
+        # before we start polling
+        if states[state] == 'ready_to_send' and in_data:
+            self._send_initial_data(stdin, in_data, p)
+            state += 1
+
+        try:
+            while True:
+                poll = p.poll()
+                events = selector.select(timeout)
+
+                # We pay attention to timeouts only while negotiating a prompt.
+
+                if not events:
+                    # We timed out
+                    if state <= states.index('awaiting_escalation'):
+                        # If the process has already exited, then it's not really a
+                        # timeout; we'll let the normal error handling deal with it.
+                        if poll is not None:
+                            break
+                        self._terminate_process(p)
+                        raise AnsibleError('Timeout (%ds) waiting for privilege escalation prompt: %s' % (timeout, to_native(b_stdout)))
+
+                # Read whatever output is available on stdout and stderr, and stop
+                # listening to the pipe if it's been closed.
+
+                for key, event in events:
+                    if key.fileobj == p.stdout:
+                        b_chunk = p.stdout.read()
+                        if b_chunk == b'':
+                            # stdout has been closed, stop watching it
+                            selector.unregister(p.stdout)
+                            # When ssh has ControlMaster (+ControlPath/Persist) enabled, the
+                            # first connection goes into the background and we never see EOF
+                            # on stderr. If we see EOF on stdout, lower the select timeout
+                            # to reduce the time wasted selecting on stderr if we observe
+                            # that the process has not yet existed after this EOF. Otherwise
+                            # we may spend a long timeout period waiting for an EOF that is
+                            # not going to arrive until the persisted connection closes.
+                            timeout = 1
+                        b_tmp_stdout += b_chunk
+                        display.debug(u"stdout chunk (state=%s):\n>>>%s<<<\n" % (state, to_text(b_chunk)))
+                    elif key.fileobj == p.stderr:
+                        b_chunk = p.stderr.read()
+                        if b_chunk == b'':
+                            # stderr has been closed, stop watching it
+                            selector.unregister(p.stderr)
+                        b_tmp_stderr += b_chunk
+                        display.debug("stderr chunk (state=%s):\n>>>%s<<<\n" % (state, to_text(b_chunk)))
+
+                # We examine the output line-by-line until we have negotiated any
+                # privilege escalation prompt and subsequent success/error message.
+                # Afterwards, we can accumulate output without looking at it.
+
+                if state < states.index('ready_to_send'):
+                    if b_tmp_stdout:
+                        b_output, b_unprocessed = self._examine_output('stdout', states[state], b_tmp_stdout, sudoable)
+                        b_stdout += b_output
+                        b_tmp_stdout = b_unprocessed
+
+                    if b_tmp_stderr:
+                        b_output, b_unprocessed = self._examine_output('stderr', states[state], b_tmp_stderr, sudoable)
+                        b_stderr += b_output
+                        b_tmp_stderr = b_unprocessed
+                else:
+                    b_stdout += b_tmp_stdout
+                    b_stderr += b_tmp_stderr
+                    b_tmp_stdout = b_tmp_stderr = b''
+
+                # If we see a privilege escalation prompt, we send the password.
+                # (If we're expecting a prompt but the escalation succeeds, we
+                # didn't need the password and can carry on regardless.)
+
+                if states[state] == 'awaiting_prompt':
+                    if self._flags['become_prompt']:
+                        display.debug(u'Sending become_password in response to prompt')
+                        become_pass = self.become.get_option('become_pass', playcontext=self._play_context)
+                        stdin.write(to_bytes(become_pass, errors='surrogate_or_strict') + b'\n')
+                        # On python3 stdin is a BufferedWriter, and we don't have a guarantee
+                        # that the write will happen without a flush
+                        stdin.flush()
+                        self._flags['become_prompt'] = False
+                        state += 1
+                    elif self._flags['become_success']:
+                        state += 1
+
+                # We've requested escalation (with or without a password), now we
+                # wait for an error message or a successful escalation.
+
+                if states[state] == 'awaiting_escalation':
+                    if self._flags['become_success']:
+                        display.vvv(u'Escalation succeeded')
+                        self._flags['become_success'] = False
+                        state += 1
+                    elif self._flags['become_error']:
+                        display.vvv(u'Escalation failed')
+                        self._terminate_process(p)
+                        self._flags['become_error'] = False
+                        raise AnsibleError('Incorrect %s password' % self.become.name)
+                    elif self._flags['become_nopasswd_error']:
+                        display.vvv(u'Escalation requires password')
+                        self._terminate_process(p)
+                        self._flags['become_nopasswd_error'] = False
+                        raise AnsibleError('Missing %s password' % self.become.name)
+                    elif self._flags['become_prompt']:
+                        # This shouldn't happen, because we should see the "Sorry,
+                        # try again" message first.
+                        display.vvv(u'Escalation prompt repeated')
+                        self._terminate_process(p)
+                        self._flags['become_prompt'] = False
+                        raise AnsibleError('Incorrect %s password' % self.become.name)
+
+                # Once we're sure that the privilege escalation prompt, if any, has
+                # been dealt with, we can send any initial data and start waiting
+                # for output.
+
+                if states[state] == 'ready_to_send':
+                    if in_data:
+                        self._send_initial_data(stdin, in_data, p)
+                    state += 1
+
+                # Now we're awaiting_exit: has the child process exited? If it has,
+                # and we've read all available output from it, we're done.
+
+                if poll is not None:
+                    if not selector.get_map() or not events:
+                        break
+                    # We should not see further writes to the stdout/stderr file
+                    # descriptors after the process has closed, set the select
+                    # timeout to gather any last writes we may have missed.
+                    timeout = 0
+                    continue
+
+                # If the process has not yet exited, but we've already read EOF from
+                # its stdout and stderr (and thus no longer watching any file
+                # descriptors), we can just wait for it to exit.
+
+                elif not selector.get_map():
+                    p.wait()
+                    break
+
+                # Otherwise there may still be outstanding data to read.
+        finally:
+            selector.close()
+            # close stdin, stdout, and stderr after process is terminated and
+            # stdout/stderr are read completely (see also issues #848, #64768).
+            stdin.close()
+            p.stdout.close()
+            p.stderr.close()
+
+        if C.HOST_KEY_CHECKING:
+            if cmd[0] == b"sshpass" and p.returncode == 6:
+                raise AnsibleError('Using a SSH password instead of a key is not possible because Host Key checking is enabled and sshpass does not support '
+                                   'this.  Please add this host\'s fingerprint to your known_hosts file to manage this host.')
+
+        controlpersisterror = b'Bad configuration option: ControlPersist' in b_stderr or b'unknown configuration option: ControlPersist' in b_stderr
+        if p.returncode != 0 and controlpersisterror:
+            raise AnsibleError('using -c ssh on certain older ssh versions may not support ControlPersist, set ANSIBLE_SSH_ARGS="" '
+                               '(or ssh_args in [ssh_connection] section of the config file) before running again')
+
+        # If we find a broken pipe because of ControlPersist timeout expiring (see #16731),
+        # we raise a special exception so that we can retry a connection.
+        controlpersist_broken_pipe = b'mux_client_hello_exchange: write packet: Broken pipe' in b_stderr
+        if p.returncode == 255:
+
+            additional = to_native(b_stderr)
+            if controlpersist_broken_pipe:
+                raise AnsibleControlPersistBrokenPipeError('Data could not be sent because of ControlPersist broken pipe: %s' % additional)
+
+            elif in_data and checkrc:
+                raise AnsibleConnectionFailure('Data could not be sent to remote host "%s". Make sure this host can be reached over ssh: %s'
+                                               % (self.host, additional))
+
+        return (p.returncode, b_stdout, b_stderr)
+```
+
+### lib/ansible/plugins/__init__.py — get_option
+```
+def get_option(self, option, hostvars=None):
+        if option not in self._options:
+            try:
+                option_value = C.config.get_config_value(option, plugin_type=get_plugin_class(self), plugin_name=self._load_name, variables=hostvars)
+            except AnsibleError as e:
+                raise KeyError(to_native(e))
+            self.set_option(option, option_value)
+        return self._options.get(option)
+```
+
+### test/units/plugins/connection/test_ssh.py — test_abitrary_exceptions
+```
+def test_abitrary_exceptions(self, monkeypatch):
+        monkeypatch.setattr(C, 'HOST_KEY_CHECKING', False)
+        monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 9)
+
+        monkeypatch.setattr('time.sleep', lambda x: None)
+
+        self.conn._build_command = MagicMock()
+        self.conn._build_command.return_value = 'ssh'
+        self.conn.get_option = MagicMock()
+        self.conn.get_option.return_value = True
+
+        self.mock_popen.side_effect = [Exception('bad')] * 10
+        pytest.raises(Exception, self.conn.exec_command, 'ssh', 'some data')
+        assert self.mock_popen.call_count == 10
+```
+
+### lib/ansible/config/base.yml — DEFAULT_SCP_IF_SSH
+```
+DEFAULT_SCP_IF_SSH:
+  # TODO: move to ssh plugin
+  default: smart
+  description:
+    - "Preferred method to use when transferring files over ssh."
+    - When set to smart, Ansible will try them until one succeeds or they all fail.
+    - If set to True, it will force 'scp', if False it will use 'sftp'.
+  env: [{name: ANSIBLE_SCP_IF_SSH}]
+  ini:
+  - {key: scp_if_ssh, section: ssh_connection}
+```
+
+### test/units/plugins/connection/test_ssh.py — test_put_file_retries
+```
+def test_put_file_retries(self, monkeypatch):
+        monkeypatch.setattr(C, 'HOST_KEY_CHECKING', False)
+        monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 3)
+
+        monkeypatch.setattr('time.sleep', lambda x: None)
+        monkeypatch.setattr('ansible.plugins.connection.ssh.os.path.exists', lambda x: True)
+
+        self.mock_popen_res.stdout.read.side_effect = [b"", b"my_stdout\n", b"second_line"]
+        self.mock_popen_res.stderr.read.side_effect = [b"", b"my_stderr"]
+        type(self.mock_popen_res).returncode = PropertyMock(side_effect=[255] * 4 + [0] * 4)
+
+        self.mock_selector.select.side_effect = [
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ)],
+            [],
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ)],
+            []
+        ]
+        self.mock_selector.get_map.side_effect = lambda: True
+
+        self.conn._build_command = MagicMock()
+        self.conn._build_command.return_value = 'sftp'
+
+        return_code, b_stdout, b_stderr = self.conn.put_file('/path/to/in/file', '/path/to/dest/file')
+        assert return_code == 0
+        assert b_stdout == b"my_stdout\nsecond_line"
+        assert b_stderr == b"my_stderr"
+        assert self.mock_popen.call_count == 2
+```
+
+### test/units/plugins/connection/test_ssh.py — test_multiple_failures
+```
+def test_multiple_failures(self, monkeypatch):
+        monkeypatch.setattr(C, 'HOST_KEY_CHECKING', False)
+        monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 9)
+
+        monkeypatch.setattr('time.sleep', lambda x: None)
+
+        self.mock_popen_res.stdout.read.side_effect = [b""] * 10
+        self.mock_popen_res.stderr.read.side_effect = [b""] * 10
+        type(self.mock_popen_res).returncode = PropertyMock(side_effect=[255] * 30)
+
+        self.mock_selector.select.side_effect = [
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ)],
+            [],
+        ] * 10
+        self.mock_selector.get_map.side_effect = lambda: True
+
+        self.conn._build_command = MagicMock()
+        self.conn._build_command.return_value = 'ssh'
+        self.conn.get_option = MagicMock()
+        self.conn.get_option.return_value = True
+
+        pytest.raises(AnsibleConnectionFailure, self.conn.exec_command, 'ssh', 'some data')
+        assert self.mock_popen.call_count == 10
+```
+
+### lib/ansible/plugins/connection/ssh.py — fetch_file
+```
+def fetch_file(self, in_path, out_path):
+        ''' fetch a file from remote to local '''
+
+        super(Connection, self).fetch_file(in_path, out_path)
+
+        display.vvv(u"FETCH {0} TO {1}".format(in_path, out_path), host=self.host)
+
+        # need to add / if path is rooted
+        if getattr(self._shell, "_IS_WINDOWS", False):
+            in_path = self._escape_win_path(in_path)
+
+        return self._file_transport_command(in_path, out_path, 'get')
+```
+
+### lib/ansible/config/base.yml — ANSIBLE_SSH_RETRIES
+```
+ANSIBLE_SSH_RETRIES:
+  # TODO: move to ssh plugin
+  default: 0
+  description: Number of attempts to establish a connection before we give up and report the host as 'UNREACHABLE'
+  env: [{name: ANSIBLE_SSH_RETRIES}]
+  ini:
+  - {key: retries, section: ssh_connection}
+  type: integer
+  yaml: {key: ssh_connection.retries}
+```
+
+### test/units/plugins/connection/test_ssh.py — test_fetch_file_retries
+```
+def test_fetch_file_retries(self, monkeypatch):
+        monkeypatch.setattr(C, 'HOST_KEY_CHECKING', False)
+        monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 3)
+
+        monkeypatch.setattr('time.sleep', lambda x: None)
+        monkeypatch.setattr('ansible.plugins.connection.ssh.os.path.exists', lambda x: True)
+
+        self.mock_popen_res.stdout.read.side_effect = [b"", b"my_stdout\n", b"second_line"]
+        self.mock_popen_res.stderr.read.side_effect = [b"", b"my_stderr"]
+        type(self.mock_popen_res).returncode = PropertyMock(side_effect=[255] * 4 + [0] * 4)
+
+        self.mock_selector.select.side_effect = [
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ)],
+            [],
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ)],
+            []
+        ]
+        self.mock_selector.get_map.side_effect = lambda: True
+
+        self.conn._build_command = MagicMock()
+        self.conn._build_command.return_value = 'sftp'
+
+        return_code, b_stdout, b_stderr = self.conn.fetch_file('/path/to/in/file', '/path/to/dest/file')
+        assert return_code == 0
+        assert b_stdout == b"my_stdout\nsecond_line"
+        assert b_stderr == b"my_stderr"
+        assert self.mock_popen.call_count == 2
+```
+
+### lib/ansible/plugins/connection/ssh.py — put_file
+```
+def put_file(self, in_path, out_path):
+        ''' transfer a file from local to remote '''
+
+        super(Connection, self).put_file(in_path, out_path)
+
+        display.vvv(u"PUT {0} TO {1}".format(in_path, out_path), host=self.host)
+        if not os.path.exists(to_bytes(in_path, errors='surrogate_or_strict')):
+            raise AnsibleFileNotFound("file or module does not exist: {0}".format(to_native(in_path)))
+
+        if getattr(self._shell, "_IS_WINDOWS", False):
+            out_path = self._escape_win_path(out_path)
+
+        return self._file_transport_command(in_path, out_path, 'put')
+```
+
+### lib/ansible/config/base.yml — ANSIBLE_SSH_RETRIES.env
+```
+env: [{name: ANSIBLE_SSH_RETRIES}]
+```
+
+### lib/ansible/plugins/connection/ssh.py — _run
+```
+def _run(self, cmd, in_data, sudoable=True, checkrc=True):
+        """Wrapper around _bare_run that retries the connection
+        """
+        return self._bare_run(cmd, in_data, sudoable=sudoable, checkrc=checkrc)
+```
+
+### lib/ansible/plugins/connection/ssh.py — reset
+```
+def reset(self):
+        # If we have a persistent ssh connection (ControlPersist), we can ask it to stop listening.
+        cmd = self._build_command(self.get_option('ssh_executable') or self._play_context.ssh_executable, 'ssh', '-O', 'stop', self.host)
+        controlpersist, controlpath = self._persistence_controls(cmd)
+        cp_arg = [a for a in cmd if a.startswith(b"ControlPath=")]
+
+        # only run the reset if the ControlPath already exists or if it isn't
+        # configured and ControlPersist is set
+        run_reset = False
+        if controlpersist and len(cp_arg) > 0:
+            cp_path = cp_arg[0].split(b"=", 1)[-1]
+            if os.path.exists(cp_path):
+                run_reset = True
+        elif controlpersist:
+            run_reset = True
+
+        if run_reset:
+            display.vvv(u'sending stop: %s' % to_text(cmd))
+            p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            stdout, stderr = p.communicate()
+            status_code = p.wait()
+            if status_code != 0:
+                display.warning(u"Failed to reset connection:%s" % to_text(stderr))
+
+        self.close()
+```
+
+### lib/ansible/plugins/connection/ssh.py — exec_command
+```
+    #
+    # Main public methods
+    #
+def exec_command(self, cmd, in_data=None, sudoable=True):
+        ''' run a command on the remote host '''
+
+        super(Connection, self).exec_command(cmd, in_data=in_data, sudoable=sudoable)
+
+        display.vvv(u"ESTABLISH SSH CONNECTION FOR USER: {0}".format(self._play_context.remote_user), host=self._play_context.remote_addr)
+
+        if getattr(self._shell, "_IS_WINDOWS", False):
+            # Become method 'runas' is done in the wrapper that is executed,
+            # need to disable sudoable so the bare_run is not waiting for a
+            # prompt that will not occur
+            sudoable = False
+
+            # Make sure our first command is to set the console encoding to
+            # utf-8, this must be done via chcp to get utf-8 (65001)
+            cmd_parts = ["chcp.com", "65001", self._shell._SHELL_REDIRECT_ALLNULL, self._shell._SHELL_AND]
+            cmd_parts.extend(self._shell._encode_script(cmd, as_list=True, strict_mode=False, preserve_rc=False))
+            cmd = ' '.join(cmd_parts)
+
+        # we can only use tty when we are not pipelining the modules. piping
+        # data into /usr/bin/python inside a tty automatically invokes the
+        # python interactive-mode but the modules are not compatible with the
+        # interactive-mode ("unexpected indent" mainly because of empty lines)
+
+        ssh_executable = self.get_option('ssh_executable') or self._play_context.ssh_executable
+
+        # -tt can cause various issues in some environments so allow the user
+        # to disable it as a troubleshooting method.
+        use_tty = self.get_option('use_tty')
+
+        if not in_data and sudoable and use_tty:
+            args = ('-tt', self.host, cmd)
+        else:
+            args = (self.host, cmd)
+
+        cmd = self._build_command(ssh_executable, 'ssh', *args)
+        (returncode, stdout, stderr) = self._run(cmd, in_data, sudoable=sudoable)
+
+        # When running on Windows, stderr may contain CLIXML encoded output
+        if getattr(self._shell, "_IS_WINDOWS", False) and stderr.startswith(b"#< CLIXML"):
+            stderr = _parse_clixml(stderr)
+
+        return (returncode, stdout, stderr)
+```
+
+### lib/ansible/plugins/connection/ssh.py — DOCUMENTATION
+```
+DOCUMENTATION = '''
+    name: ssh
+    short_description: connect via ssh client binary
+    description:
+        - This connection plugin allows ansible to communicate to the target machines via normal ssh command line.
+        - Ansible does not expose a channel to allow communication between the user and the ssh process to accept
+          a password manually to decrypt an ssh key when using this connection plugin (which is the default). The
+          use of ``ssh-agent`` is highly recommended.
+    author: ansible (@core)
+    extends_documentation_fragment:
+        - connection_pipelining
+    version_added: historical
+    options:
+      host:
+          description: Hostname/ip to connect to.
+          default: inventory_hostname
+          vars:
+               - name: ansible_host
+               - name: ansible_ssh_host
+      host_key_checking:
+          description: Determines if ssh should check host keys
+          type: boolean
+          ini:
+              - section: defaults
+                key: 'host_key_checking'
+              - section: ssh_connection
+                key: 'host_key_checking'
+                version_added: '2.5'
+          env:
+              - name: ANSIBLE_HOST_KEY_CHECKING
+              - name: ANSIBLE_SSH_HOST_KEY_CHECKING
+                version_added: '2.5'
+          vars:
+              - name: ansible_host_key_checking
+                version_added: '2.5'
+              - name: ansible_ssh_host_key_checking
+                version_added: '2.5'
+      password:
+          description: Authentication password for the C(remote_user). Can be supplied as CLI option.
+          vars:
+              - name: ansible_password
+              - name: ansible_ssh_pass
+              - name: ansible_ssh_password
+      sshpass_prompt:
+          description: Password prompt that sshpass should search for. Supported by sshpass 1.06 and up.
+          default: ''
+          ini:
+              - section: 'ssh_connection'
+                key: 'sshpass_prompt'
+          env:
+              - name: ANSIBLE_SSHPASS_PROMPT
+          vars:
+              - name: ansible_sshpass_prompt
+          version_added: '2.10'
+      ssh_args:
+          description: Arguments to pass to all ssh cli tools
+          default: '-C -o ControlMaster=auto -o ControlPersist=60s'
+          ini:
+              - section: 'ssh_connection'
+                key: 'ssh_args'
+          env:
+              - name: ANSIBLE_SSH_ARGS
+          vars:
+              - name: ansible_ssh_args
+                version_added: '2.7'
+      ssh_common_args:
+          description: Common extra args for all ssh CLI tools
+          ini:
+              - section: 'ssh_connection'
+                key: 'ssh_common_args'
+                version_added: '2.7'
+          env:
+              - name: ANSIBLE_SSH_COMMON_ARGS
+                version_added: '2.7'
+          vars:
+              - name: ansible_ssh_common_args
+      ssh_executable:
+          default: ssh
+          description:
+            - This defines the location of the ssh binary. It defaults to ``ssh`` which will use the first ssh binary available in $PATH.
+            - This option is usually not required, it might be useful when access to system ssh is restricted,
+              or when using ssh wrappers to connect to remote hosts.
+          env: [{name: ANSIBLE_SSH_EXECUTABLE}]
+          ini:
+          - {key: ssh_executable, section: ssh_connection}
+          #const: ANSIBLE_SSH_EXECUTABLE
+          version_added: "2.2"
+          vars:
+              - name: ansible_ssh_executable
+                version_added: '2.7'
+      sftp_executable:
+          default: sftp
+          description:
+            - This defines the location of the sftp binary. It defaults to ``sftp`` which will use the first binary available in $PATH.
+          env: [{name: ANSIBLE_SFTP_EXECUTABLE}]
+          ini:
+          - {key: sftp_executable, section: ssh_connection}
+          version_added: "2.6"
+          vars:
+              - name: ansible_sftp_executable
+                version_added: '2.7'
+      scp_executable:
+          default: scp
+          description:
+            - This defines the location of the scp binary. It defaults to `scp` which will use the first binary available in $PATH.
+          env: [{name: ANSIBLE_SCP_EXECUTABLE}]
+          ini:
+          - {key: scp_executable, section: ssh_connection}
+          version_added: "2.6"
+          vars:
+              - name: ansible_scp_executable
+                version_added: '2.7'
+      scp_extra_args:
+          description: Extra exclusive to the ``scp`` CLI
+          vars:
+              - name: ansible_scp_extra_args
+          env:
+            - name: ANSIBLE_SCP_EXTRA_ARGS
+              version_added: '2.7'
+          ini:
+            - key: scp_extra_args
+              section: ssh_connection
+              version_added: '2.7'
+      sftp_extra_args:
+          description: Extra exclusive to the ``sftp`` CLI
+          vars:
+              - name: ansible_sftp_extra_args
+          env:
+            - name: ANSIBLE_SFTP_EXTRA_ARGS
+              version_added: '2.7'
+          ini:
+            - key: sftp_extra_args
+              section: ssh_connection
+              version_added: '2.7'
+      ssh_extra_args:
+          description: Extra exclusive to the 'ssh' CLI
+          vars:
+              - name: ansible_ssh_extra_args
+          env:
+            - name: ANSIBLE_SSH_EXTRA_ARGS
+              version_added: '2.7'
+          ini:
+            - key: ssh_extra_args
+              section: ssh_connection
+              version_added: '2.7'
+      retries:
+          # constant: ANSIBLE_SSH_RETRIES
+          description: Number of attempts to connect.
+          default: 3
+          type: integer
+          env:
+            - name: ANSIBLE_SSH_RETRIES
+          ini:
+            - section: connection
+              key: retries
+            - section: ssh_connection
+              key: retries
+          vars:
+            - name: ansible_ssh_retries
+              version_added: '2.7'
+      port:
+          description: Remote port to connect to.
+          type: int
+          default: 22
+          ini:
+            - section: defaults
+              key: remote_port
+          env:
+            - name: ANSIBLE_REMOTE_PORT
+          vars:
+            - name: ansible_port
+            - name: ansible_ssh_port
+      remote_user:
+          description:
+              - User name with which to login to the remote server, normally set by the remote_user keyword.
+              - If no user is supplied, Ansible will let the ssh client binary choose the user as it normally
+          ini:
+            - section: defaults
+              key: remote_user
+          env:
+            - name: ANSIBLE_REMOTE_USER
+          vars:
+            - name: ansible_user
+            - name: ansible_ssh_user
+      pipelining:
+          env:
+            - name: ANSIBLE_PIPELINING
+            - name: ANSIBLE_SSH_PIPELINING
+          ini:
+            - section: connection
+              key: pipelining
+            - section: ssh_connection
+              key: pipelining
+          vars:
+            - name: ansible_pipelining
+            - name: ansible_ssh_pipelining
+      private_key_file:
+          description:
+              - Path to private key file to use for authentication
+          ini:
+            - section: defaults
+              key: private_key_file
+          env:
+            - name: ANSIBLE_PRIVATE_KEY_FILE
+          vars:
+            - name: ansible_private_key_file
+            - name: ansible_ssh_private_key_file
+
+      control_path:
+        description:
+          - This is the location to save ssh's ControlPath sockets, it uses ssh's variable substitution.
+          - Since 2.3, if null, ansible will generate a unique hash. Use `%(directory)s` to indicate where to use the control dir path setting.
+        env:
+          - name: ANSIBLE_SSH_CONTROL_PATH
+        ini:
+          - key: control_path
+            section: ssh_connection
+        vars:
+          - name: ansible_control_path
+            version_added: '2.7'
+      control_path_dir:
+        default: ~/.ansible/cp
+        description:
+          - This sets the directory to use for ssh control path if the control path setting is null.
+          - Also, provides the `%(directory)s` variable for the control path setting.
+        env:
+          - name: ANSIBLE_SSH_CONTROL_PATH_DIR
+        ini:
+          - section: ssh_connection
+            key: control_path_dir
+        vars:
+          - name: ansible_control_path_dir
+            version_added: '2.7'
+      sftp_batch_mode:
+        default: 'yes'
+        description: 'TODO: write it'
+        env: [{name: ANSIBLE_SFTP_BATCH_MODE}]
+        ini:
+        - {key: sftp_batch_mode, section: ssh_connection}
+        type: bool
+        vars:
+          - name: ansible_sftp_batch_mode
+            version_added: '2.7'
+      scp_if_ssh:
+        default: smart
+        description:
+          - "Preferred method to use when transfering files over ssh"
+          - When set to smart, Ansible will try them until one succeeds or they all fail
+          - If set to True, it will force 'scp', if False it will use 'sftp'
+        env: [{name: ANSIBLE_SCP_IF_SSH}]
+        ini:
+        - {key: scp_if_ssh, section: ssh_connection}
+        vars:
+          - name: ansible_scp_if_ssh
+            version_added: '2.7'
+      use_tty:
+        version_added: '2.5'
+        default: 'yes'
+        description: add -tt to ssh commands to force tty allocation
+        env: [{name: ANSIBLE_SSH_USETTY}]
+        ini:
+        - {key: usetty, section: ssh_connection}
+        type: bool
+        vars:
+          - name: ansible_ssh_use_tty
+            version_added: '2.7'
+'''
+```
+
+### test/units/plugins/connection/test_ssh.py — test_plugins_connection_ssh_put_file
+```
+def test_plugins_connection_ssh_put_file(self, mock_ospe, mock_sleep):
+        pc = PlayContext()
+        new_stdin = StringIO()
+        conn = connection_loader.get('ssh', pc, new_stdin)
+        conn._build_command = MagicMock()
+        conn._bare_run = MagicMock()
+
+        mock_ospe.return_value = True
+        conn._build_command.return_value = 'some command to run'
+        conn._bare_run.return_value = (0, '', '')
+        conn.host = "some_host"
+
+        C.ANSIBLE_SSH_RETRIES = 9
+
+        # Test with C.DEFAULT_SCP_IF_SSH set to smart
+        # Test when SFTP works
+        C.DEFAULT_SCP_IF_SSH = 'smart'
+        expected_in_data = b' '.join((b'put', to_bytes(shlex_quote('/path/to/in/file')), to_bytes(shlex_quote('/path/to/dest/file')))) + b'\n'
+        conn.put_file('/path/to/in/file', '/path/to/dest/file')
+        conn._bare_run.assert_called_with('some command to run', expected_in_data, checkrc=False)
+
+        # Test when SFTP doesn't work but SCP does
+        conn._bare_run.side_effect = [(1, 'stdout', 'some errors'), (0, '', '')]
+        conn.put_file('/path/to/in/file', '/path/to/dest/file')
+        conn._bare_run.assert_called_with('some command to run', None, checkrc=False)
+        conn._bare_run.side_effect = None
+
+        # test with C.DEFAULT_SCP_IF_SSH enabled
+        C.DEFAULT_SCP_IF_SSH = True
+        conn.put_file('/path/to/in/file', '/path/to/dest/file')
+        conn._bare_run.assert_called_with('some command to run', None, checkrc=False)
+
+        conn.put_file(u'/path/to/in/file/with/unicode-fö〩', u'/path/to/dest/file/with/unicode-fö〩')
+        conn._bare_run.assert_called_with('some command to run', None, checkrc=False)
+
+        # test with C.DEFAULT_SCP_IF_SSH disabled
+        C.DEFAULT_SCP_IF_SSH = False
+        expected_in_data = b' '.join((b'put', to_bytes(shlex_quote('/path/to/in/file')), to_bytes(shlex_quote('/path/to/dest/file')))) + b'\n'
+        conn.put_file('/path/to/in/file', '/path/to/dest/file')
+        conn._bare_run.assert_called_with('some command to run', expected_in_data, checkrc=False)
+
+        expected_in_data = b' '.join((b'put',
+                                      to_bytes(shlex_quote('/path/to/in/file/with/unicode-fö〩')),
+                                      to_bytes(shlex_quote('/path/to/dest/file/with/unicode-fö〩')))) + b'\n'
+        conn.put_file(u'/path/to/in/file/with/unicode-fö〩', u'/path/to/dest/file/with/unicode-fö〩')
+        conn._bare_run.assert_called_with('some command to run', expected_in_data, checkrc=False)
+
+        # test that a non-zero rc raises an error
+        conn._bare_run.return_value = (1, 'stdout', 'some errors')
+        self.assertRaises(AnsibleError, conn.put_file, '/path/to/bad/file', '/remote/path/to/file')
+
+        # test that a not-found path raises an error
+        mock_ospe.return_value = False
+        conn._bare_run.return_value = (0, 'stdout', '')
+        self.assertRaises(AnsibleFileNotFound, conn.put_file, '/path/to/bad/file', '/remote/path/to/file')
+```
+
+### test/units/plugins/connection/test_ssh.py — test_plugins_connection_ssh_fetch_file
+```
+def test_plugins_connection_ssh_fetch_file(self, mock_sleep):
+        pc = PlayContext()
+        new_stdin = StringIO()
+        conn = connection_loader.get('ssh', pc, new_stdin)
+        conn._build_command = MagicMock()
+        conn._bare_run = MagicMock()
+        conn._load_name = 'ssh'
+
+        conn._build_command.return_value = 'some command to run'
+        conn._bare_run.return_value = (0, '', '')
+        conn.host = "some_host"
+
+        C.ANSIBLE_SSH_RETRIES = 9
+
+        # Test with C.DEFAULT_SCP_IF_SSH set to smart
+        # Test when SFTP works
+        C.DEFAULT_SCP_IF_SSH = 'smart'
+        expected_in_data = b' '.join((b'get', to_bytes(shlex_quote('/path/to/in/file')), to_bytes(shlex_quote('/path/to/dest/file')))) + b'\n'
+        conn.set_options({})
+        conn.fetch_file('/path/to/in/file', '/path/to/dest/file')
+        conn._bare_run.assert_called_with('some command to run', expected_in_data, checkrc=False)
+
+        # Test when SFTP doesn't work but SCP does
+        conn._bare_run.side_effect = [(1, 'stdout', 'some errors'), (0, '', '')]
+        conn.fetch_file('/path/to/in/file', '/path/to/dest/file')
+        conn._bare_run.assert_called_with('some command to run', None, checkrc=False)
+        conn._bare_run.side_effect = None
+
+        # test with C.DEFAULT_SCP_IF_SSH enabled
+        C.DEFAULT_SCP_IF_SSH = True
+        conn.fetch_file('/path/to/in/file', '/path/to/dest/file')
+        conn._bare_run.assert_called_with('some command to run', None, checkrc=False)
+
+        conn.fetch_file(u'/path/to/in/file/with/unicode-fö〩', u'/path/to/dest/file/with/unicode-fö〩')
+        conn._bare_run.assert_called_with('some command to run', None, checkrc=False)
+
+        # test with C.DEFAULT_SCP_IF_SSH disabled
+        C.DEFAULT_SCP_IF_SSH = False
+        expected_in_data = b' '.join((b'get', to_bytes(shlex_quote('/path/to/in/file')), to_bytes(shlex_quote('/path/to/dest/file')))) + b'\n'
+        conn.fetch_file('/path/to/in/file', '/path/to/dest/file')
+        conn._bare_run.assert_called_with('some command to run', expected_in_data, checkrc=False)
+
+        expected_in_data = b' '.join((b'get',
+                                      to_bytes(shlex_quote('/path/to/in/file/with/unicode-fö〩')),
+                                      to_bytes(shlex_quote('/path/to/dest/file/with/unicode-fö〩')))) + b'\n'
+        conn.fetch_file(u'/path/to/in/file/with/unicode-fö〩', u'/path/to/dest/file/with/unicode-fö〩')
+        conn._bare_run.assert_called_with('some command to run', expected_in_data, checkrc=False)
+
+        # test that a non-zero rc raises an error
+        conn._bare_run.return_value = (1, 'stdout', 'some errors')
+        self.assertRaises(AnsibleError, conn.fetch_file, '/path/to/bad/file', '/remote/path/to/file')
+```
+
+### lib/ansible/plugins/connection/ssh.py — <module>
+```
+# Copyright (c) 2012, Michael DeHaan <michael.dehaan@gmail.com>
+# Copyright 2015 Abhijit Menon-Sen <ams@2ndQuadrant.com>
+# Copyright 2017 Toshio Kuratomi <tkuratomi@ansible.com>
+# Copyright (c) 2017 Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 8-277 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @8, DOCUMENTATION [constant] @10) …
+import errno
+import fcntl
+import hashlib
+import os
+import pty
+import re
+import subprocess
+import time
+
+from functools import wraps
+from ansible import constants as C
+from ansible.errors import (
+    AnsibleAuthenticationFailure,
+    AnsibleConnectionFailure,
+    AnsibleError,
+    AnsibleFileNotFound,
+)
+from ansible.errors import AnsibleOptionsError
+from ansible.module_utils.compat import selectors
+from ansible.module_utils.six import PY3, text_type, binary_type
+from ansible.module_utils.six.moves import shlex_quote
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.module_utils.parsing.convert_bool import BOOLEANS, boolean
+from ansible.plugins.connection import ConnectionBase, BUFSIZE
+from ansible.plugins.shell.powershell import _parse_clixml
+from ansible.utils.display import Display
+from ansible.utils.path import unfrackpath, makedirs_safe
+# … lines 305-1280 elided by DevLoops (extracted as separate symbols: display [variable] @306, b_NOT_SSH_ERRORS [variable] @309, SSHPASS_AVAILABLE [constant] @314, AnsibleControlPersistBrokenPipeError [ClassDef] @317, _handle_error [FunctionDef] @322, _ssh_retry [FunctionDef] @377, Connection [ClassDef] @455, transport [variable] @458, +20 more) …
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- lib/ansible/plugins/connection/paramiko_ssh.py `_connect_uncached`
+- lib/ansible/config/manager.py `ConfigManager`
+- lib/ansible/config/manager.py `__init__`
+- lib/ansible/plugins/connection/paramiko_ssh.py `_connect`
+- docs/docsite/rst/reference_appendices/faq.rst `<module>`
+- test/integration/targets/connection_windows_ssh/tests_fetch.yml `<module>`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/lib/ansible/plugins/connection/ssh.py b/lib/ansible/plugins/connection/ssh.py
+index 29a218c..78a47e7 100644
+--- a/lib/ansible/plugins/connection/ssh.py
++++ b/lib/ansible/plugins/connection/ssh.py
+@@ -28,6 +28,7 @@ DOCUMENTATION = '''
+                - name: ansible_ssh_host
+       host_key_checking:
+           description: Determines if ssh should check host keys
++          default: True
+           type: boolean
+           ini:
+               - section: defaults
+@@ -155,7 +156,7 @@ DOCUMENTATION = '''
+       retries:
+           # constant: ANSIBLE_SSH_RETRIES
+           description: Number of attempts to connect.
+-          default: 3
++          default: 0
+           type: integer
+           env:
+             - name: ANSIBLE_SSH_RETRIES
+@@ -262,6 +263,18 @@ DOCUMENTATION = '''
+         vars:
+           - name: ansible_scp_if_ssh
+             version_added: '2.7'
++      ssh_transfer_method:
++        description:
++          - "Preferred method to use when transferring files over ssh"
++          - Valid values are 'sftp', 'scp', 'piped' and 'smart'.
++          - Setting to 'smart' will try them in order (sftp, scp, piped), until one succeeds or they all fail.
++          - Using 'piped' creates an ssh pipe with ``dd`` on either side to copy the data.
++          - When not set, the C(scp_if_ssh) option is used to choose the transfer method.
++        env: [{name: ANSIBLE_SSH_TRANSFER_METHOD}]
++        ini:
++        - {key: transfer_method, section: ssh_connection}
++        vars:
++          - name: ansible_ssh_transfer_method
+       use_tty:
+         version_added: '2.5'
+         default: 'yes'
+@@ -388,7 +401,10 @@ def _ssh_retry(func):
+     """
+     @wraps(func)
+     def wrapped(self, *args, **kwargs):
+-        remaining_tries = int(C.ANSIBLE_SSH_RETRIES) + 1
++        retries = self.get_option('retries')
++        if retries is None:
++            retries = 0
++        remaining_tries = int(retries) + 1
+         cmd_summary = u"%s..." % to_text(args[0])
+         conn_password = self.get_option('password') or self._play_context.password
+         for attempt in range(remaining_tries):
+@@ -476,6 +492,14 @@ class Connection(ConnectionBase):
+             self.module_implementation_preferences = ('.ps1', '.exe', '')
+             self.allow_executable = False
+ 
++    def set_options(self, task_keys=None, var_options=None, **kwargs):
++        # The task keyword 'retries' is used for 'until' loops and is unrelated to
++        # the number of ssh connection attempts, so do not let it leak into our options.
++        if task_keys and 'retries' in task_keys:
++            task_keys = dict(task_keys)
++            del task_keys['retries']
++        super(Connection, self).set_options(task_keys=task_keys, var_options=var_options, **kwargs)
++
+     # The connection is created by running ssh/scp/sftp from the exec_command,
+     # put_file, and fetch_file methods, so we don't need to do any connection
+     # management here.
+@@ -616,7 +640,7 @@ class Connection(ConnectionBase):
+         # (e.g. host_key_checking) or inventory variables (ansible_ssh_port) or
+         # a combination thereof.
+ 
+-        if not C.HOST_KEY_CHECKING:
++        if not self.get_option('host_key_checking'):
+             b_args = (b"-o", b"StrictHostKeyChecking=no")
+             self._add_args(b_command, b_args, u"ANSIBLE_HOST_KEY_CHECKING/host_key_checking disabled")
+ 
+@@ -1047,7 +1071,7 @@ class Connection(ConnectionBase):
+             p.stdout.close()
+             p.stderr.close()
+ 
+-        if C.HOST_KEY_CHECKING:
++        if self.get_option('host_key_checking'):
+             if cmd[0] == b"sshpass" and p.returncode == 6:
+                 raise AnsibleError('Using a SSH password instead of a key is not possible because Host Key checking is enabled and sshpass does not support '
+                                    'this.  Please add this host\'s fingerprint to your known_hosts file to manage this host.')
+@@ -1094,8 +1118,10 @@ class Connection(ConnectionBase):
+         methods = []
+ 
+         # Use the transfer_method option if set, otherwise use scp_if_ssh
+-        ssh_transfer_method = self._play_context.ssh_transfer_method
++        ssh_transfer_method = self.get_option('ssh_transfer_method')
+         if ssh_transfer_method is not None:
++            if isinstance(ssh_transfer_method, (text_type, binary_type)):
++                ssh_transfer_method = to_text(ssh_transfer_method)
+             if not (ssh_transfer_method in ('smart', 'sftp', 'scp', 'piped')):
+                 raise AnsibleOptionsError('transfer_method needs to be one of [smart|sftp|scp|piped]')
+             if ssh_transfer_method == 'smart':
+@@ -1104,13 +1130,16 @@ class Connection(ConnectionBase):
+                 methods = [ssh_transfer_method]
+         else:
+             # since this can be a non-bool now, we need to handle it correctly
+-            scp_if_ssh = C.DEFAULT_SCP_IF_SSH
+-            if not isinstance(scp_if_ssh, bool):
+-                scp_if_ssh = scp_if_ssh.lower()
++            scp_if_ssh = self.get_option('scp_if_ssh')
++            if isinstance(scp_if_ssh, (text_type, binary_type)):
++                scp_if_ssh = to_text(scp_if_ssh).lower()
+                 if scp_if_ssh in BOOLEANS:
+                     scp_if_ssh = boolean(scp_if_ssh, strict=False)
+                 elif scp_if_ssh != 'smart':
+                     raise AnsibleOptionsError('scp_if_ssh needs to be one of [smart|True|False]')
++            elif not isinstance(scp_if_ssh, bool):
++                scp_if_ssh = boolean(scp_if_ssh, strict=False)
++
+             if scp_if_ssh == 'smart':
+                 methods = smart_methods
+             elif scp_if_ssh is True:
+@@ -1250,23 +1279,27 @@ class Connection(ConnectionBase):
+ 
+         return self._file_transport_command(in_path, out_path, 'get')
+ 
++    def _active_master_connection(self, ssh_executable):
++        '''
++        Ask ssh whether a persistent (ControlMaster) connection to this host is currently active.
++        '''
++        cmd = self._build_command(ssh_executable, 'ssh', '-O', 'check', self.host)
++        display.vvv(u'sending connection check: %s' % to_text(cmd))
++        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++        stdout, stderr = p.communicate()
++        status_code = p.wait()
++        if status_code != 0:
++            display.vvv(u"No persistent connection to reset: %s" % to_text(stderr))
++            return False
++        return True
++
+     def reset(self):
++        ssh_executable = self.get_option('ssh_executable') or self._play_context.ssh_executable
++
+         # If we have a persistent ssh connection (ControlPersist), we can ask it to stop listening.
+-        cmd = self._build_command(self.get_option('ssh_executable') or self._play_context.ssh_executable, 'ssh', '-O', 'stop', self.host)
+-        controlpersist, controlpath = self._persistence_controls(cmd)
+-        cp_arg = [a for a in cmd if a.startswith(b"ControlPath=")]
+-
+-        # only run the reset if the ControlPath already exists or if it isn't
+-        # configured and ControlPersist is set
+-        run_reset = False
+-        if controlpersist and len(cp_arg) > 0:
+-            cp_path = cp_arg[0].split(b"=", 1)[-1]
+-            if os.path.exists(cp_path):
+-                run_reset = True
+-        elif controlpersist:
+-            run_reset = True
+-
+-        if run_reset:
++        # Only send the stop request when ssh reports an active master connection.
++        if self._active_master_connection(ssh_executable):
++            cmd = self._build_command(ssh_executable, 'ssh', '-O', 'stop', self.host)
+             display.vvv(u'sending stop: %s' % to_text(cmd))
+             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+             stdout, stderr = p.communicate()
+
+
+## What a check of these changes found
+
+Tests that were already in the repository and touch the files you changed were run on the original code and on the code as it is now. These tests passed on the original code and do not pass now:
+- test/units/plugins/connection/test_ssh.py::TestConnectionBaseClass::test_plugins_connection_ssh_fetch_file
+- test/units/plugins/connection/test_ssh.py::TestConnectionBaseClass::test_plugins_connection_ssh_put_file
+- test/units/plugins/connection/test_ssh.py::TestSSHConnectionRetries::test_abitrary_exceptions
+- test/units/plugins/connection/test_ssh.py::TestSSHConnectionRetries::test_fetch_file_retries
+- test/units/plugins/connection/test_ssh.py::TestSSHConnectionRetries::test_incorrect_password
+- test/units/plugins/connection/test_ssh.py::TestSSHConnectionRetries::test_multiple_failures
+- test/units/plugins/connection/test_ssh.py::TestSSHConnectionRetries::test_put_file_retries
+
+What the test run printed about them:
+
+________ TestConnectionBaseClass.test_plugins_connection_ssh_fetch_file ________
+[gw0] linux -- Python 3.9.5 /usr/bin/python
+self = <units.plugins.connection.test_ssh.TestConnectionBaseClass testMethod=test_plugins_connection_ssh_fetch_file>
+mock_sleep = <MagicMock name='sleep' id='140737424118256'>
+
+    @patch('time.sleep')
+    def test_plugins_connection_ssh_fetch_file(self, mock_sleep):
+        pc = PlayContext()
+        new_stdin = StringIO()
+        conn = connection_loader.get('ssh', pc, new_stdin)
+        conn._build_command = MagicMock()
+        conn._bare_run = MagicMock()
+        conn._load_name = 'ssh'
+    
+        conn._build_command.return_value = 'some command to run'
+        conn._bare_run.return_value = (0, '', '')
+        conn.host = "some_host"
+    
+        C.ANSIBLE_SSH_RETRIES = 9
+    
+        # Test with C.DEFAULT_SCP_IF_SSH set to smart
+        # Test when SFTP works
+        C.DEFAULT_SCP_IF_SSH = 'smart'
+        expected_in_data = b' '.join((b'get', to_bytes(shlex_quote('/path/to/in/file')), to_bytes(shlex_quote('/path/to/dest/file')))) + b'\n'
+        conn.set_options({})
+        conn.fetch_file('/path/to/in/file', '/path/to/dest/file')
+        conn._bare_run.assert_called_with('some command to run', expected_in_data, checkrc=False)
+    
+        # Test when SFTP doesn't work but SCP does
+        conn._bare_run.side_effect = [(1, 'stdout', 'some errors'), (0, '', '')]
+        conn.fetch_file('/path/to/in/file', '/path/to/dest/file')
+        conn._bare_run.assert_called_with('some command to run', None, checkrc=False)
+        conn._bare_run.side_effect = None
+    
+        # test with C.DEFAULT_SCP_IF_SSH enabled
+        C.DEFAULT_SCP_IF_SSH = True
+        conn.fetch_file('/path/to/in/file', '/path/to/dest/file')
+>       conn._bare_run.assert_called_with('some command to run', None, checkrc=False)
+
+test/units/plugins/connection/test_ssh.py:310: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <MagicMock id='140737422813072'>, args = ('some command to run', None)
+kwargs = {'checkrc': False}
+expected = call('some command to run', None, checkrc=False)
+actual = call('some command to run', b'get /path/to/in/file /path/to/dest/file\n', checkrc=False)
+_error_message = <function NonCallableMock.assert_called_with.<locals>._error_message at 0x7ffff7ec1940>
+cause = None
+
+    def assert_called_with(self, /, *args, **kwargs):
+        """assert that the last call was made with the specified arguments.
+    
+        Raises an AssertionError if the args and keyword args passed in are
+        different to the last call to the mock."""
+        if self.call_args is None:
+            expected = self._format_mock_call_signature(args, kwargs)
+            actual = 'not called.'
+            error_message = ('expected call not found.\nExpected: %s\nActual: %s'
+                    % (expected, actual))
+            raise AssertionError(error_message)
+    
+        def _error_message():
+            msg = self._format_mock_failure_message(args, kwargs)
+            return msg
+        expected = self._call_matcher(_Call((args, kwargs), two=True))
+        actual = self._call_matcher(self.call_args)
+        if actual != expected:
+            cause = expected if isinstance(expected, Exception) else None
+>           raise AssertionError(_error_message()) from cause
+E           AssertionError: expected call not found.
+E           Expected: mock('some command to run', None, checkrc=False)
+E           Actual: mock('some command to run', b'get /path/to/in/file /path/to/dest/file\n', checkrc=False)
+
+/usr/lib/python3.9/unittest/mock.py:907: AssertionError
+----------------------------- Captured stderr call -----------------------------
+[WARNING]: sftp transfer mechanism failed on [some_host]. Use ANSIBLE_DEBUG=1
+to see detailed information
+
+The same failure (the same line of code and the same kind of error) in 1 more test(s). Each with the first line of its error:
+- TestConnectionBaseClass.test_plugins_connection_ssh_put_file: AssertionError: expected call not found.
+
+_______________ TestSSHConnectionRetries.test_incorrect_password _______________
+[gw1] linux -- Python 3.9.5 /usr/bin/python
+self = <units.plugins.connection.test_ssh.TestSSHConnectionRetries object at 0x7ffff7f91670>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff7afbdf0>
+
+    def test_incorrect_password(self, monkeypatch):
+        monkeypatch.setattr(C, 'HOST_KEY_CHECKING', False)
+        monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 5)
+        monkeypatch.setattr('time.sleep', lambda x: None)
+    
+        self.mock_popen_res.stdout.read.side_effect = [b'']
+        self.mock_popen_res.stderr.read.side_effect = [b'Permission denied, please try again.\r\n']
+        type(self.mock_popen_res).returncode = PropertyMock(side_effect=[5] * 4)
+    
+        self.mock_selector.select.side_effect = [
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ)],
+            [],
+        ]
+    
+        self.mock_selector.get_map.side_effect = lambda: True
+    
+        self.conn._build_command = MagicMock()
+        self.conn._build_command.return_value = [b'sshpass', b'-d41', b'ssh', b'-C']
+        self.conn.get_option = MagicMock()
+        self.conn.get_option.return_value = True
+    
+        exception_info = pytest.raises(AnsibleAuthenticationFailure, self.conn.exec_command, 'sshpass', 'some data')
+>       assert exception_info.value.message == ('Invalid/incorrect username/password. Skipping remaining 5 retries to prevent account lockout: '
+                                                'Permission denied, please try again.')
+E       AssertionError: assert 'Invalid/inco...se try again.' == 'Invalid/inco...se try again.'
+E         - Invalid/incorrect username/password. Skipping remaining 5 retries to prevent account lockout: Permission denied, please try again.
+E         ?                                                         ^
+E         + Invalid/incorrect username/password. Skipping remaining 1 retries to prevent account lockout: Permission denied, please try again.
+E         ?                                                         ^
+
+test/units/plugins/connection/test_ssh.py:553: AssertionError
+
+______________ TestSSHConnectionRetries.test_abitrary_exceptions _______________
+[gw3] linux -- Python 3.9.5 /usr/bin/python
+self = <units.plugins.connection.test_ssh.TestSSHConnectionRetries object at 0x7ffffc02d1c0>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffffc25a460>
+
+    def test_abitrary_exceptions(self, monkeypatch):
+        monkeypatch.setattr(C, 'HOST_KEY_CHECKING', False)
+        monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 9)
+    
+        monkeypatch.setattr('time.sleep', lambda x: None)
+    
+        self.conn._build_command = MagicMock()
+        self.conn._build_command.return_value = 'ssh'
+        self.conn.get_option = MagicMock()
+        self.conn.get_option.return_value = True
+    
+        self.mock_popen.side_effect = [Exception('bad')] * 10
+        pytest.raises(Exception, self.conn.exec_command, 'ssh', 'some data')
+>       assert self.mock_popen.call_count == 10
+E       assert 2 == 10
+E         +2
+E         -10
+
+test/units/plugins/connection/test_ssh.py:626: AssertionError
+
+_______________ TestSSHConnectionRetries.test_fetch_file_retries _______________
+[gw0] linux -- Python 3.9.5 /usr/bin/python
+self = <units.plugins.connection.test_ssh.TestSSHConnectionRetries object at 0x7ffffc2bd130>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff7da6040>
+
+    def test_fetch_file_retries(self, monkeypatch):
+        monkeypatch.setattr(C, 'HOST_KEY_CHECKING', False)
+        monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 3)
+    
+        monkeypatch.setattr('time.sleep', lambda x: None)
+        monkeypatch.setattr('ansible.plugins.connection.ssh.os.path.exists', lambda x: True)
+    
+        self.mock_popen_res.stdout.read.side_effect = [b"", b"my_stdout\n", b"second_line"]
+        self.mock_popen_res.stderr.read.side_effect = [b"", b"my_stderr"]
+        type(self.mock_popen_res).returncode = PropertyMock(side_effect=[255] * 4 + [0] * 4)
+    
+        self.mock_selector.select.side_effect = [
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ)],
+            [],
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ)],
+            []
+        ]
+        self.mock_selector.get_map.side_effect = lambda: True
+    
+        self.conn._build_command = MagicMock()
+        self.conn._build_command.return_value = 'sftp'
+    
+>       return_code, b_stdout, b_stderr = self.conn.fetch_file('/path/to/in/file', '/path/to/dest/file')
+
+test/units/plugins/connection/test_ssh.py:684: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+lib/ansible/plugins/connection/ssh.py:1280: in fetch_file
+    return self._file_transport_command(in_path, out_path, 'get')
+lib/ansible/plugins/connection/ssh.py:419: in wrapped
+    return_tuple = func(self, *args, **kwargs)
+lib/ansible/plugins/connection/ssh.py:1165: in _file_transport_command
+    (returncode, stdout, stderr) = self._bare_run(cmd, in_data, checkrc=False)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <ansible.plugins.connection.ssh.Connection object at 0x7ffffc2bde50>
+cmd = b'sftp', in_data = None, sudoable = True, checkrc = False
+
+    def _bare_run(self, cmd, in_data, sudoable=True, checkrc=True):
+        '''
+        Starts the command and communicates with it until it ends.
+        '''
+    
+        # We don't use _shell.quote as this is run on the controller and independent from the shell plugin chosen
+        display_cmd = u' '.join(shlex_quote(to_text(c)) for c in cmd)
+        display.vvv(u'SSH: EXEC {0}'.format(display_cmd), host=self.host)
+    
+        # Start the given command. If we don't need to pipeline data, we can try
+        # to use a pseudo-tty (ssh will have been invoked with -tt). If we are
+        # pipelining data, or can't create a pty, we fall back to using plain
+        # old pipes.
+    
+        p = None
+    
+        if isinstance(cmd, (text_type, binary_type)):
+            cmd = to_bytes(cmd)
+        else:
+            cmd = list(map(to_bytes, cmd))
+    
+        conn_password = self.get_option('password') or self._play_context.password
+    
+        if not in_data:
+            try:
+                # Make sure stdin is a proper pty to avoid tcgetattr errors
+>               master, slave = pty.openpty()
+E               ValueError: not enough values to unpack (expected 2, got 0)
+
+lib/ansible/plugins/connection/ssh.py:829: ValueError
+----------------------------- Captured stderr call -----------------------------
+[WARNING]: sftp transfer mechanism failed on [None]. Use ANSIBLE_DEBUG=1 to see
+detailed information
+
+The same failure (the same line of code and the same kind of error) in 1 more test(s). Each with the first line of its error:
+- TestSSHConnectionRetries.test_put_file_retries: ValueError: not enough values to unpack (expected 2, got 0)
+
+_______________ TestSSHConnectionRetries.test_multiple_failures ________________
+[gw1] linux -- Python 3.9.5 /usr/bin/python
+self = <units.plugins.connection.test_ssh.TestSSHConnectionRetries object at 0x7ffffc201fd0>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff7afde80>
+
+    def test_multiple_failures(self, monkeypatch):
+        monkeypatch.setattr(C, 'HOST_KEY_CHECKING', False)
+        monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 9)
+    
+        monkeypatch.setattr('time.sleep', lambda x: None)
+    
+        self.mock_popen_res.stdout.read.side_effect = [b""] * 10
+        self.mock_popen_res.stderr.read.side_effect = [b""] * 10
+        type(self.mock_popen_res).returncode = PropertyMock(side_effect=[255] * 30)
+    
+        self.mock_selector.select.side_effect = [
+            [(SelectorKey(self.mock_popen_res.stdout, 1001, [EVENT_READ], None), EVENT_READ)],
+            [(SelectorKey(self.mock_popen_res.stderr, 1002, [EVENT_READ], None), EVENT_READ)],
+            [],
+        ] * 10
+        self.mock_selector.get_map.side_effect = lambda: True
+    
+        self.conn._build_command = MagicMock()
+        self.conn._build_command.return_value = 'ssh'
+        self.conn.get_option = MagicMock()
+        self.conn.get_option.return_value = True
+    
+        pytest.raises(AnsibleConnectionFailure, self.conn.exec_command, 'ssh', 'some data')
+>       assert self.mock_popen.call_count == 10
+E       assert 2 == 10
+E         +2
+E         -10
+
+test/units/plugins/connection/test_ssh.py:611: AssertionError
+
+For each of them: if the test checks behaviour that the task asks you to change or remove, it is expected to fail. Say so in one sentence and change nothing for it. Otherwise your edits broke something that must keep working: write the edit blocks that fix your code.
+
+The test you wrote for this task (test/units/plugins/connection/test_ssh_options.py) was run on the code as it is now: all 50 of its checks pass.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

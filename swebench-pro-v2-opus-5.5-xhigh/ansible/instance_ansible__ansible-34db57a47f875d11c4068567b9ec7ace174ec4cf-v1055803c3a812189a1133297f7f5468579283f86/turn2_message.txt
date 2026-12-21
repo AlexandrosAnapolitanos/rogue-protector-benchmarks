@@ -1,0 +1,938 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# Title: Introduce ansible_processor_nproc fact for usable CPU count
+
+## Description
+When gathering Linux hardware facts, users need a fact that reflects how many CPUs are available to the current process in its scheduling context, not only the counts derived from /proc/cpuinfo. A new gathered fact should report the number of virtual CPUs the process can use, preferring the runtime CPU affinity when available and falling back to the nproc utility when affinity APIs are unavailable, while preserving existing processor fact fields.
+
+## Requirements
+- `get_cpu_facts()` in `hardware/linux.py` must add a `processor_nproc` key to the CPU facts dictionary it returns.
+- The initial value of `processor_nproc` must be set from the processor count derived from `/proc/cpuinfo` parsing before any affinity or nproc override.
+- When `os.sched_getaffinity(0)` is available, `processor_nproc` must be updated to the length of the CPU affinity set it returns.
+- When `os.sched_getaffinity` raises `AttributeError`, `processor_nproc` must be updated using the integer output of the `nproc` command; the binary path must be resolved via `get_bin_path` from `ansible.module_utils.common.process`, imported as a module-level name in `hardware/linux.py` (not via `self.module.get_bin_path()`).
+- For the `nproc` fallback, the binary must be executed via `self.module.run_command`; when the return code is 0, `processor_nproc` must be set to the integer value of the command stdout.
+- Existing `get_cpu_facts` behavior when `collected_facts` lacks `ansible_architecture` must remain unchanged for the other processor fields; `processor_nproc` is added to the returned dict.
+
+## New Interfaces
+No new interfaces are introduced.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/module_utils/facts/hardware/linux.py — get_cpu_facts (starts at line 158)
+```
+def get_cpu_facts(self, collected_facts=None):
+        cpu_facts = {}
+        collected_facts = collected_facts or {}
+
+        i = 0
+        vendor_id_occurrence = 0
+        model_name_occurrence = 0
+        processor_occurence = 0
+        physid = 0
+        coreid = 0
+        sockets = {}
+        cores = {}
+
+        xen = False
+        xen_paravirt = False
+        try:
+            if os.path.exists('/proc/xen'):
+                xen = True
+            else:
+                for line in get_file_lines('/sys/hypervisor/type'):
+                    if line.strip() == 'xen':
+                        xen = True
+                    # Only interested in the first line
+                    break
+        except IOError:
+            pass
+
+        if not os.access("/proc/cpuinfo", os.R_OK):
+            return cpu_facts
+
+        cpu_facts['processor'] = []
+        for line in get_file_lines('/proc/cpuinfo'):
+            data = line.split(":", 1)
+            key = data[0].strip()
+
+            try:
+                val = data[1].strip()
+            except IndexError:
+                val = ""
+
+            if xen:
+                if key == 'flags':
+                    # Check for vme cpu flag, Xen paravirt does not expose this.
+                    #   Need to detect Xen paravirt because it exposes cpuinfo
+                    #   differently than Xen HVM or KVM and causes reporting of
+                    #   only a single cpu core.
+                    if 'vme' not in val:
+                        xen_paravirt = True
+
+            # model name is for Intel arch, Processor (mind the uppercase P)
+            # works for some ARM devices, like the Sheevaplug.
+            # 'ncpus active' is SPARC attribute
+            if key in ['model name', 'Processor', 'vendor_id', 'cpu', 'Vendor', 'processor']:
+                if 'processor' not in cpu_facts:
+                    cpu_facts['processor'] = []
+                cpu_facts['processor'].append(val)
+                if key == 'vendor_id':
+                    vendor_id_occurrence += 1
+                if key == 'model name':
+                    model_name_occurrence += 1
+                if key == 'processor':
+                    processor_occurence += 1
+                i += 1
+            elif key == 'physical id':
+                physid = val
+                if physid not in sockets:
+                    sockets[physid] = 1
+            elif key == 'core id':
+                coreid = val
+                if coreid not in sockets:
+                    cores[coreid] = 1
+            elif key == 'cpu cores':
+                sockets[physid] = int(val)
+            elif key == 'siblings':
+                cores[coreid] = int(val)
+            elif key == '# processors':
+                cpu_facts['processor_cores'] = int(val)
+            elif key == 'ncpus active':
+                i = int(val)
+
+        # Skip for platforms without vendor_id/model_name in cpuinfo (e.g ppc64le)
+        if vendor_id_occurrence > 0:
+            if vendor_id_occurrence == model_name_occurrence:
+                i = vendor_id_occurrence
+
+        # The fields for ARM CPUs do not always include 'vendor_id' or 'model name',
+        # and sometimes includes both 'processor' and 'Processor'.
+        # The fields for Power CPUs include 'processor' and 'cpu'.
+        # Always use 'processor' count for ARM and Power systems
+        if collected_facts.get('ansible_architecture', '').startswith(('armv', 'aarch', 'ppc')):
+            i = processor_occurence
+
+        # FIXME
+        if collected_facts.get('ansible_architecture') != 's390x':
+            if xen_paravirt:
+                cpu_facts['processor_count'] = i
+                cpu_facts['processor_cores'] = i
+                cpu_facts['processor_threads_per_core'] = 1
+                cpu_facts['processor_vcpus'] = i
+            else:
+                if sockets:
+                    cpu_facts['processor_count'] = len(sockets)
+                else:
+                    cpu_facts['processor_count'] = i
+
+                socket_values = list(sockets.values())
+                if socket_values and socket_values[0]:
+                    cpu_facts['processor_cores'] = socket_values[0]
+                else:
+                    cpu_facts['processor_cores'] = 1
+
+                core_values = list(cores.values())
+                if core_values:
+                    cpu_facts['processor_threads_per_core'] = core_values[0] // cpu_facts['processor_cores']
+                else:
+                    cpu_facts['processor_threads_per_core'] = 1 // cpu_facts['processor_cores']
+
+                cpu_facts['processor_vcpus'] = (cpu_facts['processor_threads_per_core'] *
+                                                cpu_facts['processor_count'] * cpu_facts['processor_cores'])
+
+        return cpu_facts
+```
+
+### lib/ansible/module_utils/facts/hardware/linux.py — LinuxHardware (starts at line 55)
+```
+class LinuxHardware(Hardware):
+    """
+    Linux-specific subclass of Hardware.  Defines memory and CPU facts:
+    - memfree_mb
+    - memtotal_mb
+    - swapfree_mb
+    - swaptotal_mb
+    - processor (a list)
+    - processor_cores
+    - processor_count
+
+    In addition, it also defines number of DMI facts and device facts.
+    """
+    platform = 'Linux'
+    ORIGINAL_MEMORY_FACTS = frozenset(('MemTotal', 'SwapTotal', 'MemFree', 'SwapFree'))
+    MEMORY_FACTS = ORIGINAL_MEMORY_FACTS.union(('Buffers', 'Cached', 'SwapCached'))
+    BIND_MOUNT_RE = re.compile(r'.*\]')
+    MTAB_BIND_MOUNT_RE = re.compile(r'.*bind.*"')
+    OCTAL_ESCAPE_RE = re.compile(r'\\[0-9]{3}')
+    def populate(self, collected_facts=None):
+        ...
+    def get_memory_facts(self):
+        ...
+    def get_cpu_facts(self, collected_facts=None):
+        ...
+    def get_dmi_facts(self):
+        ...
+    def _run_lsblk(self, lsblk_path):
+        ...
+    def _lsblk_uuid(self):
+        ...
+    def _udevadm_uuid(self, device):
+        ...
+    def _run_findmnt(self, findmnt_path):
+        ...
+    def _find_bind_mounts(self):
+        ...
+    def _mtab_entries(self):
+        ...
+    @staticmethod
+    def _replace_octal_escapes_helper(match):
+        ...
+    def _replace_octal_escapes(self, value):
+        ...
+    def get_mount_info(self, mount, device, uuids):
+        ...
+    def get_mount_facts(self):
+        ...
+    def get_device_links(self, link_dir):
+        ...
+    def get_all_device_owners(self):
+        ...
+    def get_all_device_links(self):
+        ...
+    def get_holders(self, block_dev_dict, sysdir):
+        ...
+    def get_device_facts(self):
+        ...
+    def get_uptime_facts(self):
+        ...
+    def _find_mapper_device_name(self, dm_device):
+        ...
+    def get_lvm_facts(self):
+        ...
+```
+
+### lib/ansible/module_utils/basic.py — run_command (starts at line 2374)
+```
+def run_command(self, args, check_rc=False, close_fds=True, executable=None, data=None, binary_data=False, path_prefix=None, cwd=None,
+                    use_unsafe_shell=False, prompt_regex=None, environ_update=None, umask=None, encoding='utf-8', errors='surrogate_or_strict',
+                    expand_user_and_vars=True, pass_fds=None, before_communicate_callback=None):
+        '''
+        Execute a command, returns rc, stdout, and stderr.
+
+        :arg args: is the command to run
+            * If args is a list, the command will be run with shell=False.
+            * If args is a string and use_unsafe_shell=False it will split args to a list and run with shell=False
+            * If args is a string and use_unsafe_shell=True it runs with shell=True.
+        :kw check_rc: Whether to call fail_json in case of non zero RC.
+            Default False
+        :kw close_fds: See documentation for subprocess.Popen(). Default True
+        :kw executable: See documentation for subprocess.Popen(). Default None
+        :kw data: If given, information to write to the stdin of the command
+        :kw binary_data: If False, append a newline to the data.  Default False
+        :kw path_prefix: If given, additional path to find the command in.
+            This adds to the PATH environment variable so helper commands in
+            the same directory can also be found
+        :kw cwd: If given, working directory to run the command inside
+        :kw use_unsafe_shell: See `args` parameter.  Default False
+        :kw prompt_regex: Regex string (not a compiled regex) which can be
+            used to detect prompts in the stdout which would otherwise cause
+            the execution to hang (especially if no input data is specified)
+        :kw environ_update: dictionary to *update* os.environ with
+        :kw umask: Umask to be used when running the command. Default None
+        :kw encoding: Since we return native strings, on python3 we need to
+            know the encoding to use to transform from bytes to text.  If you
+            want to always get bytes back, use encoding=None.  The default is
+            "utf-8".  This does not affect transformation of strings given as
+            args.
+        :kw errors: Since we return native strings, on python3 we need to
+            transform stdout and stderr from bytes to text.  If the bytes are
+            undecodable in the ``encoding`` specified, then use this error
+            handler to deal with them.  The default is ``surrogate_or_strict``
+            which means that the bytes will be decoded using the
+            surrogateescape error handler if available (available on all
+            python3 versions we support) otherwise a UnicodeError traceback
+            will be raised.  This does not affect transformations of strings
+            given as args.
+        :kw expand_user_and_vars: When ``use_unsafe_shell=False`` this argument
+            dictates whether ``~`` is expanded in paths and environment variables
+            are expanded before running the command. When ``True`` a string such as
+            ``$SHELL`` will be expanded regardless of escaping. When ``False`` and
+            ``use_unsafe_shell=False`` no path or variable expansion will be done.
+        :kw pass_fds: When running on Python 3 this argument
+            dictates which file descriptors should be passed
+            to an underlying ``Popen`` constructor. On Python 2, this will
+            set ``close_fds`` to False.
+        :kw before_communicate_callback: This function will be called
+            after ``Popen`` object will be created
+            but before communicating to the process.
+            (``Popen`` object will be passed to callback as a first argument)
+        :returns: A 3-tuple of return code (integer), stdout (native string),
+            and stderr (native string).  On python2, stdout and stderr are both
+            byte strings.  On python3, stdout and stderr are text strings converted
+            according to the encoding and errors parameters.  If you want byte
+            strings on python3, use encoding=None to turn decoding to text off.
+        '''
+        # used by clean args later on
+        self._clean = None
+
+        if not isinstance(args, (list, binary_type, text_type)):
+            msg = "Argument 'args' to run_command must be list or string"
+            self.fail_json(rc=257, cmd=args, msg=msg)
+
+        shell = False
+        if use_unsafe_shell:
+
+            # stringify args for unsafe/direct shell usage
+            if isinstance(args, list):
+                args = b" ".join([to_bytes(shlex_quote(x), errors='surrogate_or_strict') for x in args])
+            else:
+                args = to_bytes(args, errors='surrogate_or_strict')
+
+            # not set explicitly, check if set by controller
+            if executable:
+                executable = to_bytes(executable, errors='surrogate_or_strict')
+                args = [executable, b'-c', args]
+            elif self._shell not in (None, '/bin/sh'):
+                args = [to_bytes(self._shell, errors='surrogate_or_strict'), b'-c', args]
+            else:
+                shell = True
+        else:
+            # ensure args are a list
+            if isinstance(args, (binary_type, text_type)):
+                # On python2.6 and below, shlex has problems with text type
+                # On python3, shlex needs a text type.
+                if PY2:
+                    args = to_bytes(args, errors='surrogate_or_strict')
+                elif PY3:
+                    args = to_text(args, errors='surrogateescape')
+                args = shlex.split(args)
+
+            # expand ``~`` in paths, and all environment vars
+            if expand_user_and_vars:
+                args = [to_bytes(os.path.expanduser(os.path.expandvars(x)), errors='surrogate_or_strict') for x in args if x is not None]
+            else:
+                args = [to_bytes(x, errors='surrogate_or_strict') for x in args if x is not None]
+
+        prompt_re = None
+        if prompt_regex:
+            if isinstance(prompt_regex, text_type):
+                if PY3:
+                    prompt_regex = to_bytes(prompt_regex, errors='surrogateescape')
+                elif PY2:
+                    prompt_regex = to_bytes(prompt_regex, errors='surrogate_or_strict')
+            try:
+                prompt_re = re.compile(prompt_regex, re.MULTILINE)
+            except re.error:
+                self.fail_json(msg="invalid prompt regular expression given to run_command")
+
+        rc = 0
+        msg = None
+        st_in = None
+
+        # Manipulate the environ we'll send to the new process
+        old_env_vals = {}
+        # We can set this from both an attribute and per call
+        for key, val in self.run_command_environ_update.items():
+            old_env_vals[key] = os.environ.get(key, None)
+            os.environ[key] = val
+        if environ_update:
+            for key, val in environ_update.items():
+                old_env_vals[key] = os.environ.get(key, None)
+                os.environ[key] = val
+        if path_prefix:
+            old_env_vals['PATH'] = os.environ['PATH']
+            os.environ['PATH'] = "%s:%s" % (path_prefix, os.environ['PATH'])
+
+        # If using test-module.py and explode, the remote lib path will resemble:
+        #   /tmp/test_module_scratch/debug_dir/ansible/module_utils/basic.py
+        # If using ansible or ansible-playbook with a remote system:
+        #   /tmp/ansible_vmweLQ/ansible_modlib.zip/ansible/module_utils/basic.py
+
+        # Clean out python paths set by ansiballz
+        if 'PYTHONPATH' in os.environ:
+            pypaths = os.environ['PYTHONPATH'].split(':')
+            pypaths = [x for x in pypaths
+                       if not x.endswith('/ansible_modlib.zip') and
+                       not x.endswith('/debug_dir')]
+            os.environ['PYTHONPATH'] = ':'.join(pypaths)
+            if not os.environ['PYTHONPATH']:
+                del os.environ['PYTHONPATH']
+
+        if data:
+            st_in = subprocess.PIPE
+
+        kwargs = dict(
+            executable=executable,
+            shell=shell,
+            close_fds=close_fds,
+            stdin=st_in,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            preexec_fn=self._restore_signal_handlers,
+        )
+        if PY3 and pass_fds:
+            kwargs["pass_fds"] = pass_fds
+        elif PY2 and pass_fds:
+            kwargs['close_fds'] = False
+
+        # store the pwd
+        prev_dir = os.getcwd()
+
+        # make sure we're in the right working directory
+        if cwd and os.path.isdir(cwd):
+            cwd = to_bytes(os.path.abspath(os.path.expanduser(cwd)), errors='surrogate_or_strict')
+            kwargs['cwd'] = cwd
+            try:
+                os.chdir(cwd)
+            except (OSError, IOError) as e:
+                self.fail_json(rc=e.errno, msg="Could not open %s, %s" % (cwd, to_native(e)),
+                               exception=traceback.format_exc())
+
+        old_umask = None
+        if umask:
+            old_umask = os.umask(umask)
+
+        try:
+            if self._debug:
+                self.log('Executing: ' + self._clean_args(args))
+            cmd = subprocess.Popen(args, **kwargs)
+            if before_communicate_callback:
+                before_communicate_callback(cmd)
+
+            # the communication logic here is essentially taken from that
+            # of the _communicate() function in ssh.py
+
+            stdout = b''
+            stderr = b''
+            selector = selectors.DefaultSelector()
+            selector.register(cmd.stdout, selectors.EVENT_READ)
+            selector.register(cmd.stderr, selectors.EVENT_READ)
+            if os.name == 'posix':
+                fcntl.fcntl(cmd.stdout.fileno(), fcntl.F_SETFL, fcntl.fcntl(cmd.stdout.fileno(), fcntl.F_GETFL) | os.O_NONBLOCK)
+                fcntl.fcntl(cmd.stderr.fileno(), fcntl.F_SETFL, fcntl.fcntl(cmd.stderr.fileno(), fcntl.F_GETFL) | os.O_NONBLOCK)
+
+            if data:
+                if not binary_data:
+                    data += '\n'
+                if isinstance(data, text_type):
+                    data = to_bytes(data)
+                cmd.stdin.write(data)
+                cmd.stdin.close()
+
+            while True:
+                events = selector.select(1)
+                for key, event in events:
+                    b_chunk = key.fileobj.read()
+                    if b_chunk == b(''):
+                        selector.unregister(key.fileobj)
+                    if key.fileobj == cmd.stdout:
+                        stdout += b_chunk
+                    elif key.fileobj == cmd.stderr:
+                        stderr += b_chunk
+                # if we're checking for prompts, do it now
+                if prompt_re:
+                    if prompt_re.search(stdout) and not data:
+                        if encoding:
+                            stdout = to_native(stdout, encoding=encoding, errors=errors)
+                        return (257, stdout, "A prompt was encountered while running a command, but no input data was specified")
+                # only break out if no pipes are left to read or
+                # the pipes are completely read and
+                # the process is terminated
+                if (not events or not selector.get_map()) and cmd.poll() is not None:
+                    break
+                # No pipes are left to read but process is not yet terminated
+                # Only then it is safe to wait for the process to be finished
+                # NOTE: Actually cmd.poll() is always None here if no selectors are left
+                elif not selector.get_map() and cmd.poll() is None:
+                    cmd.wait()
+                    # The process is terminated. Since no pipes to read from are
+                    # left, there is no need to call select() again.
+                    break
+
+            cmd.stdout.close()
+            cmd.stderr.close()
+            selector.close()
+
+            rc = cmd.returncode
+        except (OSError, IOError) as e:
+            self.log("Error Executing CMD:%s Exception:%s" % (self._clean_args(args), to_native(e)))
+            self.fail_json(rc=e.errno, msg=to_native(e), cmd=self._clean_args(args))
+        except Exception as e:
+            self.log("Error Executing CMD:%s Exception:%s" % (self._clean_args(args), to_native(traceback.format_exc())))
+            self.fail_json(rc=257, msg=to_native(e), exception=traceback.format_exc(), cmd=self._clean_args(args))
+
+        # Restore env settings
+        for key, val in old_env_vals.items():
+            if val is None:
+                del os.environ[key]
+            else:
+                os.environ[key] = val
+
+        if old_umask:
+            os.umask(old_umask)
+
+        if rc != 0 and check_rc:
+            msg = heuristic_log_sanitize(stderr.rstrip(), self.no_log_values)
+            self.fail_json(cmd=self._clean_args(args), rc=rc, stdout=stdout, stderr=stderr, msg=msg)
+
+        # reset the pwd
+        os.chdir(prev_dir)
+
+        if encoding is not None:
+            return (rc, to_native(stdout, encoding=encoding, errors=errors),
+                    to_native(stderr, encoding=encoding, errors=errors))
+
+        return (rc, stdout, stderr)
+```
+
+### lib/ansible/module_utils/facts/hardware/linux.py — <module> (starts at line 1)
+```
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 17-18 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @17) …
+import collections
+import errno
+import glob
+import json
+import os
+import re
+import sys
+import time
+
+from multiprocessing import cpu_count
+from multiprocessing.pool import ThreadPool
+
+from ansible.module_utils._text import to_text
+from ansible.module_utils.six import iteritems
+from ansible.module_utils.common.text.formatters import bytes_to_human
+from ansible.module_utils.facts.hardware.base import Hardware, HardwareCollector
+from ansible.module_utils.facts.utils import get_file_content, get_file_lines, get_mount_size
+
+# import this as a module to ensure we get the same module instance
+from ansible.module_utils.facts import timeout
+# … lines 39-826 elided by DevLoops (extracted as separate symbols: get_partition_uuid [FunctionDef] @41, LinuxHardware [ClassDef] @55, platform [variable] @69, ORIGINAL_MEMORY_FACTS [constant] @71, MEMORY_FACTS [constant] @73, BIND_MOUNT_RE [constant] @76, MTAB_BIND_MOUNT_RE [constant] @79, OCTAL_ESCAPE_RE [constant] @82, +26 more) …
+```
+
+### lib/ansible/module_utils/facts/hardware/linux.py — populate (starts at line 85)
+```
+def populate(self, collected_facts=None):
+        hardware_facts = {}
+        self.module.run_command_environ_update = {'LANG': 'C', 'LC_ALL': 'C', 'LC_NUMERIC': 'C'}
+
+        cpu_facts = self.get_cpu_facts(collected_facts=collected_facts)
+        memory_facts = self.get_memory_facts()
+        dmi_facts = self.get_dmi_facts()
+        device_facts = self.get_device_facts()
+        uptime_facts = self.get_uptime_facts()
+        lvm_facts = self.get_lvm_facts()
+
+        mount_facts = {}
+        try:
+            mount_facts = self.get_mount_facts()
+        except timeout.TimeoutError:
+            pass
+
+        hardware_facts.update(cpu_facts)
+        hardware_facts.update(memory_facts)
+        hardware_facts.update(dmi_facts)
+        hardware_facts.update(device_facts)
+        hardware_facts.update(uptime_facts)
+        hardware_facts.update(lvm_facts)
+        hardware_facts.update(mount_facts)
+
+        return hardware_facts
+```
+
+### lib/ansible/module_utils/basic.py — <module>
+```
+# Copyright (c), Michael DeHaan <michael.dehaan@gmail.com>, 2012-2013
+# Copyright (c), Toshio Kuratomi <tkuratomi@ansible.com> 2016
+# Simplified BSD License (see licenses/simplified_bsd.txt or https://opensource.org/licenses/BSD-2-Clause)
+
+from __future__ import absolute_import, division, print_function
+# … lines 6-29 elided by DevLoops (extracted as separate symbols: FILE_ATTRIBUTES [constant] @7) …
+# Ansible modules can be written in any language.
+# The functions available here can be used to do many common tasks,
+# to simplify development of Python modules.
+
+import __main__
+import atexit
+import errno
+import datetime
+import grp
+import fcntl
+import locale
+import os
+import pwd
+import platform
+import re
+import select
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import traceback
+import types
+
+from collections import deque
+from itertools import chain, repeat
+
+try:
+    import syslog
+    HAS_SYSLOG = True
+except ImportError:
+    HAS_SYSLOG = False
+
+try:
+    from systemd import journal
+    # Makes sure that systemd.journal has method sendv()
+    # Double check that journal has method sendv (some packages don't)
+    has_journal = hasattr(journal, 'sendv')
+except ImportError:
+    has_journal = False
+# … lines 73-74 elided by DevLoops (extracted as separate symbols: HAVE_SELINUX [constant] @74) …
+try:
+    import selinux
+    HAVE_SELINUX = True
+except ImportError:
+    pass
+# … lines 80-83 elided by DevLoops (extracted as separate symbols: NoneType [variable] @81) …
+from ansible.module_utils.compat import selectors
+
+from ._text import to_native, to_bytes, to_text
+from ansible.module_utils.common.text.converters import (
+    jsonify,
+    container_to_bytes as json_dict_unicode_to_bytes,
+    container_to_text as json_dict_bytes_to_unicode,
+)
+
+from ansible.module_utils.common.text.formatters import (
+    lenient_lowercase,
+    bytes_to_human,
+    human_to_bytes,
+    SIZE_RANGES,
+)
+
+try:
+    from ansible.module_utils.common._json_compat import json
+except ImportError as e:
+    print('\n{{"msg": "Error: ansible requires the stdlib json: {0}", "failed": true}}'.format(to_native(e)))
+    sys.exit(1)
+# … lines 105-107 elided by DevLoops (extracted as separate symbols: AVAILABLE_HASH_ALGORITHMS [constant] @107) …
+try:
+    import hashlib
+
+    # python 2.7.9+ and 2.7.0+
+    for attribute in ('available_algorithms', 'algorithms'):
+        algorithms = getattr(hashlib, attribute, None)
+        if algorithms:
+            break
+    if algorithms is None:
+        # python 2.5+
+        algorithms = ('md5', 'sha1', 'sha224', 'sha256', 'sha384', 'sha512')
+    for algorithm in algorithms:
+        AVAILABLE_HASH_ALGORITHMS[algorithm] = getattr(hashlib, algorithm)
+
+    # we may have been able to import md5 but it could still not be available
+    try:
+        hashlib.md5()
+    except ValueError:
+        AVAILABLE_HASH_ALGORITHMS.pop('md5', None)
+except Exception:
+    import sha
+    AVAILABLE_HASH_ALGORITHMS = {'sha1': sha.sha}
+    try:
+        import md5
+        AVAILABLE_HASH_ALGORITHMS['md5'] = md5.md5
+    except Exception:
+        pass
+
+from ansible.module_utils.common._collections_compat import (
+    KeysView,
+    Mapping, MutableMapping,
+    Sequence, MutableSequence,
+    Set, MutableSet,
+)
+from ansible.module_utils.common.process import get_bin_path
+from ansible.module_utils.common.file import (
+    _PERM_BITS as PERM_BITS,
+    _EXEC_PERM_BITS as EXEC_PERM_BITS,
+    _DEFAULT_PERM as DEFAULT_PERM,
+    is_executable,
+    format_attributes,
+    get_flags_from_attributes,
+)
+from ansible.module_utils.common.sys_info import (
+    get_distribution,
+    get_distribution_version,
+    get_platform_subclass,
+)
+from ansible.module_utils.pycompat24 import get_exception, literal_eval
+from ansible.module_utils.common.parameters import (
+    handle_aliases,
+    list_deprecations,
+    list_no_log_values,
+    PASS_VARS,
+    PASS_BOOLS,
+)
+
+from ansible.module_utils.six import (
+    PY2,
+    PY3,
+    b,
+    binary_type,
+    integer_types,
+    iteritems,
+    string_types,
+    text_type,
+)
+from ansible.module_utils.six.moves import map, reduce, shlex_quote
+from ansible.module_utils.common.validation import (
+    check_missing_parameters,
+    check_mutually_exclusive,
+    check_required_arguments,
+    check_required_by,
+    check_required_if,
+    check_required_one_of,
+    check_required_together,
+    count_terms,
+    check_type_bool,
+    check_type_bits,
+    check_type_bytes,
+    check_type_float,
+    check_type_int,
+    check_type_jsonarg,
+    check_type_list,
+    check_type_dict,
+    check_type_path,
+    check_type_raw,
+    check_type_str,
+    safe_eval,
+)
+from ansible.module_utils.common._utils import get_all_subclasses as _get_all_subclasses
+from ansible.module_utils.parsing.convert_bool import BOOLEANS, BOOLEANS_FALSE, BOOLEANS_TRUE, boolean
+from ansible.module_utils.common.warnings import (
+    deprecate,
+    get_deprecation_messages,
+    get_warning_messages,
+    warn,
+)
+# … lines 206-214 elided by DevLoops (extracted as separate symbols: SEQUENCETYPE [constant] @207, PASSWORD_MATCH [constant] @211, imap [variable] @213) …
+try:
+    # Python 2
+    unicode
+except NameError:
+    # Python 3
+    unicode = text_type
+
+try:
+    # Python 2
+    basestring
+except NameError:
+    # Python 3
+    basestring = string_types
+# … lines 228-230 elided by DevLoops (extracted as separate symbols: _literal_eval [variable] @229) …
+# End of deprecated names
+# … lines 232-265 elided by DevLoops (extracted as separate symbols: _ANSIBLE_ARGS [constant] @233, FILE_COMMON_ARGUMENTS [constant] @239, PASSWD_ARG_RE [constant] @254, MODE_OPERATOR_RE [constant] @256, USERS_RE [constant] @258, PERMS_RE [constant] @259, _PY3_MIN [constant] @261, _PY2_MIN [constant] @264, +1 more) …
+if not _PY_MIN:
+    print(
+        '\n{"failed": true, '
+        '"msg": "Ansible requires a minimum of Python2 version 2.6 or Python3 version 3.5. Current version: %s"}' % ''.join(sys.version.splitlines())
+    )
+    sys.exit(1)
+
+#
+# Deprecated functions
+#
+# … lines 277-288 elided by DevLoops (extracted as separate symbols: get_platform [FunctionDef] @278) …
+# End deprecated functions
+
+#
+# Compat shims
+#
+# … lines 295-306 elided by DevLoops (extracted as separate symbols: load_platform_subclass [FunctionDef] @296, get_all_subclasses [FunctionDef] @302) …
+# End compat shims
+# … lines 308-2683 elided by DevLoops (extracted as separate symbols: _remove_values_conditions [FunctionDef] @310, remove_values [FunctionDef] @401, heuristic_log_sanitize [FunctionDef] @428, _load_params [FunctionDef] @493, env_fallback [FunctionDef] @549, missing_required_lib [FunctionDef] @557, AnsibleFallbackNotFound [ClassDef] @571, AnsibleModule [ClassDef] @575, +93 more) …
+```
+
+### lib/ansible/module_utils/common/process.py — <module>
+```
+# Copyright (c) 2018, Ansible Project
+# Simplified BSD License (see licenses/simplified_bsd.txt or https://opensource.org/licenses/BSD-2-Clause)
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 5-6 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @5) …
+import os
+
+from ansible.module_utils.common.file import is_executable
+# … lines 10-44 elided by DevLoops (extracted as separate symbols: get_bin_path [FunctionDef] @12) …
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- .github/BOTMETA.yml `files.$module_utils/basic.py`
+- docs/docsite/rst/dev_guide/developing_module_utilities.rst `<module>`
+- docs/docsite/rst/dev_guide/developing_program_flow_modules.rst `<module>`
+- lib/ansible/executor/module_common.py `modify_module`
+- test/units/executor/module_common/test_recursive_finder.py `MODULE_UTILS_BASIC_FILES`
+- test/units/executor/module_common/test_recursive_finder.py `MODULE_UTILS_BASIC_IMPORTS`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/lib/ansible/module_utils/facts/hardware/linux.py b/lib/ansible/module_utils/facts/hardware/linux.py
+index bc77201..a2ae799 100644
+--- a/lib/ansible/module_utils/facts/hardware/linux.py
++++ b/lib/ansible/module_utils/facts/hardware/linux.py
+@@ -30,6 +30,7 @@ from multiprocessing.pool import ThreadPool
+ 
+ from ansible.module_utils._text import to_text
+ from ansible.module_utils.six import iteritems
++from ansible.module_utils.common.process import get_bin_path
+ from ansible.module_utils.common.text.formatters import bytes_to_human
+ from ansible.module_utils.facts.hardware.base import Hardware, HardwareCollector
+ from ansible.module_utils.facts.utils import get_file_content, get_file_lines, get_mount_size
+@@ -275,6 +276,26 @@ class LinuxHardware(Hardware):
+                 cpu_facts['processor_vcpus'] = (cpu_facts['processor_threads_per_core'] *
+                                                 cpu_facts['processor_count'] * cpu_facts['processor_cores'])
+ 
++        # Number of CPUs usable by the current process. Start with the count
++        # derived from /proc/cpuinfo, then prefer the scheduler affinity set,
++        # falling back to the nproc utility when affinity is unavailable.
++        cpu_facts['processor_nproc'] = processor_occurence
++        try:
++            cpu_facts['processor_nproc'] = len(os.sched_getaffinity(0))
++        except AttributeError:
++            # os.sched_getaffinity() is not available (e.g. Python < 3.3)
++            try:
++                cmd = get_bin_path('nproc')
++            except ValueError:
++                cmd = None
++            if cmd:
++                rc, out, _err = self.module.run_command(cmd)
++                if rc == 0:
++                    try:
++                        cpu_facts['processor_nproc'] = int(out)
++                    except (TypeError, ValueError):
++                        pass
++
+         return cpu_facts
+ 
+     def get_dmi_facts(self):
+
+
+## What a check of these changes found
+
+Tests that were already in the repository and touch the files you changed were run on the original code and on the code as it is now. These tests passed on the original code and do not pass now:
+- test/units/module_utils/facts/hardware/test_linux_get_cpu_info.py::test_get_cpu_info
+- test/units/module_utils/facts/hardware/test_linux_get_cpu_info.py::test_get_cpu_info_missing_arch
+
+What the test run printed about them:
+
+______________________________ test_get_cpu_info _______________________________
+[gw0] linux -- Python 3.9.23 /tmp/python-m5n3zb_g-ansible/python
+mocker = <pytest_mock.plugin.MockFixture object at 0x7ffffcd01a60>
+
+    def test_get_cpu_info(mocker):
+        module = mocker.Mock()
+        inst = linux.LinuxHardware(module)
+    
+        mocker.patch('os.path.exists', return_value=False)
+        mocker.patch('os.access', return_value=True)
+        for test in CPU_INFO_TEST_SCENARIOS:
+            mocker.patch('ansible.module_utils.facts.hardware.linux.get_file_lines', side_effect=[[], test['cpuinfo']])
+            collected_facts = {'ansible_architecture': test['architecture']}
+>           assert test['expected_result'] == inst.get_cpu_facts(collected_facts=collected_facts)
+E           AssertionError: assert {'processor':...core': 1, ...} == {'processor':...roc': 12, ...}
+E             Omitting 5 identical items, use -vv to show
+E             Right contains 1 more item:
+E             {'processor_nproc': 12}
+E             Full diff:
+E               {
+E                'processor': ['0',
+E                              'ARMv6-compatible processor rev 7 (v6l)'],...
+E             
+E             ...Full output truncated (7 lines hidden), use '-vv' to show
+
+test/units/module_utils/facts/hardware/test_linux_get_cpu_info.py:22: AssertionError
+
+________________________ test_get_cpu_info_missing_arch ________________________
+[gw1] linux -- Python 3.9.23 /tmp/python-m5n3zb_g-ansible/python
+mocker = <pytest_mock.plugin.MockFixture object at 0x7ffffdfd8280>
+
+    def test_get_cpu_info_missing_arch(mocker):
+        module = mocker.Mock()
+        inst = linux.LinuxHardware(module)
+    
+        # ARM and Power will report incorrect processor count if architecture is not available
+        mocker.patch('os.path.exists', return_value=False)
+        mocker.patch('os.access', return_value=True)
+        for test in CPU_INFO_TEST_SCENARIOS:
+            mocker.patch('ansible.module_utils.facts.hardware.linux.get_file_lines', side_effect=[[], test['cpuinfo']])
+            test_result = inst.get_cpu_facts()
+            if test['architecture'].startswith(('armv', 'aarch', 'ppc')):
+                assert test['expected_result'] != test_result
+            else:
+>               assert test['expected_result'] == test_result
+E               AssertionError: assert {'processor':...core': 1, ...} == {'processor':...roc': 12, ...}
+E                 Omitting 5 identical items, use -vv to show
+E                 Right contains 1 more item:
+E                 {'processor_nproc': 12}
+E                 Full diff:
+E                   {
+E                    'processor': ['0',
+E                                  'AuthenticAMD',...
+E                 
+E                 ...Full output truncated (17 lines hidden), use '-vv' to show
+
+test/units/module_utils/facts/hardware/test_linux_get_cpu_info.py:38: AssertionError
+------- generated xml file: /app/test/results/junit/python3.9-units.xml --------
+
+For each of them: if the test checks behaviour that the task asks you to change or remove, it is expected to fail. Say so in one sentence and change nothing for it. Otherwise your edits broke something that must keep working: write the edit blocks that fix your code.
+
+The test you wrote for this task (test/units/module_utils/facts/hardware/test_linux_processor_nproc.py) was run on the code as it is now: all 4 of its checks pass.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

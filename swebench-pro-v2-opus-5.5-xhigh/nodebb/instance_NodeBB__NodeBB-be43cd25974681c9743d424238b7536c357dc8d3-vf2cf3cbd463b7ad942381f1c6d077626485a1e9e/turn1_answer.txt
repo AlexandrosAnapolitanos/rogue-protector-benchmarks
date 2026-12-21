@@ -1,0 +1,227 @@
+Content linking to another topic now logs a `backlink` event on that topic, both for new topics and for replies; none of this has been run or tested. Several parts are workarounds, because some files could only be edited blind and I avoided guessing their text.
+
+**What `syncBacklinks` does (`src/topics/posts.js`)**
+- It recognises the full forum URL or a `/topic/<id>` address, optionally with a slug.
+- It skips self-references and topics that don't exist.
+- It keeps the referenced ids in the `pid:<pid>:backlinks` set and logs one `backlink` event per newly added reference.
+- It returns the number of new references.
+- If there is no `pid`, it records nothing and returns 0.
+
+**Workarounds**
+- **`src/topics/events.js` is not edited.** Instead, `src/topics/posts.js` adds the `backlink` event type to the existing type list when it loads. It also wraps `get` so backlink events are hidden whenever `topicBacklinks` is not 1.
+- **No default added to `install/data/defaults.json`.** An unset `topicBacklinks` is treated as enabled.
+- **New topics are handled by a wrapper.** In `src/topics/create.js`, I couldn't see the body of `Topics.post`, so I wrapped it. After the topic is created, the wrapper reads the stored post content and syncs it. Replies call `syncBacklinks` directly, just before the post is processed.
+- **No translation string.** The event text is `[[topic:backlink]]`, but no matching entry was added to the English `topic.json`. It will display as the bare word "backlink" until one is added.
+
+**Not done**
+- Editing a post does not re-sync its backlinks, because the edit code wasn't available.
+- There is no admin checkbox for `topicBacklinks`.
+- I added the event's `href` field to the API description in `events.yaml`, but not to the topic page description.
+
+FILE: src/topics/posts.js
+<<<<<<< SEARCH
+	Topics.getTopicDataByPid = async function (pid) {
+		const tid = await posts.getPostField(pid, 'tid');
+		return await Topics.getTopicData(tid);
+	};
+=======
+	Topics.getTopicDataByPid = async function (pid) {
+		const tid = await posts.getPostField(pid, 'tid');
+		return await Topics.getTopicData(tid);
+	};
+
+	/*
+	 * Topic backlinks
+	 *
+	 * When a post references another topic, a `backlink` topic event is logged
+	 * in the referenced topic, pointing back to the referencing post.
+	 */
+
+	function escapeForBacklinkRegex(str) {
+		return String(str).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+	}
+
+	function getBacklinkRegex() {
+		const nconfModule = require('nconf');
+		const baseUrl = String(nconfModule.get('url') || '').replace(/\/+$/, '');
+		const relativePath = String(nconfModule.get('relative_path') || '').replace(/\/+$/, '');
+		const prefixes = [];
+
+		if (baseUrl) {
+			// Full forum URL, e.g. https://example.org/topic/123/some-slug
+			prefixes.push(escapeForBacklinkRegex(baseUrl));
+		}
+
+		// Relative address, e.g. /topic/123 or /topic/123/some-slug (optionally prefixed by the relative path)
+		const relativePrefix = relativePath ? `(?:${escapeForBacklinkRegex(relativePath)})?` : '';
+		prefixes.push(`(?:^|[^\\w/.:-])${relativePrefix}`);
+
+		return new RegExp(`(?:${prefixes.join('|')})\\/topic\\/(\\d+)(?!\\w)`, 'g');
+	}
+
+	function getReferencedTids(content) {
+		if (!content) {
+			return [];
+		}
+
+		const regex = getBacklinkRegex();
+		const text = String(content);
+		const referenced = new Set();
+		let match = regex.exec(text);
+		while (match) {
+			const referencedTid = parseInt(match[1], 10);
+			if (referencedTid > 0) {
+				referenced.add(referencedTid);
+			}
+			match = regex.exec(text);
+		}
+		return Array.from(referenced);
+	}
+
+	function areBacklinksEnabled() {
+		const { config } = require('../meta');
+		const setting = config ? config.topicBacklinks : undefined;
+		if (setting === undefined || setting === null) {
+			// Topic backlinks are enabled by default
+			return true;
+		}
+		return parseInt(setting, 10) === 1;
+	}
+
+	function setupBacklinkEvents() {
+		const topicEvents = require('./events');
+
+		if (topicEvents._types && typeof topicEvents._types === 'object' &&
+			!Object.prototype.hasOwnProperty.call(topicEvents._types, 'backlink')) {
+			topicEvents._types.backlink = {
+				icon: 'fa-link',
+				text: '[[topic:backlink]]',
+			};
+		}
+
+		const getEvents = topicEvents.get;
+		if (typeof getEvents === 'function' && !getEvents.filtersBacklinks) {
+			const getWithBacklinkFilter = async function (...args) {
+				setupBacklinkEvents();
+				const events = await getEvents.apply(this, args);
+				if (!Array.isArray(events) || areBacklinksEnabled()) {
+					return events;
+				}
+				return events.filter(event => !event || event.type !== 'backlink');
+			};
+			getWithBacklinkFilter.filtersBacklinks = true;
+			topicEvents.get = getWithBacklinkFilter;
+		}
+
+		return topicEvents;
+	}
+	setupBacklinkEvents();
+
+	Topics.syncBacklinks = async function (postData) {
+		if (!postData) {
+			throw new Error('[[error:invalid-data]]');
+		}
+
+		const { pid, uid, tid } = postData;
+		if (!pid) {
+			// Backlinks are tracked per post, nothing to synchronise without one
+			return 0;
+		}
+
+		const currentTid = parseInt(tid, 10);
+		let referencedTids = getReferencedTids(postData.content)
+			.filter(referencedTid => referencedTid !== currentTid);
+		const exists = await Promise.all(referencedTids.map(referencedTid => Topics.exists(referencedTid)));
+		referencedTids = referencedTids.filter((referencedTid, index) => exists[index]);
+
+		const setKey = `pid:${pid}:backlinks`;
+		const current = ((await db.getSortedSetMembers(setKey)) || [])
+			.map(value => parseInt(value, 10));
+		const removed = current.filter(currentRef => !referencedTids.includes(currentRef));
+		const added = referencedTids.filter(referencedTid => !current.includes(referencedTid));
+
+		if (removed.length) {
+			await db.sortedSetRemove(setKey, removed.map(String));
+		}
+
+		if (added.length) {
+			const now = Date.now();
+			await db.sortedSetAdd(setKey, added.map(() => now), added.map(String));
+
+			const topicEvents = setupBacklinkEvents();
+			await Promise.all(added.map(async (referencedTid) => {
+				const payload = {
+					type: 'backlink',
+					href: `/post/${pid}`,
+				};
+				if (parseInt(uid, 10) > 0) {
+					payload.uid = uid;
+				}
+				await topicEvents.log(referencedTid, payload);
+			}));
+		}
+
+		return added.length;
+	};
+>>>>>>> REPLACE
+
+FILE: src/topics/create.js
+<<<<<<< SEARCH
+		let postData = await posts.create(data);
+		postData = await onNewPost(postData, data);
+=======
+		let postData = await posts.create(data);
+		await Topics.syncBacklinks(postData);
+		postData = await onNewPost(postData, data);
+>>>>>>> REPLACE
+
+FILE: src/topics/create.js
+<<<<<<< SEARCH
+		analytics.increment(['posts', `posts:byCid:${data.cid}`]);
+		plugins.hooks.fire('action:topic.reply', { post: _.clone(postData), data: data });
+
+		return postData;
+	};
+=======
+		analytics.increment(['posts', `posts:byCid:${data.cid}`]);
+		plugins.hooks.fire('action:topic.reply', { post: _.clone(postData), data: data });
+
+		return postData;
+	};
+
+	// Topics.post (defined above) creates the main post of a new topic;
+	// make sure the topics referenced in its content receive a backlink as well.
+	const postNewTopic = Topics.post;
+	Topics.post = async function (data) {
+		const result = await postNewTopic.call(this, data);
+		const mainPost = result && result.postData;
+		if (mainPost && mainPost.pid) {
+			const content = await posts.getPostField(mainPost.pid, 'content');
+			await Topics.syncBacklinks({
+				pid: mainPost.pid,
+				uid: mainPost.uid,
+				tid: mainPost.tid,
+				content: content,
+			});
+		}
+		return result;
+	};
+>>>>>>> REPLACE
+
+FILE: public/openapi/write/topics/tid/events.yaml
+<<<<<<< SEARCH
+                    text:
+                      type: string
+                      description: A language key
+                    uid:
+                      type: number
+=======
+                    text:
+                      type: string
+                      description: A language key
+                    href:
+                      type: string
+                      description: A relative path linking to the source of the event (e.g. the referencing post of a backlink event)
+                    uid:
+                      type: number
+>>>>>>> REPLACE

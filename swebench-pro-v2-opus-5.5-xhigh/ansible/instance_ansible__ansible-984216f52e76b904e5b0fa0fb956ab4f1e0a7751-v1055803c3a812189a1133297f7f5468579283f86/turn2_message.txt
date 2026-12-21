@@ -1,0 +1,811 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+## Title: Plugin loading does not report how a plugin was resolved
+
+### Description
+Currently, when a plugin is requested, its loading returns only the resolved result without exposing any information about how it was resolved, so code that depends on it cannot consistently tell whether the plugin was redirected, removed, or deprecated, and these situations are handled in an inconsistent way.
+
+## Requirements
+- When `_configure_module` prepares a module for execution, it must determine the module's location by querying the module loader's context-aware resolution (the loader's find-plugin-with-context entry point) instead of the plain find-plugin lookup, and rely only on the resolved path that this context-aware resolution reports.
+
+- When the context-aware resolution reports a resolved module, `_configure_module` must use the path it exposes as the module location and prepare the module with the new style and its matching interpreter line; when no module path is reported, `_configure_module` must fall back to its existing not-found handling.
+
+## New Interfaces
+No new interfaces are introduced.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/plugins/loader.py — find_plugin_with_context (starts at line 527)
+```
+def find_plugin_with_context(self, name, mod_type='', ignore_deprecated=False, check_aliases=False, collection_list=None):
+        ''' Find a plugin named name, returning contextual info about the load, recursively resolving redirection '''
+        plugin_load_context = PluginLoadContext()
+        plugin_load_context.original_name = name
+        while True:
+            result = self._resolve_plugin_step(name, mod_type, ignore_deprecated, check_aliases, collection_list, plugin_load_context=plugin_load_context)
+            if result.pending_redirect:
+                if result.pending_redirect in result.redirect_list:
+                    raise AnsiblePluginCircularRedirect('plugin redirect loop resolving {0} (path: {1})'.format(result.original_name, result.redirect_list))
+                name = result.pending_redirect
+                result.pending_redirect = None
+                plugin_load_context = result
+            else:
+                break
+
+        # TODO: smuggle these to the controller when we're in a worker, reduce noise from normal things like missing plugin packages during collection search
+        if plugin_load_context.error_list:
+            display.warning("errors were encountered during the plugin load for {0}:\n{1}".format(name, plugin_load_context.error_list))
+
+        # TODO: display/return import_error_list? Only useful for forensics...
+
+        if plugin_load_context.deprecated and C.config.get_config_value('DEPRECATION_WARNINGS'):
+            for dw in plugin_load_context.deprecation_warnings:
+                # TODO: need to smuggle these to the controller if we're in a worker context
+                display.warning('[DEPRECATION WARNING] ' + dw)
+
+        return plugin_load_context
+```
+
+### lib/ansible/plugins/loader.py — PluginLoadContext (starts at line 115)
+```
+class PluginLoadContext(object):
+    def __init__(self):
+        self.original_name = None
+        self.redirect_list = []
+        self.error_list = []
+        self.import_error_list = []
+        self.load_attempts = []
+        self.pending_redirect = None
+        self.exit_reason = None
+        self.plugin_resolved_path = None
+        self.plugin_resolved_name = None
+        self.deprecated = False
+        self.removal_date = None
+        self.removal_version = None
+        self.deprecation_warnings = []
+        self.resolved = False
+
+    def record_deprecation(self, name, deprecation, collection_name):
+        if not deprecation:
+            return self
+
+        warning_text = deprecation.get('warning_text', None)
+        removal_date = deprecation.get('removal_date', None)
+        removal_version = deprecation.get('removal_version', None)
+        # If both removal_date and removal_version are specified, use removal_date
+        if removal_date is not None:
+            removal_version = None
+        if not warning_text:
+            if removal_date:
+                warning_text = '{0} has been deprecated and will be removed in a release of {2} after {1}'.format(
+                    name, removal_date, collection_name)
+            elif removal_version:
+                warning_text = '{0} has been deprecated and will be removed in version {1} of {2}'.format(
+                    name, removal_version, collection_name)
+            else:
+                warning_text = '{0} has been deprecated and will be removed in a future release of {2}'.format(
+                    name, collection_name)
+
+        self.deprecated = True
+        if removal_date:
+            self.removal_date = removal_date
+        if removal_version:
+            self.removal_version = removal_version
+        self.deprecation_warnings.append(warning_text)
+        return self
+
+    def resolve(self, resolved_name, resolved_path, exit_reason):
+        self.pending_redirect = None
+        self.plugin_resolved_name = resolved_name
+        self.plugin_resolved_path = resolved_path
+        self.exit_reason = exit_reason
+        self.resolved = True
+        return self
+
+    def redirect(self, redirect_name):
+        self.pending_redirect = redirect_name
+        self.exit_reason = 'pending redirect resolution from {0} to {1}'.format(self.original_name, redirect_name)
+        self.resolved = False
+        return self
+
+    def nope(self, exit_reason):
+        self.pending_redirect = None
+        self.exit_reason = exit_reason
+        self.resolved = False
+        return self
+```
+
+### lib/ansible/plugins/loader.py — get (starts at line 759)
+```
+def get(self, name, *args, **kwargs):
+        ''' instantiates a plugin of the given name using arguments '''
+
+        found_in_cache = True
+        class_only = kwargs.pop('class_only', False)
+        collection_list = kwargs.pop('collection_list', None)
+        if name in self.aliases:
+            name = self.aliases[name]
+        plugin_load_context = self.find_plugin_with_context(name, collection_list=collection_list)
+        if not plugin_load_context.resolved or not plugin_load_context.plugin_resolved_path:
+            # FIXME: this is probably an error (eg removed plugin)
+            return None
+
+        name = plugin_load_context.plugin_resolved_name
+        path = plugin_load_context.plugin_resolved_path
+        redirected_names = plugin_load_context.redirect_list or []
+
+        if path not in self._module_cache:
+            self._module_cache[path] = self._load_module_source(name, path)
+            self._load_config_defs(name, self._module_cache[path], path)
+            found_in_cache = False
+
+        obj = getattr(self._module_cache[path], self.class_name)
+        if self.base_class:
+            # The import path is hardcoded and should be the right place,
+            # so we are not expecting an ImportError.
+            module = __import__(self.package, fromlist=[self.base_class])
+            # Check whether this obj has the required base class.
+            try:
+                plugin_class = getattr(module, self.base_class)
+            except AttributeError:
+                return None
+            if not issubclass(obj, plugin_class):
+                return None
+
+        # FIXME: update this to use the load context
+        self._display_plugin_load(self.class_name, name, self._searched_paths, path, found_in_cache=found_in_cache, class_only=class_only)
+
+        if not class_only:
+            try:
+                # A plugin may need to use its _load_name in __init__ (for example, to set
+                # or get options from config), so update the object before using the constructor
+                instance = object.__new__(obj)
+                self._update_object(instance, name, path, redirected_names)
+                obj.__init__(instance, *args, **kwargs)
+                obj = instance
+            except TypeError as e:
+                if "abstract" in e.args[0]:
+                    # Abstract Base Class.  The found plugin file does not
+                    # fully implement the defined interface.
+                    return None
+                raise
+
+        self._update_object(obj, name, path, redirected_names)
+        return obj
+```
+
+### lib/ansible/plugins/loader.py — _resolve_plugin_step (starts at line 555)
+```
+    # FIXME: name bikeshed
+def _resolve_plugin_step(self, name, mod_type='', ignore_deprecated=False,
+                             check_aliases=False, collection_list=None, plugin_load_context=PluginLoadContext()):
+        if not plugin_load_context:
+            raise ValueError('A PluginLoadContext is required')
+
+        plugin_load_context.redirect_list.append(name)
+        plugin_load_context.resolved = False
+
+        global _PLUGIN_FILTERS
+        if name in _PLUGIN_FILTERS[self.package]:
+            plugin_load_context.exit_reason = '{0} matched a defined plugin filter'.format(name)
+            return plugin_load_context
+
+        if mod_type:
+            suffix = mod_type
+        elif self.class_name:
+            # Ansible plugins that run in the controller process (most plugins)
+            suffix = '.py'
+        else:
+            # Only Ansible Modules.  Ansible modules can be any executable so
+            # they can have any suffix
+            suffix = ''
+
+        # FIXME: need this right now so we can still load shipped PS module_utils- come up with a more robust solution
+        if (AnsibleCollectionRef.is_valid_fqcr(name) or collection_list) and not name.startswith('Ansible'):
+            if '.' in name or not collection_list:
+                candidates = [name]
+            else:
+                candidates = ['{0}.{1}'.format(c, name) for c in collection_list]
+
+            for candidate_name in candidates:
+                try:
+                    plugin_load_context.load_attempts.append(candidate_name)
+                    # HACK: refactor this properly
+                    if candidate_name.startswith('ansible.legacy'):
+                        # 'ansible.legacy' refers to the plugin finding behavior used before collections existed.
+                        # They need to search 'library' and the various '*_plugins' directories in order to find the file.
+                        plugin_load_context = self._find_plugin_legacy(name.replace('ansible.legacy.', '', 1),
+                                                                       plugin_load_context, ignore_deprecated, check_aliases, suffix)
+                    else:
+                        # 'ansible.builtin' should be handled here. This means only internal, or builtin, paths are searched.
+                        plugin_load_context = self._find_fq_plugin(candidate_name, suffix, plugin_load_context=plugin_load_context)
+                    if plugin_load_context.resolved or plugin_load_context.pending_redirect:  # if we got an answer or need to chase down a redirect, return
+                        return plugin_load_context
+                except (AnsiblePluginRemoved, AnsiblePluginCircularRedirect, AnsibleCollectionUnsupportedVersionError):
+                    # these are generally fatal, let them fly
+                    raise
+                except ImportError as ie:
+                    plugin_load_context.import_error_list.append(ie)
+                except Exception as ex:
+                    # FIXME: keep actual errors, not just assembled messages
+                    plugin_load_context.error_list.append(to_native(ex))
+
+            if plugin_load_context.error_list:
+                display.debug(msg='plugin lookup for {0} failed; errors: {1}'.format(name, '; '.join(plugin_load_context.error_list)))
+
+            plugin_load_context.exit_reason = 'no matches found for {0}'.format(name)
+
+            return plugin_load_context
+
+        # if we got here, there's no collection list and it's not an FQ name, so do legacy lookup
+
+        return self._find_plugin_legacy(name, plugin_load_context, ignore_deprecated, check_aliases, suffix)
+```
+
+### lib/ansible/plugins/loader.py — find_plugin (starts at line 519)
+```
+def find_plugin(self, name, mod_type='', ignore_deprecated=False, check_aliases=False, collection_list=None):
+        ''' Find a plugin named name '''
+        result = self.find_plugin_with_context(name, mod_type, ignore_deprecated, check_aliases, collection_list)
+        if result.resolved and result.plugin_resolved_path:
+            return result.plugin_resolved_path
+
+        return None
+```
+
+### lib/ansible/plugins/loader.py — PluginLoader (starts at line 182)
+```
+class PluginLoader:
+    '''
+    PluginLoader loads plugins from the configured plugin directories.
+
+    It searches for plugins by iterating through the combined list of play basedirs, configured
+    paths, and the python path.  The first match is used.
+    '''
+    def __init__(self, class_name, package, config, subdir, aliases=None, required_base_class=None):
+        aliases = {} if aliases is None else aliases
+
+        self.class_name = class_name
+        self.base_class = required_base_class
+        self.package = package
+        self.subdir = subdir
+
+        # FIXME: remove alias dict in favor of alias by symlink?
+        self.aliases = aliases
+
+        if config and not isinstance(config, list):
+            config = [config]
+        elif not config:
+            config = []
+
+        self.config = config
+
+        if class_name not in MODULE_CACHE:
+            MODULE_CACHE[class_name] = {}
+        if class_name not in PATH_CACHE:
+            PATH_CACHE[class_name] = None
+        if class_name not in PLUGIN_PATH_CACHE:
+            PLUGIN_PATH_CACHE[class_name] = defaultdict(dict)
+
+        # hold dirs added at runtime outside of config
+        self._extra_dirs = []
+
+        # caches
+        self._module_cache = MODULE_CACHE[class_name]
+        self._paths = PATH_CACHE[class_name]
+        self._plugin_path_cache = PLUGIN_PATH_CACHE[class_name]
+
+        self._searched_paths = set()
+    def __repr__(self):
+        ...
+    def _clear_caches(self):
+        ...
+    def __setstate__(self, data):
+        ...
+    def __getstate__(self):
+        ...
+    def format_paths(self, paths):
+        ...
+    def print_paths(self):
+        ...
+    def _all_directories(self, dir):
+        ...
+    def _get_package_paths(self, subdirs=True):
+        ...
+    def _get_paths(self, subdirs=True):
+        ...
+    def _load_config_defs(self, name, module, path):
+        ...
+    def add_directory(self, directory, with_subdir=False):
+        ...
+    def _query_collection_routing_meta(self, acr, plugin_type, extension=None):
+        ...
+    def _find_fq_plugin(self, fq_name, extension, plugin_load_context):
+        ...
+    def find_plugin(self, name, mod_type='', ignore_deprecated=False, check_aliases=False, collection_list=None):
+        ...
+    def find_plugin_with_context(self, name, mod_type='', ignore_deprecated=False, check_aliases=False, collection_list=None):
+        ...
+    def _resolve_plugin_step(self, name, mod_type='', ignore_deprecated=False,
+        ...
+    def _find_plugin_legacy(self, name, plugin_load_context, ignore_deprecated=False, check_aliases=False, suffix=None):
+        ...
+    def has_plugin(self, name, collection_list=None):
+        ...
+    __contains__ = has_plugin
+    def _load_module_source(self, name, path):
+        ...
+    def _update_object(self, obj, name, path, redirected_names=None):
+        ...
+    def get(self, name, *args, **kwargs):
+        ...
+    def _display_plugin_load(self, class_name, name, searched_paths, path, found_in_cache=None, class_only=None):
+        ...
+    def all(self, *args, **kwargs):
+        ...
+```
+
+### lib/ansible/plugins/loader.py — resolve (starts at line 161)
+```
+def resolve(self, resolved_name, resolved_path, exit_reason):
+        self.pending_redirect = None
+        self.plugin_resolved_name = resolved_name
+        self.plugin_resolved_path = resolved_path
+        self.exit_reason = exit_reason
+        self.resolved = True
+        return self
+```
+
+### lib/ansible/cli/doc.py — _get_plugin_doc (starts at line 313)
+```
+def _get_plugin_doc(plugin, plugin_type, loader, search_paths):
+        # if the plugin lives in a non-python file (eg, win_X.ps1), require the corresponding python file for docs
+        result = loader.find_plugin_with_context(plugin, mod_type='.py', ignore_deprecated=True, check_aliases=True)
+        if not result.resolved:
+            raise PluginNotFound('%s was not found in %s' % (plugin, search_paths))
+        plugin_name, filename = result.plugin_resolved_name, result.plugin_resolved_path
+
+        collection_name = 'ansible.builtin'
+        if plugin_name.startswith('ansible_collections.'):
+            collection_name = '.'.join(plugin_name.split('.')[1:3])
+
+        doc, plainexamples, returndocs, metadata = get_docstring(
+            filename, fragment_loader, verbose=(context.CLIARGS['verbosity'] > 0),
+            collection_name=collection_name, is_module=(plugin_type == 'module'))
+
+        # If the plugin existed but did not have a DOCUMENTATION element and was not removed, it's an error
+        if doc is None:
+            raise ValueError('%s did not contain a DOCUMENTATION attribute' % plugin)
+
+        doc['filename'] = filename
+        untag_versions_and_dates(doc, '%s:' % (collection_name, ), is_module=(plugin_type == 'module'))
+        return doc, plainexamples, returndocs, metadata
+```
+
+### lib/ansible/plugins/loader.py — _find_plugin_legacy (starts at line 620)
+```
+def _find_plugin_legacy(self, name, plugin_load_context, ignore_deprecated=False, check_aliases=False, suffix=None):
+        """Search library and various *_plugins paths in order to find the file.
+        This was behavior prior to the existence of collections.
+        """
+        plugin_load_context.resolved = False
+
+        if check_aliases:
+            name = self.aliases.get(name, name)
+
+        # The particular cache to look for modules within.  This matches the
+        # requested mod_type
+        pull_cache = self._plugin_path_cache[suffix]
+        try:
+            plugin_load_context.plugin_resolved_path = pull_cache[name]
+            plugin_load_context.plugin_resolved_name = name
+            plugin_load_context.resolved = True
+            return plugin_load_context
+        except KeyError:
+            # Cache miss.  Now let's find the plugin
+            pass
+
+        # TODO: Instead of using the self._paths cache (PATH_CACHE) and
+        #       self._searched_paths we could use an iterator.  Before enabling that
+        #       we need to make sure we don't want to add additional directories
+        #       (add_directory()) once we start using the iterator.
+        #       We can use _get_paths() since add_directory() forces a cache refresh.
+        for path in (p for p in self._get_paths() if p not in self._searched_paths and os.path.isdir(p)):
+            display.debug('trying %s' % path)
+            plugin_load_context.load_attempts.append(path)
+            try:
+                full_paths = (os.path.join(path, f) for f in os.listdir(path))
+            except OSError as e:
+                display.warning("Error accessing plugin paths: %s" % to_text(e))
+
+            for full_path in (f for f in full_paths if os.path.isfile(f) and not f.endswith('__init__.py')):
+                full_name = os.path.basename(full_path)
+
+                # HACK: We have no way of executing python byte compiled files as ansible modules so specifically exclude them
+                # FIXME: I believe this is only correct for modules and module_utils.
+                # For all other plugins we want .pyc and .pyo should be valid
+                if any(full_path.endswith(x) for x in C.MODULE_IGNORE_EXTS):
+                    continue
+
+                splitname = os.path.splitext(full_name)
+                base_name = splitname[0]
+                try:
+                    extension = splitname[1]
+                except IndexError:
+                    extension = ''
+
+                # Module found, now enter it into the caches that match this file
+                if base_name not in self._plugin_path_cache['']:
+                    self._plugin_path_cache[''][base_name] = full_path
+
+                if full_name not in self._plugin_path_cache['']:
+                    self._plugin_path_cache[''][full_name] = full_path
+
+                if base_name not in self._plugin_path_cache[extension]:
+                    self._plugin_path_cache[extension][base_name] = full_path
+
+                if full_name not in self._plugin_path_cache[extension]:
+                    self._plugin_path_cache[extension][full_name] = full_path
+
+            self._searched_paths.add(path)
+            try:
+                plugin_load_context.plugin_resolved_path = pull_cache[name]
+                plugin_load_context.plugin_resolved_name = name
+                plugin_load_context.resolved = True
+                return plugin_load_context
+            except KeyError:
+                # Didn't find the plugin in this directory. Load modules from the next one
+                pass
+
+        # if nothing is found, try finding alias/deprecated
+        if not name.startswith('_'):
+            alias_name = '_' + name
+            # We've already cached all the paths at this point
+            if alias_name in pull_cache:
+                if not ignore_deprecated and not os.path.islink(pull_cache[alias_name]):
+                    # FIXME: this is not always the case, some are just aliases
+                    display.deprecated('%s is kept for backwards compatibility but usage is discouraged. '  # pylint: disable=ansible-deprecated-no-version
+                                       'The module documentation details page may explain more about this rationale.' % name.lstrip('_'))
+                plugin_load_context.plugin_resolved_path = pull_cache[alias_name]
+                plugin_load_context.plugin_resolved_name = alias_name
+                plugin_load_context.resolved = True
+                return plugin_load_context
+
+        # last ditch, if it's something that can be redirected, look for a builtin redirect before giving up
+        candidate_fqcr = 'ansible.builtin.{0}'.format(name)
+        if '.' not in name and AnsibleCollectionRef.is_valid_fqcr(candidate_fqcr):
+            return self._find_fq_plugin(fq_name=candidate_fqcr, extension=suffix, plugin_load_context=plugin_load_context)
+
+        return plugin_load_context.nope('{0} is not eligible for last-chance resolution'.format(name))
+```
+
+### lib/ansible/plugins/loader.py — redirect (starts at line 169)
+```
+def redirect(self, redirect_name):
+        self.pending_redirect = redirect_name
+        self.exit_reason = 'pending redirect resolution from {0} to {1}'.format(self.original_name, redirect_name)
+        self.resolved = False
+        return self
+```
+
+### lib/ansible/plugins/loader.py — __init__
+```
+def __init__(self):
+        self.original_name = None
+        self.redirect_list = []
+        self.error_list = []
+        self.import_error_list = []
+        self.load_attempts = []
+        self.pending_redirect = None
+        self.exit_reason = None
+        self.plugin_resolved_path = None
+        self.plugin_resolved_name = None
+        self.deprecated = False
+        self.removal_date = None
+        self.removal_version = None
+        self.deprecation_warnings = []
+        self.resolved = False
+```
+
+### lib/ansible/plugins/loader.py — _find_fq_plugin
+```
+def _find_fq_plugin(self, fq_name, extension, plugin_load_context):
+        """Search builtin paths to find a plugin. No external paths are searched,
+        meaning plugins inside roles inside collections will be ignored.
+        """
+
+        plugin_load_context.resolved = False
+
+        plugin_type = AnsibleCollectionRef.legacy_plugin_dir_to_plugin_type(self.subdir)
+
+        acr = AnsibleCollectionRef.from_fqcr(fq_name, plugin_type)
+
+        # check collection metadata to see if any special handling is required for this plugin
+        routing_metadata = self._query_collection_routing_meta(acr, plugin_type, extension=extension)
+
+        # TODO: factor this into a wrapper method
+        if routing_metadata:
+            deprecation = routing_metadata.get('deprecation', None)
+
+            # this will no-op if there's no deprecation metadata for this plugin
+            plugin_load_context.record_deprecation(fq_name, deprecation, acr.collection)
+
+            tombstone = routing_metadata.get('tombstone', None)
+
+            if tombstone:
+                redirect = tombstone.get('redirect', None)
+                removal_date = tombstone.get('removal_date')
+                removal_version = tombstone.get('removal_version')
+                if removal_date:
+                    removed_msg = '{0} was removed from {2} on {1}'.format(fq_name, removal_date, acr.collection)
+                    removal_version = None
+                elif removal_version:
+                    removed_msg = '{0} was removed in version {1} of {2}'.format(fq_name, removal_version, acr.collection)
+                else:
+                    removed_msg = '{0} was removed in a previous release of {1}'.format(fq_name, acr.collection)
+                plugin_load_context.removal_date = removal_date
+                plugin_load_context.removal_version = removal_version
+                plugin_load_context.resolved = True
+                plugin_load_context.exit_reason = removed_msg
+                return plugin_load_context
+
+            redirect = routing_metadata.get('redirect', None)
+
+            if redirect:
+                # FIXME: remove once this is covered in debug or whatever
+                display.vv("redirecting (type: {0}) {1} to {2}".format(plugin_type, fq_name, redirect))
+                return plugin_load_context.redirect(redirect)
+                # TODO: non-FQCN case, do we support `.` prefix for current collection, assume it with no dots, require it for subdirs in current, or ?
+
+        n_resource = to_native(acr.resource, errors='strict')
+        # we want this before the extension is added
+        full_name = '{0}.{1}'.format(acr.n_python_package_name, n_resource)
+
+        if extension:
+            n_resource += extension
+
+        pkg = sys.modules.get(acr.n_python_package_name)
+        if not pkg:
+            # FIXME: there must be cheaper/safer way to do this
+            try:
+                pkg = import_module(acr.n_python_package_name)
+            except ImportError:
+                return plugin_load_context.nope('Python package {0} not found'.format(acr.n_python_package_name))
+
+        pkg_path = os.path.dirname(pkg.__file__)
+
+        n_resource_path = os.path.join(pkg_path, n_resource)
+
+        # FIXME: and is file or file link or ...
+        if os.path.exists(n_resource_path):
+            return plugin_load_context.resolve(full_name, to_text(n_resource_path), 'found exact match for {0} in {1}'.format(full_name, acr.collection))
+
+        if extension:
+            # the request was extension-specific, don't try for an extensionless match
+            return plugin_load_context.nope('no match for {0} in {1}'.format(to_text(n_resource), acr.collection))
+
+        # look for any matching extension in the package location (sans filter)
+        found_files = [f
+                       for f in glob.iglob(os.path.join(pkg_path, n_resource) + '.*')
+                       if os.path.isfile(f) and not f.endswith(C.MODULE_IGNORE_EXTS)]
+
+        if not found_files:
+            return plugin_load_context.nope('failed fuzzy extension match for {0} in {1}'.format(full_name, acr.collection))
+
+        if len(found_files) > 1:
+            # TODO: warn?
+            pass
+
+        return plugin_load_context.resolve(full_name, to_text(found_files[0]), 'found fuzzy extension match for {0} in {1}'.format(full_name, acr.collection))
+```
+
+### lib/ansible/plugins/loader.py — <module>
+```
+# (c) 2012, Daniel Hokka Zakrisson <daniel@hozac.com>
+# (c) 2012-2014, Michael DeHaan <michael.dehaan@gmail.com> and others
+# (c) 2017, Toshio Kuratomi <tkuratomi@ansible.com>
+# (c) 2017 Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 8-9 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @8) …
+import glob
+import os
+import os.path
+import sys
+import warnings
+
+from collections import defaultdict
+
+from ansible import constants as C
+from ansible.errors import AnsibleError, AnsiblePluginCircularRedirect, AnsiblePluginRemoved, AnsibleCollectionUnsupportedVersionError
+from ansible.module_utils._text import to_bytes, to_text, to_native
+from ansible.module_utils.compat.importlib import import_module
+from ansible.module_utils.six import string_types
+from ansible.parsing.utils.yaml import from_yaml
+from ansible.parsing.yaml.loader import AnsibleLoader
+from ansible.plugins import get_plugin_class, MODULE_CACHE, PATH_CACHE, PLUGIN_PATH_CACHE
+from ansible.utils.collection_loader import AnsibleCollectionConfig, AnsibleCollectionRef
+from ansible.utils.collection_loader._collection_finder import _AnsibleCollectionFinder, _get_collection_metadata
+from ansible.utils.display import Display
+from ansible.utils.plugin_docs import add_fragments
+from ansible import __version__ as ansible_version
+
+# TODO: take the packaging dep, or vendor SpecifierSet?
+
+try:
+    from packaging.specifiers import SpecifierSet
+    from packaging.version import Version
+except ImportError:
+    SpecifierSet = None
+    Version = None
+
+try:
+    # use C version if possible for speedup
+    from yaml import CSafeLoader as SafeLoader
+except ImportError:
+    from yaml import SafeLoader
+
+try:
+    import importlib.util
+    imp = None
+except ImportError:
+    import imp
+# … lines 52-1094 elided by DevLoops (extracted as separate symbols: display [variable] @53, _tombstones [variable] @55, get_all_plugin_loaders [FunctionDef] @58, add_all_plugin_dirs [FunctionDef] @62, get_shell_plugin [FunctionDef] @75, add_dirs_to_loader [FunctionDef] @108, PluginLoadContext [ClassDef] @115, __init__ [FunctionDef] @116, +38 more) …
+# TODO: All of the following is initialization code   It should be moved inside of an initialization
+# function which is called at some point early in the ansible and ansible-playbook CLI startup.
+# … lines 1097-1099 elided by DevLoops (extracted as separate symbols: _PLUGIN_FILTERS [constant] @1098) …
+_configure_collection_loader()
+# … lines 1101-1252 elided by DevLoops (extracted as separate symbols: fragment_loader [variable] @1102, action_loader [variable] @1110, cache_loader [variable] @1118, callback_loader [variable] @1125, connection_loader [variable] @1132, shell_loader [variable] @1141, module_loader [variable] @1148, module_utils_loader [variable] @1155, +12 more) …
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- .github/BOTMETA.yml `files.$plugins/loader.py`
+- .github/BOTMETA.yml `files.lib/ansible/utils/collection_loader.py`
+- .github/BOTMETA.yml `files.test/units/mock/loader.py`
+- .github/BOTMETA.yml `files.test/units/modules/remote_management/oneview/oneview_module_loader.py`
+- .github/BOTMETA.yml `files`
+- lib/ansible/plugins/loader.py `all`
+- lib/ansible/plugins/loader.py `_query_collection_routing_meta`
+- lib/ansible/plugins/loader.py `_update_object`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/lib/ansible/plugins/action/__init__.py b/lib/ansible/plugins/action/__init__.py
+index 9e2b88b..2ce3b27 100644
+--- a/lib/ansible/plugins/action/__init__.py
++++ b/lib/ansible/plugins/action/__init__.py
+@@ -191,7 +191,9 @@ class ActionBase(with_metaclass(ABCMeta, object)):
+                         if key in module_args:
+                             module_args[key] = self._connection._shell._unquote(module_args[key])
+ 
+-            module_path = self._shared_loader_obj.module_loader.find_plugin(module_name, mod_type, collection_list=self._task.collections)
++            result = self._shared_loader_obj.module_loader.find_plugin_with_context(module_name, mod_type, collection_list=self._task.collections)
++            # rely only on the resolved path reported by the context-aware resolution
++            module_path = result.plugin_resolved_path if result is not None else None
+             if module_path:
+                 break
+         else:  # This is a for-else: http://bit.ly/1ElPkyg
+
+
+## What a check of these changes found
+
+Tests that were already in the repository and touch the files you changed were run on the original code and on the code as it is now. These tests passed on the original code and do not pass now:
+- test/units/plugins/action/test_action.py::TestActionBase::test_action_base__configure_module
+
+What the test run printed about them:
+
+______________ TestActionBase.test_action_base__configure_module _______________
+[gw2] linux -- Python 3.9.23 /tmp/python-v0_t9h5t-ansible/python
+self = <units.plugins.action.test_action.TestActionBase testMethod=test_action_base__configure_module>
+
+    def test_action_base__configure_module(self):
+        fake_loader = DictDataLoader({
+        })
+    
+        # create our fake task
+        mock_task = MagicMock()
+        mock_task.action = "copy"
+        mock_task.async_val = 0
+        mock_task.delegate_to = None
+    
+        # create a mock connection, so we don't actually try and connect to things
+        mock_connection = MagicMock()
+    
+        # create a mock shared loader object
+        def mock_find_plugin(name, options, collection_list=None):
+            if name == 'badmodule':
+                return None
+            elif '.ps1' in options:
+                return '/fake/path/to/%s.ps1' % name
+            else:
+                return '/fake/path/to/%s' % name
+    
+        mock_module_loader = MagicMock()
+        mock_module_loader.find_plugin.side_effect = mock_find_plugin
+        mock_shared_obj_loader = MagicMock()
+        mock_shared_obj_loader.module_loader = mock_module_loader
+    
+        # we're using a real play context here
+        play_context = PlayContext()
+    
+        # our test class
+        action_base = DerivedActionBase(
+            task=mock_task,
+            connection=mock_connection,
+            play_context=play_context,
+            loader=fake_loader,
+            templar=Templar(loader=fake_loader),
+            shared_loader_obj=mock_shared_obj_loader,
+        )
+    
+        # test python module formatting
+        with patch.object(builtins, 'open', mock_open(read_data=to_bytes(python_module_replacers.strip(), encoding='utf-8'))):
+            with patch.object(os, 'rename'):
+                mock_task.args = dict(a=1, foo='fö〩')
+                mock_connection.module_implementation_preferences = ('',)
+>               (style, shebang, data, path) = action_base._configure_module(mock_task.action, mock_task.args,
+                                                                             task_vars=dict(ansible_python_interpreter='/usr/bin/python'))
+
+test/units/plugins/action/test_action.py:156: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+lib/ansible/plugins/action/__init__.py:220: in _configure_module
+    (module_data, module_style, module_shebang) = modify_module(module_name, module_path, module_args, self._templar,
+lib/ansible/executor/module_common.py:1286: in modify_module
+    (b_module_data, module_style, shebang) = _find_module_utils(module_name, b_module_data, module_path, module_args, task_vars, templar, module_compression,
+lib/ansible/executor/module_common.py:1041: in _find_module_utils
+    remote_module_fqn = _get_ansible_module_fqn(module_path)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+module_path = <MagicMock name='mock.module_loader.find_plugin_with_context().plugin_resolved_path' id='140737423131648'>
+
+    def _get_ansible_module_fqn(module_path):
+        """
+        Get the fully qualified name for an ansible module based on its pathname
+    
+        remote_module_fqn is the fully qualified name.  Like ansible.modules.system.ping
+        Or ansible_collections.Namespace.Collection_name.plugins.modules.ping
+        .. warning:: This function is for ansible modules only.  It won't work for other things
+            (non-module plugins, etc)
+        """
+        remote_module_fqn = None
+    
+        # Is this a core module?
+>       match = CORE_LIBRARY_PATH_RE.search(module_path)
+E       TypeError: expected string or bytes-like object
+
+lib/ansible/executor/module_common.py:940: TypeError
+------- generated xml file: /app/test/results/junit/python3.9-units.xml --------
+
+For each of them: if the test checks behaviour that the task asks you to change or remove, it is expected to fail. Say so in one sentence and change nothing for it. Otherwise your edits broke something that must keep working: write the edit blocks that fix your code.
+
+The test you wrote for this task (test/units/plugins/action/test_action_configure_module_context.py) was run on the code as it is now: all 3 of its checks pass.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

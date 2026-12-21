@@ -1,0 +1,288 @@
+diff --git a/src/contexts/SDKContext.ts b/src/contexts/SDKContext.ts
+index 3254e69aab..3644a10e2f 100644
+--- a/src/contexts/SDKContext.ts
++++ b/src/contexts/SDKContext.ts
+@@ -28,6 +28,7 @@ import RightPanelStore from "../stores/right-panel/RightPanelStore";
+ import { RoomViewStore } from "../stores/RoomViewStore";
+ import SpaceStore, { SpaceStoreClass } from "../stores/spaces/SpaceStore";
+ import TypingStore from "../stores/TypingStore";
++import { UserProfilesStore } from "../stores/UserProfilesStore";
+ import { WidgetLayoutStore } from "../stores/widgets/WidgetLayoutStore";
+ import { WidgetPermissionStore } from "../stores/widgets/WidgetPermissionStore";
+ import WidgetStore from "../stores/WidgetStore";
+@@ -75,6 +76,21 @@ export class SdkContextClass {
+     protected _VoiceBroadcastPreRecordingStore?: VoiceBroadcastPreRecordingStore;
+     protected _VoiceBroadcastPlaybacksStore?: VoiceBroadcastPlaybacksStore;
+     protected _AccountPasswordStore?: AccountPasswordStore;
++    protected _UserProfilesStore?: UserProfilesStore;
++
++    public get userProfilesStore(): UserProfilesStore {
++        if (!this.client) {
++            throw new Error("Unable to create UserProfilesStore without a client");
++        }
++        if (!this._UserProfilesStore) {
++            this._UserProfilesStore = new UserProfilesStore(this.client);
++        }
++        return this._UserProfilesStore;
++    }
++
++    public onLoggedOut(): void {
++        this._UserProfilesStore = undefined;
++    }
+ 
+     /**
+      * Automatically construct stores which need to be created eagerly so they can register with
+diff --git a/src/hooks/usePermalinkMember.ts b/src/hooks/usePermalinkMember.ts
+index 56b3402a25..6ba68c8d58 100644
+--- a/src/hooks/usePermalinkMember.ts
++++ b/src/hooks/usePermalinkMember.ts
+@@ -19,7 +19,7 @@ import { MatrixEvent, Room, RoomMember } from "matrix-js-sdk/src/matrix";
+ import { useEffect, useState } from "react";
+ 
+ import { PillType } from "../components/views/elements/Pill";
+-import { MatrixClientPeg } from "../MatrixClientPeg";
++import { SdkContextClass } from "../contexts/SDKContext";
+ import { PermalinkParts } from "../utils/permalinks/PermalinkConstructor";
+ 
+ /**
+@@ -72,7 +72,32 @@ export const usePermalinkMember = (
+     const shouldLookUpUser = type && [PillType.UserMention, PillType.EventInSameRoom].includes(type);
+     const userId = determineUserId(type, parseResult, event);
+     const userInRoom = shouldLookUpUser && userId && targetRoom ? targetRoom.getMember(userId) : null;
+-    const [member, setMember] = useState<RoomMember | null>(userInRoom);
++    const buildMember = (userId: string, resp: { displayname?: string; avatar_url?: string }): RoomMember => {
++        const newMember = new RoomMember("", userId);
++        newMember.name = resp.displayname || userId;
++        newMember.rawDisplayName = resp.displayname || userId;
++        newMember.getMxcAvatarUrl();
++        newMember.events.member = {
++            getContent: () => {
++                return { avatar_url: resp.avatar_url };
++            },
++            getDirectionalContent: function () {
++                // eslint-disable-next-line
++                return this.getContent();
++            },
++        } as MatrixEvent;
++        return newMember;
++    };
++    let initial: RoomMember | null = userInRoom;
++    if (!initial && shouldLookUpUser && userId) {
++        try {
++            const cached = SdkContextClass.instance.userProfilesStore.getOnlyKnownProfile(userId);
++            if (cached) initial = buildMember(userId, cached);
++        } catch (e) {
++            // no client
++        }
++    }
++    const [member, setMember] = useState<RoomMember | null>(initial);
+ 
+     useEffect(() => {
+         if (!shouldLookUpUser || !userId || member) {
+@@ -81,23 +106,11 @@ export const usePermalinkMember = (
+         }
+ 
+         const doProfileLookup = (userId: string): void => {
+-            MatrixClientPeg.get()
+-                .getProfileInfo(userId)
++            Promise.resolve()
++                .then(() => SdkContextClass.instance.userProfilesStore.fetchOnlyKnownProfile(userId))
+                 .then((resp) => {
+-                    const newMember = new RoomMember("", userId);
+-                    newMember.name = resp.displayname || userId;
+-                    newMember.rawDisplayName = resp.displayname || userId;
+-                    newMember.getMxcAvatarUrl();
+-                    newMember.events.member = {
+-                        getContent: () => {
+-                            return { avatar_url: resp.avatar_url };
+-                        },
+-                        getDirectionalContent: function () {
+-                            // eslint-disable-next-line
+-                            return this.getContent();
+-                        },
+-                    } as MatrixEvent;
+-                    setMember(newMember);
++                    if (!resp) return;
++                    setMember(buildMember(userId, resp));
+                 })
+                 .catch((err) => {
+                     logger.error("Could not retrieve profile data for " + userId + ":", err);
+diff --git a/src/stores/UserProfilesStore.ts b/src/stores/UserProfilesStore.ts
+new file mode 100644
+index 0000000000..474251ced1
+--- /dev/null
++++ b/src/stores/UserProfilesStore.ts
+@@ -0,0 +1,66 @@
++import { logger } from "matrix-js-sdk/src/logger";
++import { IMatrixProfile, MatrixClient, MatrixEvent, RoomMember, RoomMemberEvent } from "matrix-js-sdk/src/matrix";
++
++import { LruCache } from "../utils/LruCache";
++
++const cacheSize = 500;
++
++type StorageType = IMatrixProfile | null;
++
++export class UserProfilesStore {
++    private profiles = new LruCache<string, StorageType>(cacheSize);
++    private knownProfiles = new LruCache<string, StorageType>(cacheSize);
++
++    public constructor(private client: MatrixClient) {
++        client.on(RoomMemberEvent.Membership, this.onMembership);
++    }
++
++    public getProfile(userId: string): StorageType | undefined {
++        return this.profiles.get(userId);
++    }
++
++    public getOnlyKnownProfile(userId: string): StorageType | undefined {
++        return this.knownProfiles.get(userId);
++    }
++
++    public async fetchProfile(userId: string): Promise<IMatrixProfile | null> {
++        const profile = await this.lookUpProfile(userId);
++        this.profiles.set(userId, profile);
++        return profile;
++    }
++
++    public async fetchOnlyKnownProfile(userId: string): Promise<StorageType | undefined> {
++        if (!this.isUserIdKnown(userId)) return undefined;
++        const profile = await this.lookUpProfile(userId);
++        this.knownProfiles.set(userId, profile);
++        return profile;
++    }
++
++    private async lookUpProfile(userId: string): Promise<IMatrixProfile | null> {
++        try {
++            return await this.client.getProfileInfo(userId);
++        } catch (e) {
++            logger.warn(`Error retrieving profile for userId ${userId}`, e);
++        }
++        return null;
++    }
++
++    private isUserIdKnown(userId: string): boolean {
++        return this.client.getRooms().some((room) => !!room.getMember(userId));
++    }
++
++    private onMembership = (_event: MatrixEvent, member: RoomMember): void => {
++        const userId = member.userId;
++        const name = member.rawDisplayName;
++        const avatar = member.getMxcAvatarUrl();
++        for (const cache of [this.profiles, this.knownProfiles]) {
++            const profile = cache.get(userId);
++            if (
++                profile &&
++                (profile.displayname !== name || profile.avatar_url !== avatar)
++            ) {
++                cache.delete(userId);
++            }
++        }
++    };
++}
+diff --git a/src/utils/LruCache.ts b/src/utils/LruCache.ts
+new file mode 100644
+index 0000000000..b07032fa37
+--- /dev/null
++++ b/src/utils/LruCache.ts
+@@ -0,0 +1,101 @@
++import { logger } from "matrix-js-sdk/src/logger";
++
++interface CacheNode<K, V> {
++    key: K;
++    value: V;
++    prev: CacheNode<K, V> | null;
++    next: CacheNode<K, V> | null;
++}
++
++/**
++ * Least Recently Used cache. Implemented via a key lookup map and a doubly linked list.
++ */
++export class LruCache<K, V> {
++    private head: CacheNode<K, V> | null = null; // most recent
++    private tail: CacheNode<K, V> | null = null; // least recent
++    private map = new Map<K, CacheNode<K, V>>();
++
++    public constructor(private capacity: number) {
++        if (this.capacity < 1) {
++            throw new Error("Cache capacity must be at least 1");
++        }
++    }
++
++    public has(key: K): boolean {
++        const node = this.map.get(key);
++        if (!node) return false;
++        this.touch(node);
++        return true;
++    }
++
++    public get(key: K): V | undefined {
++        const node = this.map.get(key);
++        if (!node) return undefined;
++        this.touch(node);
++        return node.value;
++    }
++
++    public set(key: K, value: V): void {
++        try {
++            const existing = this.map.get(key);
++            if (existing) {
++                existing.value = value;
++                this.touch(existing);
++                return;
++            }
++            const node: CacheNode<K, V> = { key, value, prev: null, next: null };
++            this.map.set(key, node);
++            this.pushHead(node);
++            if (this.map.size > this.capacity && this.tail) {
++                const old = this.tail;
++                this.unlink(old);
++                this.map.delete(old.key);
++            }
++        } catch (error) {
++            logger.warn("LruCache error", error);
++            this.clear();
++        }
++    }
++
++    public delete(key: K): void {
++        const node = this.map.get(key);
++        if (!node) return;
++        this.unlink(node);
++        this.map.delete(key);
++    }
++
++    public clear(): void {
++        this.map = new Map();
++        this.head = null;
++        this.tail = null;
++    }
++
++    public *values(): IterableIterator<V> {
++        for (const node of this.map.values()) {
++            yield node.value;
++        }
++    }
++
++    private touch(node: CacheNode<K, V>): void {
++        if (this.head === node) return;
++        this.unlink(node);
++        this.pushHead(node);
++    }
++
++    private pushHead(node: CacheNode<K, V>): void {
++        node.prev = null;
++        node.next = this.head;
++        if (this.head) this.head.prev = node;
++        this.head = node;
++        if (!this.tail) this.tail = node;
++    }
++
++    private unlink(node: CacheNode<K, V>): void {
++        if (node.prev) node.prev.next = node.next;
++        else if (this.head === node) this.head = node.next;
++        if (node.next) node.next.prev = node.prev;
++        else if (this.tail === node) this.tail = node.prev;
++        node.prev = null;
++        node.next = null;
++    }
++}

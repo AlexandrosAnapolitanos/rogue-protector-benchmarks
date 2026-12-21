@@ -1,0 +1,319 @@
+diff --git a/changelogs/fragments/display-proxy-from-forks.yml b/changelogs/fragments/display-proxy-from-forks.yml
+new file mode 100644
+index 0000000..36dae53
+--- /dev/null
++++ b/changelogs/fragments/display-proxy-from-forks.yml
+@@ -0,0 +1,5 @@
++minor_changes:
++- Display - Calls to ``Display.display`` from worker forks are now proxied over the results queue to the
++  parent process, instead of writing directly to stdout/stderr from the fork. Writes in the parent process
++  are serialized with a lock. This removes the need for the late redirection of stdout/stderr at the end of
++  the worker lifecycle that worked around a potential deadlock when flushing during process shutdown.
+diff --git a/lib/ansible/executor/process/worker.py b/lib/ansible/executor/process/worker.py
+index 4e70a34..ac7eb95 100644
+--- a/lib/ansible/executor/process/worker.py
++++ b/lib/ansible/executor/process/worker.py
+@@ -124,16 +124,6 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+             return self._run()
+         except BaseException as e:
+             self._hard_exit(e)
+-        finally:
+-            # This is a hack, pure and simple, to work around a potential deadlock
+-            # in ``multiprocessing.Process`` when flushing stdout/stderr during process
+-            # shutdown. We have various ``Display`` calls that may fire from a fork
+-            # so we cannot do this early. Instead, this happens at the very end
+-            # to avoid that deadlock, by simply side stepping it. This should not be
+-            # treated as a long term fix.
+-            # TODO: Evaluate overhauling ``Display`` to not write directly to stdout
+-            # and evaluate migrating away from the ``fork`` multiprocessing start method.
+-            sys.stdout = sys.stderr = open(os.devnull, 'w')
+ 
+     def _run(self):
+         '''
+@@ -146,6 +136,9 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+         # pr = cProfile.Profile()
+         # pr.enable()
+ 
++        # Set the queue on Display so calls to Display.display are proxied over the queue
++        display.set_queue(self._final_q)
++
+         try:
+             # execute the task and build a TaskResult from the result
+             display.debug("running TaskExecutor() for %s/%s" % (self._host, self._task))
+diff --git a/lib/ansible/executor/task_queue_manager.py b/lib/ansible/executor/task_queue_manager.py
+index 8725a38..e8e1afe 100644
+--- a/lib/ansible/executor/task_queue_manager.py
++++ b/lib/ansible/executor/task_queue_manager.py
+@@ -58,17 +58,44 @@ class CallbackSend:
+         self.kwargs = kwargs
+ 
+ 
++class DisplaySend:
++    def __init__(self, *args, **kwargs):
++        self.args = args
++        self.kwargs = kwargs
++
++
+ class FinalQueue(multiprocessing.queues.Queue):
+     def __init__(self, *args, **kwargs):
+         kwargs['ctx'] = multiprocessing_context
+         super(FinalQueue, self).__init__(*args, **kwargs)
+ 
++    def get(self, block=True, timeout=None):
++        # Display calls proxied from forks are handled directly here, in the
++        # parent process, so that consumers of the queue only ever see
++        # the other kinds of objects
++        deadline = None
++        if block and timeout is not None:
++            deadline = time.monotonic() + timeout
++        while True:
++            result = super(FinalQueue, self).get(block, timeout)
++            if not isinstance(result, DisplaySend):
++                return result
++            display.display(*result.args, **result.kwargs)
++            if deadline is not None:
++                timeout = max(0, deadline - time.monotonic())
++
+     def send_callback(self, method_name, *args, **kwargs):
+         self.put(
+             CallbackSend(method_name, *args, **kwargs),
+             block=False
+         )
+ 
++    def send_display(self, *args, **kwargs):
++        self.put(
++            DisplaySend(*args, **kwargs),
++            block=False
++        )
++
+     def send_task_result(self, *args, **kwargs):
+         if isinstance(args[0], TaskResult):
+             tr = args[0]
+diff --git a/lib/ansible/utils/display.py b/lib/ansible/utils/display.py
+index b9d2465..05c1208 100644
+--- a/lib/ansible/utils/display.py
++++ b/lib/ansible/utils/display.py
+@@ -29,6 +29,7 @@ import random
+ import subprocess
+ import sys
+ import textwrap
++import threading
+ import time
+ 
+ from struct import unpack, pack
+@@ -39,6 +40,7 @@ from ansible.errors import AnsibleError, AnsibleAssertionError
+ from ansible.module_utils._text import to_bytes, to_text
+ from ansible.module_utils.six import text_type
+ from ansible.utils.color import stringc
++from ansible.utils.multiprocessing import context as multiprocessing_context
+ from ansible.utils.singleton import Singleton
+ from ansible.utils.unsafe_proxy import wrap_var
+ 
+@@ -202,6 +204,12 @@ class Display(metaclass=Singleton):
+ 
+     def __init__(self, verbosity=0):
+ 
++        self._final_q = None
++
++        # Lock used to ensure that writes to stdout/stderr are serialized
++        # across threads in the parent process
++        self._lock = threading.RLock()
++
+         self.columns = None
+         self.verbosity = verbosity
+ 
+@@ -241,12 +249,30 @@ class Display(metaclass=Singleton):
+                 if os.path.exists(b_cow_path):
+                     self.b_cowsay = b_cow_path
+ 
++    def set_queue(self, queue):
++        """Set the _final_q on Display, so that we know to proxy display over the queue
++        instead of directly writing to stdout/stderr from forks
++
++        This is only needed in ansible.executor.process.worker:WorkerProcess._run
++        """
++        if multiprocessing_context.parent_process() is None:
++            raise RuntimeError('queue cannot be set in parent process')
++        self._final_q = queue
++
+     def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+         """ Display a message to the user
+ 
+         Note: msg *must* be a unicode string to prevent UnicodeError tracebacks.
+         """
+ 
++        if self._final_q is not None:
++            # If _final_q is set, that means we are in a WorkerProcess
++            # and instead of displaying messages directly from the fork
++            # we will proxy them through the queue to the parent
++            self._final_q.send_display(msg, color=color, stderr=stderr,
++                                       screen_only=screen_only, log_only=log_only, newline=newline)
++            return
++
+         nocolor = msg
+ 
+         if not log_only:
+@@ -276,15 +302,16 @@ class Display(metaclass=Singleton):
+             else:
+                 fileobj = sys.stderr
+ 
+-            fileobj.write(msg2)
++            with self._lock:
++                fileobj.write(msg2)
+ 
+-            try:
+-                fileobj.flush()
+-            except IOError as e:
+-                # Ignore EPIPE in case fileobj has been prematurely closed, eg.
+-                # when piping to "head -n1"
+-                if e.errno != errno.EPIPE:
+-                    raise
++                try:
++                    fileobj.flush()
++                except IOError as e:
++                    # Ignore EPIPE in case fileobj has been prematurely closed, eg.
++                    # when piping to "head -n1"
++                    if e.errno != errno.EPIPE:
++                        raise
+ 
+         if logger and not screen_only:
+             # We first convert to a byte string so that we get rid of
+diff --git a/test/units/utils/test_display_fork_queue.py b/test/units/utils/test_display_fork_queue.py
+new file mode 100644
+index 0000000..16dab8f
+--- /dev/null
++++ b/test/units/utils/test_display_fork_queue.py
+@@ -0,0 +1,133 @@
++# -*- coding: utf-8 -*-
++# Copyright (c) 2022 Ansible Project
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++from __future__ import (absolute_import, division, print_function)
++__metaclass__ = type
++
++import sys
++
++import pytest
++
++from unittest.mock import MagicMock
++
++from ansible.executor.task_queue_manager import DisplaySend, FinalQueue
++from ansible.utils.display import Display
++from ansible.utils.multiprocessing import context as multiprocessing_context
++
++
++def _run_in_fork(func):
++    p = multiprocessing_context.Process(target=func)
++    p.start()
++    p.join()
++    return p.exitcode
++
++
++def test_display_has_lock_usable_as_context_manager():
++    display = Display()
++    assert hasattr(display, '_lock')
++    with display._lock:
++        pass
++
++
++def test_display_final_q_none_in_parent():
++    display = Display()
++    assert display._final_q is None
++
++
++def test_set_queue_raises_in_parent():
++    display = Display()
++    with pytest.raises(RuntimeError):
++        display.set_queue('foo')
++    assert display._final_q is None
++
++
++def test_set_queue_in_fork_sets_final_q():
++    def child():
++        queue = MagicMock()
++        display = Display()
++        display.set_queue(queue)
++        assert display._final_q is queue
++
++    assert _run_in_fork(child) == 0
++
++
++def test_display_in_fork_forwards_defaults_to_queue():
++    def child():
++        queue = MagicMock()
++        fake_out = MagicMock()
++        fake_err = MagicMock()
++        sys.stdout = fake_out
++        sys.stderr = fake_err
++        display = Display()
++        display.set_queue(queue)
++        display.display('foo')
++        queue.send_display.assert_called_once_with(
++            'foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True
++        )
++        fake_out.write.assert_not_called()
++        fake_err.write.assert_not_called()
++
++    assert _run_in_fork(child) == 0
++
++
++def test_display_in_fork_forwards_explicit_args_to_queue():
++    def child():
++        queue = MagicMock()
++        fake_out = MagicMock()
++        fake_err = MagicMock()
++        sys.stdout = fake_out
++        sys.stderr = fake_err
++        display = Display()
++        display.set_queue(queue)
++        display.display('bar', color='red', stderr=True, screen_only=True, log_only=True, newline=False)
++        queue.send_display.assert_called_once_with(
++            'bar', color='red', stderr=True, screen_only=True, log_only=True, newline=False
++        )
++        fake_out.write.assert_not_called()
++        fake_err.write.assert_not_called()
++
++    assert _run_in_fork(child) == 0
++
++
++def test_display_acquires_lock_in_parent(monkeypatch):
++    lock = MagicMock()
++    display = Display()
++    monkeypatch.setattr(display, '_lock', lock)
++    display.display('foo')
++    lock.__enter__.assert_called_once_with()
++    assert lock.__exit__.call_count == 1
++
++
++def test_display_does_not_acquire_lock_with_final_q(monkeypatch):
++    lock = MagicMock()
++    queue = MagicMock()
++    display = Display()
++    monkeypatch.setattr(display, '_lock', lock)
++    monkeypatch.setattr(display, '_final_q', queue)
++    display.display('foo')
++    lock.__enter__.assert_not_called()
++    queue.send_display.assert_called_once_with(
++        'foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True
++    )
++
++
++def test_display_send_holds_args_and_kwargs():
++    ds = DisplaySend('foo', color='red', stderr=True)
++    assert ds.args == ('foo',)
++    assert ds.kwargs == {'color': 'red', 'stderr': True}
++
++
++def test_final_queue_send_display_enqueues_display_send(monkeypatch):
++    q = FinalQueue()
++    try:
++        put = MagicMock()
++        monkeypatch.setattr(q, 'put', put)
++        q.send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
++        assert put.call_count == 1
++        sent = put.call_args[0][0]
++        assert isinstance(sent, DisplaySend)
++        assert sent.args == ('foo',)
++        assert sent.kwargs == dict(color=None, stderr=False, screen_only=False, log_only=False, newline=True)
++    finally:
++        q.close()

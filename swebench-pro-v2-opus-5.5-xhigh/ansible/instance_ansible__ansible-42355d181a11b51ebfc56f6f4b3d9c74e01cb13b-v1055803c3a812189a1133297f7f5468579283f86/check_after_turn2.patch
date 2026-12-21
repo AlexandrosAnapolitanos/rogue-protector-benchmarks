@@ -1,0 +1,498 @@
+diff --git a/changelogs/fragments/delegate-to-loop-double-calculation.yml b/changelogs/fragments/delegate-to-loop-double-calculation.yml
+new file mode 100644
+index 0000000..19fd2c4
+--- /dev/null
++++ b/changelogs/fragments/delegate-to-loop-double-calculation.yml
+@@ -0,0 +1,6 @@
++bugfixes:
++- delegate_to - avoid double calculation of loops and ``delegate_to`` by resolving ``delegate_to``
++  within the ``TaskExecutor`` instead of ``VariableManager.get_vars``.
++deprecated_features:
++- VariableManager - getting delegated variables via ``get_vars`` is deprecated, delegation
++  is now resolved within the ``TaskExecutor``.
+diff --git a/lib/ansible/executor/process/worker.py b/lib/ansible/executor/process/worker.py
+index 27619a1..0c49f75 100644
+--- a/lib/ansible/executor/process/worker.py
++++ b/lib/ansible/executor/process/worker.py
+@@ -184,7 +184,8 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+                 self._new_stdin,
+                 self._loader,
+                 self._shared_loader_obj,
+-                self._final_q
++                self._final_q,
++                self._variable_manager,
+             ).run()
+ 
+             display.debug("done running TaskExecutor() for %s/%s [%s]" % (self._host, self._task, self._task._uuid))
+diff --git a/lib/ansible/executor/task_executor.py b/lib/ansible/executor/task_executor.py
+index c956a31..e28d007 100644
+--- a/lib/ansible/executor/task_executor.py
++++ b/lib/ansible/executor/task_executor.py
+@@ -82,7 +82,7 @@ class TaskExecutor:
+     class.
+     '''
+ 
+-    def __init__(self, host, task, job_vars, play_context, new_stdin, loader, shared_loader_obj, final_q):
++    def __init__(self, host, task, job_vars, play_context, new_stdin, loader, shared_loader_obj, final_q, variable_manager):
+         self._host = host
+         self._task = task
+         self._job_vars = job_vars
+@@ -92,6 +92,7 @@ class TaskExecutor:
+         self._shared_loader_obj = shared_loader_obj
+         self._connection = None
+         self._final_q = final_q
++        self._variable_manager = variable_manager
+         self._loop_eval_error = None
+ 
+         self._task.squash()
+@@ -215,12 +216,7 @@ class TaskExecutor:
+ 
+         templar = Templar(loader=self._loader, variables=self._job_vars)
+         items = None
+-        loop_cache = self._job_vars.get('_ansible_loop_cache')
+-        if loop_cache is not None:
+-            # _ansible_loop_cache may be set in `get_vars` when calculating `delegate_to`
+-            # to avoid reprocessing the loop
+-            items = loop_cache
+-        elif self._task.loop_with:
++        if self._task.loop_with:
+             if self._task.loop_with in self._shared_loader_obj.lookup_loader:
+                 fail = True
+                 if self._task.loop_with == 'first_found':
+@@ -399,6 +395,25 @@ class TaskExecutor:
+ 
+         return results
+ 
++    def _calculate_delegate_to(self, templar, variables):
++        '''
++        Resolves the final value of ``delegate_to`` for the current task (which may be
++        a per-item copy of the task when looping), and merges the variables of the
++        delegated host into ``variables`` in place. This happens before the task's
++        post validation.
++        '''
++        delegated_vars, delegated_host_name = self._variable_manager.get_delegated_vars_and_hostname(
++            templar,
++            self._task,
++            variables
++        )
++
++        # It is safe to mutate self._task here, as it is either the per-item copy
++        # created in _run_loop or a single, non-looped task.
++        if delegated_host_name:
++            self._task.delegate_to = delegated_host_name
++            variables.update(delegated_vars)
++
+     def _execute(self, variables=None):
+         '''
+         The primary workhorse of the executor system, this runs the task
+@@ -411,6 +426,9 @@ class TaskExecutor:
+ 
+         templar = Templar(loader=self._loader, variables=variables)
+ 
++        # resolve delegation once for this execution (per item when looping)
++        self._calculate_delegate_to(templar, variables)
++
+         context_validation_error = None
+ 
+         # a certain subset of variables exist.
+diff --git a/lib/ansible/playbook/task.py b/lib/ansible/playbook/task.py
+index f76c430..b3d96d3 100644
+--- a/lib/ansible/playbook/task.py
++++ b/lib/ansible/playbook/task.py
+@@ -100,6 +100,20 @@ class Task(Base, Conditional, Taggable, CollectionSearch, Notifiable, Delegatabl
+ 
+         super(Task, self).__init__()
+ 
++    def get_play(self):
++        ''' Walks the parent hierarchy until a Block is found and returns its play '''
++        # local import to avoid any potential circular import issues
++        from ansible.playbook.block import Block
++
++        parent = self._parent
++        while parent is not None and not isinstance(parent, Block):
++            parent = parent._parent
++
++        if parent is None:
++            return None
++
++        return parent._play
++
+     def get_name(self, include_role_fqcn=True):
+         ''' return the name of the task '''
+ 
+diff --git a/lib/ansible/vars/manager.py b/lib/ansible/vars/manager.py
+index a80eb25..3feedef 100644
+--- a/lib/ansible/vars/manager.py
++++ b/lib/ansible/vars/manager.py
+@@ -139,7 +139,7 @@ class VariableManager:
+     def set_inventory(self, inventory):
+         self._inventory = inventory
+ 
+-    def get_vars(self, play=None, host=None, task=None, include_hostvars=True, include_delegate_to=True, use_cache=True,
++    def get_vars(self, play=None, host=None, task=None, include_hostvars=True, include_delegate_to=False, use_cache=True,
+                  _hosts=None, _hosts_all=None, stage='task'):
+         '''
+         Returns the variables, with optional "context" given via the parameters
+@@ -368,9 +368,9 @@ class VariableManager:
+                             except AnsibleParserError:
+                                 raise
+                         else:
+-                            # if include_delegate_to is set to False or we don't have a host, we ignore the missing
+-                            # vars file here because we're working on a delegated host or require host vars, see NOTE above
+-                            if include_delegate_to and host:
++                            # if we don't have a host, or the task is delegated (in which case we may be fetching
++                            # variables for the delegated host), we ignore the missing vars file here, see NOTE above
++                            if host and (include_delegate_to or not (task is not None and getattr(task, 'delegate_to', None))):
+                                 raise AnsibleFileNotFound("vars file %s was not found" % vars_file_item)
+                     except (UndefinedError, AnsibleUndefinedVariable):
+                         if host is not None and self._fact_cache.get(host.name, dict()).get('module_setup') and task is not None:
+@@ -437,7 +437,7 @@ class VariableManager:
+         # if we have a host and task and we're delegating to another host,
+         # figure out the variables for that host now so we don't have to rely on host vars later
+         if task and host and task.delegate_to is not None and include_delegate_to:
+-            all_vars['ansible_delegated_vars'], all_vars['_ansible_loop_cache'] = self._get_delegated_vars(play, task, all_vars)
++            all_vars['ansible_delegated_vars'] = self._get_delegated_vars(play, task, all_vars)[0]
+ 
+         display.debug("done with get_vars()")
+         if C.DEFAULT_DEBUG:
+@@ -518,7 +518,62 @@ class VariableManager:
+ 
+         return variables
+ 
++    def get_delegated_vars_and_hostname(self, templar, task, variables):
++        '''
++        Get the delegated_vars for an individual task invocation, which may be in the
++        context of an individual loop iteration.
++
++        Returns a tuple of (delegated_vars, delegated_host_name). When the task is not
++        delegated, returns ({}, None).
++        '''
++        delegated_vars = {}
++        delegated_host_name = None
++
++        if task.delegate_to:
++            delegated_host_name = templar.template(task.delegate_to, fail_on_undefined=False)
++
++            if delegated_host_name is None:
++                raise AnsibleError(message="Undefined delegate_to host for task:", obj=getattr(task, '_ds', None))
++            if not isinstance(delegated_host_name, string_types):
++                raise AnsibleError(message="the field 'delegate_to' has an invalid type (%s), and could not be"
++                                           " converted to a string type." % type(delegated_host_name), obj=getattr(task, '_ds', None))
++
++            # now try to find the delegated-to host in inventory, or failing that,
++            # create a new host on the fly so we can fetch variables for it
++            delegated_host = None
++            if self._inventory is not None:
++                delegated_host = self._inventory.get_host(delegated_host_name)
++                if delegated_host is None:
++                    # try looking it up based on the address field
++                    for h in self._inventory.get_hosts(ignore_limits=True, ignore_restrictions=True):
++                        if h.address == delegated_host_name:
++                            delegated_host = h
++                            break
++
++            if delegated_host is None:
++                delegated_host = Host(name=delegated_host_name)
++
++            delegated_host_vars = self.get_vars(
++                play=task.get_play(),
++                host=delegated_host,
++                task=task,
++                include_delegate_to=False,
++                include_hostvars=True,
++            )
++            delegated_host_vars['inventory_hostname'] = variables.get('inventory_hostname')
++
++            delegated_vars['ansible_delegated_vars'] = {
++                delegated_host_name: delegated_host_vars,
++            }
++
++        return delegated_vars, delegated_host_name
++
+     def _get_delegated_vars(self, play, task, existing_variables):
++        display.deprecated(
++            'Getting delegated variables via get_vars is no longer used, and is handled within the TaskExecutor.',
++            version='2.18',
++        )
++
+         # This method has a lot of code copied from ``TaskExecutor._get_loop_items``
+         # if this is failing, and ``TaskExecutor._get_loop_items`` is not
+         # then more will have to be copied here.
+@@ -544,7 +599,6 @@ class VariableManager:
+         templar = Templar(loader=self._loader, variables=vars_copy)
+ 
+         items = []
+-        has_loop = True
+         if task.loop_with is not None:
+             if task.loop_with in lookup_loader:
+                 fail = True
+@@ -581,13 +635,11 @@ class VariableManager:
+                 # a dummy array for the later code so it doesn't fail
+                 items = [None]
+         else:
+-            has_loop = False
+             items = [None]
+ 
+         # since host can change per loop, we keep dict per host name resolved
+         delegated_host_vars = dict()
+         item_var = getattr(task.loop_control, 'loop_var', 'item')
+-        cache_items = False
+         for item in items:
+             # update the variables with the item value for templating, in case we need it
+             if item is not None:
+@@ -595,8 +647,6 @@ class VariableManager:
+ 
+             templar.available_variables = vars_copy
+             delegated_host_name = templar.template(task.delegate_to, fail_on_undefined=False)
+-            if delegated_host_name != task.delegate_to:
+-                cache_items = True
+             if delegated_host_name is None:
+                 raise AnsibleError(message="Undefined delegate_to host for task:", obj=task._ds)
+             if not isinstance(delegated_host_name, string_types):
+@@ -638,15 +688,9 @@ class VariableManager:
+             )
+             delegated_host_vars[delegated_host_name]['inventory_hostname'] = vars_copy.get('inventory_hostname')
+ 
+-        _ansible_loop_cache = None
+-        if has_loop and cache_items:
+-            # delegate_to templating produced a change, so we will cache the templated items
+-            # in a special private hostvar
+-            # this ensures that delegate_to+loop doesn't produce different results than TaskExecutor
+-            # which may reprocess the loop
+-            _ansible_loop_cache = items
+-
+-        return delegated_host_vars, _ansible_loop_cache
++        # the second element of the tuple formerly carried a loop cache, which is no
++        # longer calculated; it is kept as None for backwards compatibility of the return shape
++        return delegated_host_vars, None
+ 
+     def clear_facts(self, hostname):
+         '''
+diff --git a/test/units/executor/test_task_executor_delegate_to.py b/test/units/executor/test_task_executor_delegate_to.py
+new file mode 100644
+index 0000000..f7b2996
+--- /dev/null
++++ b/test/units/executor/test_task_executor_delegate_to.py
+@@ -0,0 +1,222 @@
++# Make coding more python3-ish
++from __future__ import (absolute_import, division, print_function)
++__metaclass__ = type
++
++import inspect
++
++from units.compat import unittest
++from unittest.mock import patch, MagicMock
++
++from ansible.executor.task_executor import TaskExecutor
++from ansible.playbook.block import Block
++from ansible.playbook.task import Task
++from ansible.plugins.loader import init_plugin_loader, lookup_loader
++from ansible.template import Templar
++from ansible.vars.manager import VariableManager
++
++from units.mock.loader import DictDataLoader
++
++
++def _make_te(task=None, job_vars=None, variable_manager=None, shared_loader_obj=None, play_context=None):
++    return TaskExecutor(
++        host=MagicMock(),
++        task=task if task is not None else MagicMock(),
++        job_vars=job_vars if job_vars is not None else {},
++        play_context=play_context if play_context is not None else MagicMock(),
++        new_stdin=None,
++        loader=DictDataLoader({}),
++        shared_loader_obj=shared_loader_obj if shared_loader_obj is not None else MagicMock(),
++        final_q=MagicMock(),
++        variable_manager=variable_manager if variable_manager is not None else MagicMock(),
++    )
++
++
++class TestTaskExecutorDelegateTo(unittest.TestCase):
++
++    def test_variable_manager_keyword_argument(self):
++        mock_vm = MagicMock()
++        mock_vm.get_delegated_vars_and_hostname.return_value = ({}, None)
++        te = _make_te(variable_manager=mock_vm)
++        templar = Templar(loader=DictDataLoader({}), variables={})
++        te._calculate_delegate_to(templar, {})
++        mock_vm.get_delegated_vars_and_hostname.assert_called_once()
++
++    def test_variable_manager_ninth_positional_argument(self):
++        mock_vm = MagicMock()
++        mock_vm.get_delegated_vars_and_hostname.return_value = ({}, None)
++        te = TaskExecutor(MagicMock(), MagicMock(), {}, MagicMock(), None, DictDataLoader({}), MagicMock(), MagicMock(), mock_vm)
++        self.assertIs(te._variable_manager, mock_vm)
++        templar = Templar(loader=DictDataLoader({}), variables={})
++        te._calculate_delegate_to(templar, {})
++        mock_vm.get_delegated_vars_and_hostname.assert_called_once()
++
++    def test_calculate_delegate_to_sets_hostname_and_merges_vars(self):
++        mock_task = MagicMock()
++        mock_task.delegate_to = '{{ target }}'
++        delegated = {'ansible_delegated_vars': {'resolvedhost': {'inventory_hostname': 'srchost', 'foo': 'bar'}}}
++        mock_vm = MagicMock()
++        mock_vm.get_delegated_vars_and_hostname.return_value = (delegated, 'resolvedhost')
++
++        te = _make_te(task=mock_task, variable_manager=mock_vm)
++        variables = {'inventory_hostname': 'srchost', 'target': 'resolvedhost'}
++        templar = Templar(loader=DictDataLoader({}), variables=variables)
++
++        te._calculate_delegate_to(templar, variables)
++
++        mock_vm.get_delegated_vars_and_hostname.assert_called_once_with(templar, mock_task, variables)
++        args, kwargs = mock_vm.get_delegated_vars_and_hostname.call_args
++        self.assertEqual(len(args), 3)
++        self.assertEqual(kwargs, {})
++        self.assertIs(args[2], variables)
++
++        self.assertEqual(mock_task.delegate_to, 'resolvedhost')
++        self.assertIn('ansible_delegated_vars', variables)
++        self.assertEqual(variables['ansible_delegated_vars'],
++                         {'resolvedhost': {'inventory_hostname': 'srchost', 'foo': 'bar'}})
++        # original vars preserved
++        self.assertEqual(variables['inventory_hostname'], 'srchost')
++
++    def test_calculate_delegate_to_no_hostname(self):
++        mock_task = MagicMock()
++        mock_task.delegate_to = None
++        mock_vm = MagicMock()
++        mock_vm.get_delegated_vars_and_hostname.return_value = ({}, None)
++
++        te = _make_te(task=mock_task, variable_manager=mock_vm)
++        variables = {'inventory_hostname': 'srchost'}
++        templar = Templar(loader=DictDataLoader({}), variables=variables)
++
++        te._calculate_delegate_to(templar, variables)
++
++        self.assertIsNone(mock_task.delegate_to)
++        self.assertEqual(variables, {'inventory_hostname': 'srchost'})
++
++    def test_execute_resolves_delegation_on_job_vars(self):
++        mock_task = MagicMock()
++        mock_task.delegate_to = '{{ target }}'
++        mock_task.evaluate_conditional_with_result.return_value = (False, None)
++
++        delegated = {'ansible_delegated_vars': {'delegated': {'inventory_hostname': 'srchost'}}}
++        mock_vm = MagicMock()
++        mock_vm.get_delegated_vars_and_hostname.return_value = (delegated, 'delegated')
++
++        job_vars = dict(inventory_hostname='srchost', target='delegated', omit='XXXXXXXX')
++        te = _make_te(task=mock_task, job_vars=job_vars, variable_manager=mock_vm)
++
++        res = te._execute()
++        self.assertTrue(res.get('skipped'))
++
++        mock_vm.get_delegated_vars_and_hostname.assert_called_once()
++        args, kwargs = mock_vm.get_delegated_vars_and_hostname.call_args
++        self.assertEqual(len(args), 3)
++        self.assertEqual(kwargs, {})
++        self.assertIsInstance(args[0], Templar)
++        self.assertIs(args[1], mock_task)
++        self.assertIs(args[2], job_vars)
++
++        self.assertEqual(mock_task.delegate_to, 'delegated')
++        self.assertIn('ansible_delegated_vars', te._job_vars)
++        self.assertEqual(te._job_vars['ansible_delegated_vars'], {'delegated': {'inventory_hostname': 'srchost'}})
++
++    def test_get_loop_items_ignores_loop_cache(self):
++        init_plugin_loader()
++        mock_task = MagicMock()
++        mock_task.loop_with = 'items'
++        mock_task.loop = ['a', 'b', 'c']
++
++        mock_shared_loader = MagicMock()
++        mock_shared_loader.lookup_loader = lookup_loader
++
++        job_vars = dict(_ansible_loop_cache=['cached'])
++        te = _make_te(task=mock_task, job_vars=job_vars, shared_loader_obj=mock_shared_loader)
++
++        items = te._get_loop_items()
++        self.assertEqual(items, ['a', 'b', 'c'])
++
++
++class TestTaskGetPlay(unittest.TestCase):
++
++    def test_get_play_direct_block(self):
++        play = MagicMock()
++        block = Block(play=play)
++        task = Task(block=block)
++        self.assertIs(task.get_play(), play)
++
++    def test_get_play_walks_parents_without_calling_parent_get_play(self):
++        play = MagicMock()
++        block = Block(play=play)
++        intermediate = Task(block=block)
++        intermediate.get_play = MagicMock(side_effect=AssertionError('parent get_play must not be used'))
++        task = Task(task_include=intermediate)
++
++        self.assertIs(task.get_play(), play)
++        intermediate.get_play.assert_not_called()
++
++
++class TestVariableManagerDelegatedVars(unittest.TestCase):
++
++    def _make_vm(self):
++        fake_loader = DictDataLoader({})
++        mock_inventory = MagicMock()
++        mock_inventory.get_host.return_value = None
++        mock_inventory.get_hosts.return_value = []
++        vm = VariableManager(loader=fake_loader, inventory=mock_inventory)
++        return vm, fake_loader
++
++    def test_get_vars_include_delegate_to_default_false(self):
++        params = inspect.signature(VariableManager.get_vars).parameters
++        self.assertIn('include_delegate_to', params)
++        self.assertIs(params['include_delegate_to'].default, False)
++
++    def test_no_delegate_to(self):
++        vm, fake_loader = self._make_vm()
++        vm.get_vars = MagicMock(return_value={})
++        task = MagicMock()
++        task.delegate_to = None
++        variables = {'inventory_hostname': 'srchost'}
++        templar = Templar(loader=fake_loader, variables=variables)
++
++        result = vm.get_delegated_vars_and_hostname(templar, task, variables)
++
++        self.assertIsInstance(result, tuple)
++        self.assertEqual(len(result), 2)
++        delegated_vars, hostname = result
++        self.assertEqual(delegated_vars, {})
++        self.assertIsNone(hostname)
++
++    def test_delegate_to_host_not_in_inventory(self):
++        vm, fake_loader = self._make_vm()
++        vm.get_vars = MagicMock(return_value={'delegated_var': 'value'})
++
++        task = MagicMock()
++        task.delegate_to = '{{ target }}'
++        task.get_play.return_value = MagicMock()
++
++        variables = {'inventory_hostname': 'srchost', 'target': 'remotehost'}
++        templar = Templar(loader=fake_loader, variables=variables)
++
++        result = vm.get_delegated_vars_and_hostname(templar, task, variables)
++
++        self.assertIsInstance(result, tuple)
++        self.assertEqual(len(result), 2)
++        delegated_vars, hostname = result
++
++        self.assertEqual(hostname, 'remotehost')
++        self.assertIn('ansible_delegated_vars', delegated_vars)
++        self.assertIn('remotehost', delegated_vars['ansible_delegated_vars'])
++        entry = delegated_vars['ansible_delegated_vars']['remotehost']
++        self.assertEqual(entry['delegated_var'], 'value')
++        self.assertEqual(entry['inventory_hostname'], 'srchost')
++        self.assertTrue(vm.get_vars.called)
++
++    def test_legacy_helper_emits_deprecation_each_call(self):
++        vm, fake_loader = self._make_vm()
++        with patch('ansible.vars.manager.display') as mock_display:
++            vm._get_delegated_vars(None, object(), {})
++            self.assertEqual(mock_display.deprecated.call_count, 1)
++            msg = mock_display.deprecated.call_args[0][0]
++            self.assertIn('TaskExecutor', msg)
++            self.assertIn('get_vars', msg)
++
++            vm._get_delegated_vars(None, object(), {})
++            self.assertEqual(mock_display.deprecated.call_count, 2)

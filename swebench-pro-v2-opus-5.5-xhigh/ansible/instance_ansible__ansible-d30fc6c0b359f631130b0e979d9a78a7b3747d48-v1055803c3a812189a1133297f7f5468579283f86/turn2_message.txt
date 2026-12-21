@@ -1,0 +1,876 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# ansible-galaxy does not preserve internal symlinks when building collections and lacks a richer tar member accessor
+
+
+## Description
+When building a collection, `ansible-galaxy` replaces internal symlinks with copied files/directories instead of preserving them as symlinks. In addition, the helper that fetches an individual member out of a collection tar only returns a readable file object, which makes it cumbersome for callers to inspect the member (for example, to tell a symlink apart from a regular file) while reading its contents.
+
+## Actual behavior
+- Internal symlinks are materialized as files/directories in the built artifact rather than preserved as symlinks.
+
+- The tar member helper returns only a readable object, with no access to the underlying member metadata.
+
+## Expected behavior
+When building a collection, symlinks whose targets resolve inside the collection are preserved as symlinks in the built artifact (a symlinked directory being recorded as the symlink itself rather than having its contents expanded), while symlinks whose targets resolve outside the collection are not preserved as symlinks; additionally, the tar member helper exposes the underlying member object alongside the readable stream so callers can inspect the member while reading its contents.
+
+## Requirements
+- Build should preserve internal symlinks: when a collection contains symlinks whose resolved targets are inside the collection tree, `_build_collection_tar` must write symlink entries (for both symlinked directories and symlinked files) into the tar as members of type `tarfile.SYMTYPE`, with `linkname` set to the target expressed as a path relative to the directory that contains the symlink.
+
+- Build should not expand symlinked directories in the manifest: when building the files manifest, a symlinked directory whose target is inside the collection must be recorded as a single entry for the symlink itself (with `ftype` of `dir`), and the walk must not recurse into it, so that none of the children reachable through the symlink are added to the manifest.
+
+- Build should not preserve external symlinks: when a symlink's resolved target is outside the collection tree, the symlink must not be written to the tar as a symlink entry. In particular, a symlinked file whose target is outside the collection is stored as a regular file whose content is copied from the resolved target.
+
+- Provide an internal path-containment check used by the build logic to determine whether a resolved target path lies within a given collection root, treating both the root itself and any descendant beneath it as contained, and use it to decide whether a symlink is internal (preserved as a symlink) or external (not preserved as a symlink).
+
+- The internal tar member accessor used to read an individual file out of a collection tar (`_get_tar_file_member`) must, in addition to yielding a readable stream, also expose the corresponding `tarfile.TarInfo` member object, yielding the pair as `(TarInfo, stream)` so callers can inspect the member type (for example, to distinguish symlink members from regular files). Existing call sites must be updated to unpack this pair and continue to function.
+
+- A missing member must still raise AnsibleError eagerly at call time (before the returned context manager is entered).
+
+## New Interfaces
+No new interfaces are introduced.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/galaxy/collection.py — _build_collection_tar (starts at line 1021)
+```
+def _build_collection_tar(b_collection_path, b_tar_path, collection_manifest, file_manifest):
+    """Build a tar.gz collection artifact from the manifest data."""
+    files_manifest_json = to_bytes(json.dumps(file_manifest, indent=True), errors='surrogate_or_strict')
+    collection_manifest['file_manifest_file']['chksum_sha256'] = secure_hash_s(files_manifest_json, hash_func=sha256)
+    collection_manifest_json = to_bytes(json.dumps(collection_manifest, indent=True), errors='surrogate_or_strict')
+
+    with _tempdir() as b_temp_path:
+        b_tar_filepath = os.path.join(b_temp_path, os.path.basename(b_tar_path))
+
+        with tarfile.open(b_tar_filepath, mode='w:gz') as tar_file:
+            # Add the MANIFEST.json and FILES.json file to the archive
+            for name, b in [('MANIFEST.json', collection_manifest_json), ('FILES.json', files_manifest_json)]:
+                b_io = BytesIO(b)
+                tar_info = tarfile.TarInfo(name)
+                tar_info.size = len(b)
+                tar_info.mtime = time.time()
+                tar_info.mode = 0o0644
+                tar_file.addfile(tarinfo=tar_info, fileobj=b_io)
+
+            for file_info in file_manifest['files']:
+                if file_info['name'] == '.':
+                    continue
+
+                # arcname expects a native string, cannot be bytes
+                filename = to_native(file_info['name'], errors='surrogate_or_strict')
+                b_src_path = os.path.join(b_collection_path, to_bytes(filename, errors='surrogate_or_strict'))
+
+                def reset_stat(tarinfo):
+                    existing_is_exec = tarinfo.mode & stat.S_IXUSR
+                    tarinfo.mode = 0o0755 if existing_is_exec or tarinfo.isdir() else 0o0644
+                    tarinfo.uid = tarinfo.gid = 0
+                    tarinfo.uname = tarinfo.gname = ''
+                    return tarinfo
+
+                tar_file.add(os.path.realpath(b_src_path), arcname=filename, recursive=False, filter=reset_stat)
+
+        shutil.copy(b_tar_filepath, b_tar_path)
+        collection_name = "%s.%s" % (collection_manifest['collection_info']['namespace'],
+                                     collection_manifest['collection_info']['name'])
+        display.display('Created collection for %s at %s' % (collection_name, to_text(b_tar_path)))
+```
+
+### lib/ansible/galaxy/collection.py — _get_tar_file_member (starts at line 1394)
+```
+def _get_tar_file_member(tar, filename):
+    n_filename = to_native(filename, errors='surrogate_or_strict')
+    try:
+        member = tar.getmember(n_filename)
+    except KeyError:
+        raise AnsibleError("Collection tar at '%s' does not contain the expected file '%s'." % (
+            to_native(tar.name),
+            n_filename))
+
+    return _tarfile_extract(tar, member)
+```
+
+### lib/ansible/galaxy/collection.py — _get_tar_file_hash (starts at line 1420)
+```
+def _get_tar_file_hash(b_path, filename):
+    with tarfile.open(b_path, mode='r') as collection_tar:
+        with _get_tar_file_member(collection_tar, filename) as tar_obj:
+            return _consume_file(tar_obj)
+```
+
+### test/units/galaxy/test_collection.py — test_build_ignore_symlink_target_outside_collection (starts at line 474)
+```
+def test_build_ignore_symlink_target_outside_collection(collection_input, monkeypatch):
+    input_dir, outside_dir = collection_input
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'warning', mock_display)
+
+    link_path = os.path.join(input_dir, 'plugins', 'connection')
+    os.symlink(outside_dir, link_path)
+
+    actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [])
+    for manifest_entry in actual['files']:
+        assert manifest_entry['name'] != 'plugins/connection'
+
+    assert mock_display.call_count == 1
+    assert mock_display.mock_calls[0][1][0] == "Skipping '%s' as it is a symbolic link to a directory outside " \
+                                               "the collection" % to_text(link_path)
+```
+
+### lib/ansible/galaxy/collection.py — _extract_tar_file (starts at line 1363)
+```
+def _extract_tar_file(tar, filename, b_dest, b_temp_path, expected_hash=None):
+    with _get_tar_file_member(tar, filename) as tar_obj:
+        with tempfile.NamedTemporaryFile(dir=b_temp_path, delete=False) as tmpfile_obj:
+            actual_hash = _consume_file(tar_obj, tmpfile_obj)
+
+        if expected_hash and actual_hash != expected_hash:
+            raise AnsibleError("Checksum mismatch for '%s' inside collection at '%s'"
+                               % (to_native(filename, errors='surrogate_or_strict'), to_native(tar.name)))
+
+        b_dest_filepath = os.path.abspath(os.path.join(b_dest, to_bytes(filename, errors='surrogate_or_strict')))
+        b_parent_dir = os.path.dirname(b_dest_filepath)
+        if b_parent_dir != b_dest and not b_parent_dir.startswith(b_dest + to_bytes(os.path.sep)):
+            raise AnsibleError("Cannot extract tar entry '%s' as it will be placed outside the collection directory"
+                               % to_native(filename, errors='surrogate_or_strict'))
+
+        if not os.path.exists(b_parent_dir):
+            # Seems like Galaxy does not validate if all file entries have a corresponding dir ftype entry. This check
+            # makes sure we create the parent directory even if it wasn't set in the metadata.
+            os.makedirs(b_parent_dir, mode=0o0755)
+
+        shutil.move(to_bytes(tmpfile_obj.name, errors='surrogate_or_strict'), b_dest_filepath)
+
+        # Default to rw-r--r-- and only add execute if the tar file has execute.
+        tar_member = tar.getmember(to_native(filename, errors='surrogate_or_strict'))
+        new_mode = 0o644
+        if stat.S_IMODE(tar_member.mode) & stat.S_IXUSR:
+            new_mode |= 0o0111
+
+        os.chmod(b_dest_filepath, new_mode)
+```
+
+### lib/ansible/galaxy/collection.py — _get_json_from_tar_file (starts at line 1406)
+```
+def _get_json_from_tar_file(b_path, filename):
+    file_contents = ''
+
+    with tarfile.open(b_path, mode='r') as collection_tar:
+        with _get_tar_file_member(collection_tar, filename) as tar_obj:
+            bufsize = 65536
+            data = tar_obj.read(bufsize)
+            while data:
+                file_contents += to_text(data)
+                data = tar_obj.read(bufsize)
+
+    return json.loads(file_contents)
+```
+
+### lib/ansible/galaxy/collection.py — _build_files_manifest
+```
+def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
+    # We always ignore .pyc and .retry files as well as some well known version control directories. The ignore
+    # patterns can be extended by the build_ignore key in galaxy.yml
+    b_ignore_patterns = [
+        b'galaxy.yml',
+        b'galaxy.yaml',
+        b'.git',
+        b'*.pyc',
+        b'*.retry',
+        b'tests/output',  # Ignore ansible-test result output directory.
+        to_bytes('{0}-{1}-*.tar.gz'.format(namespace, name)),  # Ignores previously built artifacts in the root dir.
+    ]
+    b_ignore_patterns += [to_bytes(p) for p in ignore_patterns]
+    b_ignore_dirs = frozenset([b'CVS', b'.bzr', b'.hg', b'.git', b'.svn', b'__pycache__', b'.tox'])
+
+    entry_template = {
+        'name': None,
+        'ftype': None,
+        'chksum_type': None,
+        'chksum_sha256': None,
+        'format': MANIFEST_FORMAT
+    }
+    manifest = {
+        'files': [
+            {
+                'name': '.',
+                'ftype': 'dir',
+                'chksum_type': None,
+                'chksum_sha256': None,
+                'format': MANIFEST_FORMAT,
+            },
+        ],
+        'format': MANIFEST_FORMAT,
+    }
+
+    def _walk(b_path, b_top_level_dir):
+        for b_item in os.listdir(b_path):
+            b_abs_path = os.path.join(b_path, b_item)
+            b_rel_base_dir = b'' if b_path == b_top_level_dir else b_path[len(b_top_level_dir) + 1:]
+            b_rel_path = os.path.join(b_rel_base_dir, b_item)
+            rel_path = to_text(b_rel_path, errors='surrogate_or_strict')
+
+            if os.path.isdir(b_abs_path):
+                if any(b_item == b_path for b_path in b_ignore_dirs) or \
+                        any(fnmatch.fnmatch(b_rel_path, b_pattern) for b_pattern in b_ignore_patterns):
+                    display.vvv("Skipping '%s' for collection build" % to_text(b_abs_path))
+                    continue
+
+                if os.path.islink(b_abs_path):
+                    b_link_target = os.path.realpath(b_abs_path)
+
+                    if not b_link_target.startswith(b_top_level_dir):
+                        display.warning("Skipping '%s' as it is a symbolic link to a directory outside the collection"
+                                        % to_text(b_abs_path))
+                        continue
+
+                manifest_entry = entry_template.copy()
+                manifest_entry['name'] = rel_path
+                manifest_entry['ftype'] = 'dir'
+
+                manifest['files'].append(manifest_entry)
+
+                _walk(b_abs_path, b_top_level_dir)
+            else:
+                if any(fnmatch.fnmatch(b_rel_path, b_pattern) for b_pattern in b_ignore_patterns):
+                    display.vvv("Skipping '%s' for collection build" % to_text(b_abs_path))
+                    continue
+
+                manifest_entry = entry_template.copy()
+                manifest_entry['name'] = rel_path
+                manifest_entry['ftype'] = 'file'
+                manifest_entry['chksum_type'] = 'sha256'
+                manifest_entry['chksum_sha256'] = secure_hash(b_abs_path, hash_func=sha256)
+
+                manifest['files'].append(manifest_entry)
+
+    _walk(b_collection_path, b_collection_path)
+
+    return manifest
+```
+
+### lib/ansible/galaxy/collection.py — _tarfile_extract
+```
+def _tarfile_extract(tar, member):
+    tar_obj = tar.extractfile(member)
+    yield tar_obj
+    tar_obj.close()
+```
+
+### lib/ansible/galaxy/collection.py — from_tar
+```
+        info = {}
+        with tarfile.open(b_path, mode='r') as collection_tar:
+            for b_member_name, property_name in CollectionRequirement._FILE_MAPPING:
+                n_member_name = to_native(b_member_name)
+                try:
+                    member = collection_tar.getmember(n_member_name)
+                except KeyError:
+                    raise AnsibleError("Collection at '%s' does not contain the required file %s."
+                                       % (to_native(b_path), n_member_name))
+
+                with _tarfile_extract(collection_tar, member) as member_obj:
+                    try:
+                        info[property_name] = json.loads(to_text(member_obj.read(), errors='surrogate_or_strict'))
+                    except ValueError:
+                        raise AnsibleError("Collection tar file member %s does not contain a valid json string."
+                                           % n_member_name)
+
+        meta = info['manifest_file']['collection_info']
+        files = info['files_file']['files']
+
+        namespace = meta['namespace']
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### lib/ansible/galaxy/collection.py — install_artifact
+```
+def install_artifact(self, b_collection_path, b_temp_path):
+
+        try:
+            with tarfile.open(self.b_path, mode='r') as collection_tar:
+                files_member_obj = collection_tar.getmember('FILES.json')
+                with _tarfile_extract(collection_tar, files_member_obj) as files_obj:
+                    files = json.loads(to_text(files_obj.read(), errors='surrogate_or_strict'))
+
+                _extract_tar_file(collection_tar, 'MANIFEST.json', b_collection_path, b_temp_path)
+                _extract_tar_file(collection_tar, 'FILES.json', b_collection_path, b_temp_path)
+
+                for file_info in files['files']:
+                    file_name = file_info['name']
+                    if file_name == '.':
+                        continue
+
+                    if file_info['ftype'] == 'file':
+                        _extract_tar_file(collection_tar, file_name, b_collection_path, b_temp_path,
+                                          expected_hash=file_info['chksum_sha256'])
+                    else:
+                        os.makedirs(os.path.join(b_collection_path, to_bytes(file_name, errors='surrogate_or_strict')), mode=0o0755)
+        except Exception:
+            # Ensure we don't leave the dir behind in case of a failure.
+            shutil.rmtree(b_collection_path)
+
+            b_namespace_path = os.path.dirname(b_collection_path)
+            if not os.listdir(b_namespace_path):
+                os.rmdir(b_namespace_path)
+
+            raise
+```
+
+### lib/ansible/galaxy/collection.py — <module>
+```
+# Copyright: (c) 2019, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 5-6 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @5) …
+import fnmatch
+import json
+import operator
+import os
+import shutil
+import stat
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import yaml
+
+from collections import namedtuple
+from contextlib import contextmanager
+from distutils.version import LooseVersion
+from hashlib import sha256
+from io import BytesIO
+from yaml.error import YAMLError
+
+try:
+    import queue
+except ImportError:
+    import Queue as queue  # Python 2
+
+import ansible.constants as C
+from ansible.errors import AnsibleError
+from ansible.galaxy import get_collections_galaxy_meta_info
+from ansible.galaxy.api import CollectionVersionMetadata, GalaxyError
+from ansible.galaxy.user_agent import user_agent
+from ansible.module_utils import six
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.utils.collection_loader import AnsibleCollectionRef
+from ansible.utils.display import Display
+from ansible.utils.galaxy import scm_archive_collection
+from ansible.utils.hashing import secure_hash, secure_hash_s
+from ansible.utils.version import SemanticVersion
+from ansible.module_utils.urls import open_url
+# … lines 45-764 elided by DevLoops (extracted as separate symbols: urlparse [variable] @46, urldefrag [variable] @47, urllib_error [variable] @48, display [variable] @51, MANIFEST_FORMAT [constant] @53, ModifiedContent [variable] @55, CollectionRequirement [ClassDef] @58, _FILE_MAPPING [constant] @60, +32 more) …
+@contextmanager
+# … lines 766-771 elided by DevLoops (extracted as separate symbols: _tempdir [FunctionDef] @766) …
+@contextmanager
+# … lines 773-778 elided by DevLoops (extracted as separate symbols: _tarfile_extract [FunctionDef] @773) …
+@contextmanager
+# … lines 780-1447 elided by DevLoops (extracted as separate symbols: _display_progress [FunctionDef] @780, _get_galaxy_yml [FunctionDef] @844, _build_files_manifest [FunctionDef] @907, _build_manifest [FunctionDef] @988, _build_collection_tar [FunctionDef] @1021, _build_collection_dir [FunctionDef] @1063, find_existing_collections [FunctionDef] @1106, _build_dependency_map [FunctionDef] @1126, +12 more) …
+```
+
+### test/units/galaxy/test_collection.py — test_build_with_symlink_inside_collection
+```
+def test_build_with_symlink_inside_collection(collection_input):
+    input_dir, output_dir = collection_input
+
+    os.makedirs(os.path.join(input_dir, 'playbooks', 'roles'))
+    roles_link = os.path.join(input_dir, 'playbooks', 'roles', 'linked')
+    file_link = os.path.join(input_dir, 'docs', 'README.md')
+
+    roles_target = os.path.join(input_dir, 'roles', 'linked')
+    roles_target_tasks = os.path.join(roles_target, 'tasks')
+    os.makedirs(roles_target_tasks)
+    with open(os.path.join(roles_target_tasks, 'main.yml'), 'w+') as tasks_main:
+        tasks_main.write("---\n- hosts: localhost\n  tasks:\n  - ping:")
+        tasks_main.flush()
+
+    os.symlink(roles_target, roles_link)
+    os.symlink(os.path.join(input_dir, 'README.md'), file_link)
+
+    collection.build_collection(input_dir, output_dir, False)
+
+    output_artifact = os.path.join(output_dir, 'ansible_namespace-collection-0.1.0.tar.gz')
+    assert tarfile.is_tarfile(output_artifact)
+
+    with tarfile.open(output_artifact, mode='r') as actual:
+        members = actual.getmembers()
+
+        linked_members = [m for m in members if m.path.startswith('playbooks/roles/linked/tasks')]
+        assert len(linked_members) == 2
+        assert linked_members[0].name == 'playbooks/roles/linked/tasks'
+        assert linked_members[0].isdir()
+
+        assert linked_members[1].name == 'playbooks/roles/linked/tasks/main.yml'
+        assert linked_members[1].isreg()
+
+        linked_task = actual.extractfile(linked_members[1].name)
+        actual_task = secure_hash_s(linked_task.read())
+        linked_task.close()
+
+        assert actual_task == 'f4dcc52576b6c2cd8ac2832c52493881c4e54226'
+
+        linked_file = [m for m in members if m.path == 'docs/README.md']
+        assert len(linked_file) == 1
+        assert linked_file[0].isreg()
+
+        linked_file_obj = actual.extractfile(linked_file[0].name)
+        actual_file = secure_hash_s(linked_file_obj.read())
+        linked_file_obj.close()
+
+        assert actual_file == '63444bfc766154e1bc7557ef6280de20d03fcd81'
+```
+
+### test/units/galaxy/test_collection.py — test_build_copy_symlink_target_inside_collection
+```
+def test_build_copy_symlink_target_inside_collection(collection_input):
+    input_dir = collection_input[0]
+
+    os.makedirs(os.path.join(input_dir, 'playbooks', 'roles'))
+    roles_link = os.path.join(input_dir, 'playbooks', 'roles', 'linked')
+
+    roles_target = os.path.join(input_dir, 'roles', 'linked')
+    roles_target_tasks = os.path.join(roles_target, 'tasks')
+    os.makedirs(roles_target_tasks)
+    with open(os.path.join(roles_target_tasks, 'main.yml'), 'w+') as tasks_main:
+        tasks_main.write("---\n- hosts: localhost\n  tasks:\n  - ping:")
+        tasks_main.flush()
+
+    os.symlink(roles_target, roles_link)
+
+    actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [])
+
+    linked_entries = [e for e in actual['files'] if e['name'].startswith('playbooks/roles/linked')]
+    assert len(linked_entries) == 3
+    assert linked_entries[0]['name'] == 'playbooks/roles/linked'
+    assert linked_entries[0]['ftype'] == 'dir'
+    assert linked_entries[1]['name'] == 'playbooks/roles/linked/tasks'
+    assert linked_entries[1]['ftype'] == 'dir'
+    assert linked_entries[2]['name'] == 'playbooks/roles/linked/tasks/main.yml'
+    assert linked_entries[2]['ftype'] == 'file'
+    assert linked_entries[2]['chksum_sha256'] == '9c97a1633c51796999284c62236b8d5462903664640079b80c37bf50080fcbc3'
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- test/units/galaxy/test_collection.py `test_get_json_from_tar_file`
+- test/units/galaxy/test_collection.py `<module>`
+- test/units/galaxy/test_collection.py `collection_input`
+- lib/ansible/galaxy/collection.py `install`
+- lib/ansible/galaxy/collection.py `_get_collection_info`
+- lib/ansible/galaxy/collection.py `CollectionRequirement`
+- lib/ansible/galaxy/collection.py `galaxy_metadata`
+- lib/ansible/galaxy/collection.py `verify`
+- lib/ansible/utils/galaxy.py `<module>`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/lib/ansible/galaxy/collection.py b/lib/ansible/galaxy/collection.py
+index 32250ee..bb0f15e 100644
+--- a/lib/ansible/galaxy/collection.py
++++ b/lib/ansible/galaxy/collection.py
+@@ -255,7 +255,7 @@ class CollectionRequirement:
+         try:
+             with tarfile.open(self.b_path, mode='r') as collection_tar:
+                 files_member_obj = collection_tar.getmember('FILES.json')
+-                with _tarfile_extract(collection_tar, files_member_obj) as files_obj:
++                with _tarfile_extract(collection_tar, files_member_obj) as (dummy, files_obj):
+                     files = json.loads(to_text(files_obj.read(), errors='surrogate_or_strict'))
+ 
+                 _extract_tar_file(collection_tar, 'MANIFEST.json', b_collection_path, b_temp_path)
+@@ -270,7 +270,7 @@ class CollectionRequirement:
+                         _extract_tar_file(collection_tar, file_name, b_collection_path, b_temp_path,
+                                           expected_hash=file_info['chksum_sha256'])
+                     else:
+-                        os.makedirs(os.path.join(b_collection_path, to_bytes(file_name, errors='surrogate_or_strict')), mode=0o0755)
++                        _extract_tar_dir(collection_tar, file_name, b_collection_path)
+         except Exception:
+             # Ensure we don't leave the dir behind in case of a failure.
+             shutil.rmtree(b_collection_path)
+@@ -434,7 +434,7 @@ class CollectionRequirement:
+                     raise AnsibleError("Collection at '%s' does not contain the required file %s."
+                                        % (to_native(b_path), n_member_name))
+ 
+-                with _tarfile_extract(collection_tar, member) as member_obj:
++                with _tarfile_extract(collection_tar, member) as (dummy, member_obj):
+                     try:
+                         info[property_name] = json.loads(to_text(member_obj.read(), errors='surrogate_or_strict'))
+                     except ValueError:
+@@ -772,8 +772,11 @@ def _tempdir():
+ @contextmanager
+ def _tarfile_extract(tar, member):
+     tar_obj = tar.extractfile(member)
+-    yield tar_obj
+-    tar_obj.close()
++    try:
++        yield member, tar_obj
++    finally:
++        if tar_obj is not None:
++            tar_obj.close()
+ 
+ 
+ @contextmanager
+@@ -952,10 +955,11 @@ def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
+                     display.vvv("Skipping '%s' for collection build" % to_text(b_abs_path))
+                     continue
+ 
+-                if os.path.islink(b_abs_path):
++                is_link = os.path.islink(b_abs_path)
++                if is_link:
+                     b_link_target = os.path.realpath(b_abs_path)
+ 
+-                    if not b_link_target.startswith(b_top_level_dir):
++                    if not _is_child_path(b_link_target, b_real_collection_path):
+                         display.warning("Skipping '%s' as it is a symbolic link to a directory outside the collection"
+                                         % to_text(b_abs_path))
+                         continue
+@@ -966,7 +970,9 @@ def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
+ 
+                 manifest['files'].append(manifest_entry)
+ 
+-                _walk(b_abs_path, b_top_level_dir)
++                # Symlinked directories inside the collection are preserved as a symlink, do not expand them.
++                if not is_link:
++                    _walk(b_abs_path, b_top_level_dir)
+             else:
+                 if any(fnmatch.fnmatch(b_rel_path, b_pattern) for b_pattern in b_ignore_patterns):
+                     display.vvv("Skipping '%s' for collection build" % to_text(b_abs_path))
+@@ -980,6 +986,8 @@ def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
+ 
+                 manifest['files'].append(manifest_entry)
+ 
++    b_real_collection_path = os.path.realpath(b_collection_path)
++
+     _walk(b_collection_path, b_collection_path)
+ 
+     return manifest
+@@ -1018,6 +1026,29 @@ def _build_manifest(namespace, name, version, authors, readme, tags, description
+     return manifest
+ 
+ 
++def _is_child_path(path, parent_path, link_name=None):
++    """Checks whether path is parent_path itself or a path beneath parent_path.
++
++    If link_name is specified and path is relative, path is treated as the target of a symlink located at link_name
++    and is resolved relative to the directory containing link_name.
++    """
++    b_path = to_bytes(path, errors='surrogate_or_strict')
++
++    if link_name and not os.path.isabs(b_path):
++        b_link_dir = os.path.dirname(to_bytes(link_name, errors='surrogate_or_strict'))
++        b_path = os.path.join(b_link_dir, b_path)
++
++    b_path = os.path.normpath(b_path)
++    b_parent_path = os.path.normpath(to_bytes(parent_path, errors='surrogate_or_strict'))
++
++    if b_path == b_parent_path:
++        return True
++
++    b_sep = to_bytes(os.path.sep)
++    b_prefix = b_parent_path if b_parent_path.endswith(b_sep) else b_parent_path + b_sep
++    return b_path.startswith(b_prefix)
++
++
+ def _build_collection_tar(b_collection_path, b_tar_path, collection_manifest, file_manifest):
+     """Build a tar.gz collection artifact from the manifest data."""
+     files_manifest_json = to_bytes(json.dumps(file_manifest, indent=True), errors='surrogate_or_strict')
+@@ -1037,6 +1068,8 @@ def _build_collection_tar(b_collection_path, b_tar_path, collection_manifest, fi
+                 tar_info.mode = 0o0644
+                 tar_file.addfile(tarinfo=tar_info, fileobj=b_io)
+ 
++            b_real_collection_path = os.path.realpath(b_collection_path)
++
+             for file_info in file_manifest['files']:
+                 if file_info['name'] == '.':
+                     continue
+@@ -1046,12 +1079,32 @@ def _build_collection_tar(b_collection_path, b_tar_path, collection_manifest, fi
+                 b_src_path = os.path.join(b_collection_path, to_bytes(filename, errors='surrogate_or_strict'))
+ 
+                 def reset_stat(tarinfo):
+-                    existing_is_exec = tarinfo.mode & stat.S_IXUSR
+-                    tarinfo.mode = 0o0755 if existing_is_exec or tarinfo.isdir() else 0o0644
++                    if tarinfo.type != tarfile.SYMTYPE:
++                        existing_is_exec = tarinfo.mode & stat.S_IXUSR
++                        tarinfo.mode = 0o0755 if existing_is_exec or tarinfo.isdir() else 0o0644
+                     tarinfo.uid = tarinfo.gid = 0
+                     tarinfo.uname = tarinfo.gname = ''
+                     return tarinfo
+ 
++                if os.path.islink(b_src_path):
++                    b_link_target = os.path.realpath(b_src_path)
++
++                    if _is_child_path(b_link_target, b_real_collection_path):
++                        # Preserve symlinks that point inside the collection as a relative symlink.
++                        b_link_dir = os.path.realpath(os.path.dirname(b_src_path))
++                        b_rel_link = os.path.relpath(b_link_target, b_link_dir)
++                        n_rel_link = to_native(b_rel_link, errors='surrogate_or_strict').replace(os.path.sep, '/')
++
++                        tar_info = tarfile.TarInfo(filename)
++                        tar_info.type = tarfile.SYMTYPE
++                        tar_info.linkname = n_rel_link
++                        tar_info.mtime = time.time()
++                        tar_info = reset_stat(tar_info)
++                        tar_file.addfile(tarinfo=tar_info)
++
++                        continue
++
++                # Regular file/dir or a symlink pointing outside the collection, add the resolved path.
+                 tar_file.add(os.path.realpath(b_src_path), arcname=filename, recursive=False, filter=reset_stat)
+ 
+         shutil.copy(b_tar_filepath, b_tar_path)
+@@ -1360,10 +1413,52 @@ def _download_file(url, b_path, expected_hash, validate_certs, headers=None):
+     return b_file_path
+ 
+ 
++def _extract_tar_dir(tar, dirname, b_dest):
++    """Extracts a directory entry from a collection tar, preserving it as a symlink if it is one."""
++    n_dirname = to_native(dirname, errors='surrogate_or_strict')
++
++    tar_member = None
++    for n_member_name in [n_dirname, n_dirname.rstrip('/') + '/']:
++        try:
++            tar_member = tar.getmember(n_member_name)
++        except KeyError:
++            continue
++        break
++
++    b_dir_path = os.path.join(b_dest, to_bytes(dirname, errors='surrogate_or_strict'))
++
++    if tar_member is not None and tar_member.type == tarfile.SYMTYPE:
++        b_abs_dest = os.path.abspath(b_dest)
++        b_link_name = os.path.abspath(b_dir_path)
++        b_parent_dir = os.path.dirname(b_link_name)
++
++        if not _is_child_path(b_parent_dir, b_abs_dest):
++            raise AnsibleError("Cannot extract tar entry '%s' as it will be placed outside the collection directory"
++                               % n_dirname)
++
++        b_link_target = to_bytes(tar_member.linkname, errors='surrogate_or_strict')
++        if not _is_child_path(b_link_target, b_abs_dest, link_name=b_link_name):
++            raise AnsibleError("Cannot extract symlink '%s' in collection: path points to location outside of "
++                               "collection '%s'" % (n_dirname, to_native(b_link_target, errors='surrogate_or_strict')))
++
++        if not os.path.exists(b_parent_dir):
++            os.makedirs(b_parent_dir, mode=0o0755)
++
++        os.symlink(b_link_target, b_link_name)
++    else:
++        os.makedirs(b_dir_path, mode=0o0755)
++
++
+ def _extract_tar_file(tar, filename, b_dest, b_temp_path, expected_hash=None):
+-    with _get_tar_file_member(tar, filename) as tar_obj:
+-        with tempfile.NamedTemporaryFile(dir=b_temp_path, delete=False) as tmpfile_obj:
+-            actual_hash = _consume_file(tar_obj, tmpfile_obj)
++    with _get_tar_file_member(tar, filename) as (tar_member, tar_obj):
++        is_symlink = tar_member.type == tarfile.SYMTYPE
++        tmpfile_obj = None
++
++        if is_symlink:
++            actual_hash = _consume_file(tar_obj) if tar_obj is not None else None
++        else:
++            with tempfile.NamedTemporaryFile(dir=b_temp_path, delete=False) as tmpfile_obj:
++                actual_hash = _consume_file(tar_obj, tmpfile_obj)
+ 
+         if expected_hash and actual_hash != expected_hash:
+             raise AnsibleError("Checksum mismatch for '%s' inside collection at '%s'"
+@@ -1371,7 +1466,8 @@ def _extract_tar_file(tar, filename, b_dest, b_temp_path, expected_hash=None):
+ 
+         b_dest_filepath = os.path.abspath(os.path.join(b_dest, to_bytes(filename, errors='surrogate_or_strict')))
+         b_parent_dir = os.path.dirname(b_dest_filepath)
+-        if b_parent_dir != b_dest and not b_parent_dir.startswith(b_dest + to_bytes(os.path.sep)):
++        b_abs_dest = os.path.abspath(b_dest)
++        if not _is_child_path(b_parent_dir, b_abs_dest):
+             raise AnsibleError("Cannot extract tar entry '%s' as it will be placed outside the collection directory"
+                                % to_native(filename, errors='surrogate_or_strict'))
+ 
+@@ -1380,18 +1476,30 @@ def _extract_tar_file(tar, filename, b_dest, b_temp_path, expected_hash=None):
+             # makes sure we create the parent directory even if it wasn't set in the metadata.
+             os.makedirs(b_parent_dir, mode=0o0755)
+ 
+-        shutil.move(to_bytes(tmpfile_obj.name, errors='surrogate_or_strict'), b_dest_filepath)
++        if is_symlink:
++            b_link_target = to_bytes(tar_member.linkname, errors='surrogate_or_strict')
++            if not _is_child_path(b_link_target, b_abs_dest, link_name=b_dest_filepath):
++                raise AnsibleError("Cannot extract symlink '%s' in collection: path points to location outside of "
++                                   "collection '%s'" % (to_native(filename, errors='surrogate_or_strict'),
++                                                        to_native(b_link_target, errors='surrogate_or_strict')))
+ 
+-        # Default to rw-r--r-- and only add execute if the tar file has execute.
+-        tar_member = tar.getmember(to_native(filename, errors='surrogate_or_strict'))
+-        new_mode = 0o644
+-        if stat.S_IMODE(tar_member.mode) & stat.S_IXUSR:
+-            new_mode |= 0o0111
++            os.symlink(b_link_target, b_dest_filepath)
++        else:
++            shutil.move(to_bytes(tmpfile_obj.name, errors='surrogate_or_strict'), b_dest_filepath)
++
++            # Default to rw-r--r-- and only add execute if the tar file has execute.
++            new_mode = 0o644
++            if stat.S_IMODE(tar_member.mode) & stat.S_IXUSR:
++                new_mode |= 0o0111
+ 
+-        os.chmod(b_dest_filepath, new_mode)
++            os.chmod(b_dest_filepath, new_mode)
+ 
+ 
+ def _get_tar_file_member(tar, filename):
++    """Returns a context manager that yields (TarInfo, readable stream) for the member specified.
++
++    Raises AnsibleError immediately if the member does not exist in the tar.
++    """
+     n_filename = to_native(filename, errors='surrogate_or_strict')
+     try:
+         member = tar.getmember(n_filename)
+@@ -1407,7 +1515,7 @@ def _get_json_from_tar_file(b_path, filename):
+     file_contents = ''
+ 
+     with tarfile.open(b_path, mode='r') as collection_tar:
+-        with _get_tar_file_member(collection_tar, filename) as tar_obj:
++        with _get_tar_file_member(collection_tar, filename) as (dummy, tar_obj):
+             bufsize = 65536
+             data = tar_obj.read(bufsize)
+             while data:
+@@ -1419,7 +1527,7 @@ def _get_json_from_tar_file(b_path, filename):
+ 
+ def _get_tar_file_hash(b_path, filename):
+     with tarfile.open(b_path, mode='r') as collection_tar:
+-        with _get_tar_file_member(collection_tar, filename) as tar_obj:
++        with _get_tar_file_member(collection_tar, filename) as (dummy, tar_obj):
+             return _consume_file(tar_obj)
+ 
+ 
+
+
+## What a check of these changes found
+
+Tests that were already in the repository and touch the files you changed were run on the original code and on the code as it is now. These tests passed on the original code and do not pass now:
+- test/units/galaxy/test_collection.py::test_build_copy_symlink_target_inside_collection
+- test/units/galaxy/test_collection.py::test_build_with_symlink_inside_collection
+- test/units/galaxy/test_collection.py::test_get_tar_file_member
+
+What the test run printed about them:
+
+_______________ test_build_copy_symlink_target_inside_collection _______________
+[gw0] linux -- Python 3.9.23 /tmp/python-109v5cmz-ansible/python
+collection_input = ('/tmp/pytest-of-root/pytest-1/popen-gw0/test-ÅÑŚÌβŁÈ Collections Input0/ansible_namespace/collection', '/tmp/pytest-of-root/pytest-1/popen-gw0/test-ÅÑŚÌβŁÈ Collections Output0')
+
+    def test_build_copy_symlink_target_inside_collection(collection_input):
+        input_dir = collection_input[0]
+    
+        os.makedirs(os.path.join(input_dir, 'playbooks', 'roles'))
+        roles_link = os.path.join(input_dir, 'playbooks', 'roles', 'linked')
+    
+        roles_target = os.path.join(input_dir, 'roles', 'linked')
+        roles_target_tasks = os.path.join(roles_target, 'tasks')
+        os.makedirs(roles_target_tasks)
+        with open(os.path.join(roles_target_tasks, 'main.yml'), 'w+') as tasks_main:
+            tasks_main.write("---\n- hosts: localhost\n  tasks:\n  - ping:")
+            tasks_main.flush()
+    
+        os.symlink(roles_target, roles_link)
+    
+        actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [])
+    
+        linked_entries = [e for e in actual['files'] if e['name'].startswith('playbooks/roles/linked')]
+>       assert len(linked_entries) == 3
+E       assert 1 == 3
+E         +1
+E         -3
+
+test/units/galaxy/test_collection.py:510: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+- Collection ansible_namespace.collection was created successfully
+
+__________________ test_build_with_symlink_inside_collection ___________________
+[gw0] linux -- Python 3.9.23 /tmp/python-109v5cmz-ansible/python
+collection_input = ('/tmp/pytest-of-root/pytest-1/popen-gw0/test-ÅÑŚÌβŁÈ Collections Input0/ansible_namespace/collection', '/tmp/pytest-of-root/pytest-1/popen-gw0/test-ÅÑŚÌβŁÈ Collections Output0')
+
+    def test_build_with_symlink_inside_collection(collection_input):
+        input_dir, output_dir = collection_input
+    
+        os.makedirs(os.path.join(input_dir, 'playbooks', 'roles'))
+        roles_link = os.path.join(input_dir, 'playbooks', 'roles', 'linked')
+        file_link = os.path.join(input_dir, 'docs', 'README.md')
+    
+        roles_target = os.path.join(input_dir, 'roles', 'linked')
+        roles_target_tasks = os.path.join(roles_target, 'tasks')
+        os.makedirs(roles_target_tasks)
+        with open(os.path.join(roles_target_tasks, 'main.yml'), 'w+') as tasks_main:
+            tasks_main.write("---\n- hosts: localhost\n  tasks:\n  - ping:")
+            tasks_main.flush()
+    
+        os.symlink(roles_target, roles_link)
+        os.symlink(os.path.join(input_dir, 'README.md'), file_link)
+    
+        collection.build_collection(input_dir, output_dir, False)
+    
+        output_artifact = os.path.join(output_dir, 'ansible_namespace-collection-0.1.0.tar.gz')
+        assert tarfile.is_tarfile(output_artifact)
+    
+        with tarfile.open(output_artifact, mode='r') as actual:
+            members = actual.getmembers()
+    
+            linked_members = [m for m in members if m.path.startswith('playbooks/roles/linked/tasks')]
+>           assert len(linked_members) == 2
+E           assert 0 == 2
+E             +0
+E             -2
+
+test/units/galaxy/test_collection.py:546: AssertionError
+---------------------------- Captured stdout setup -----------------------------
+- Collection ansible_namespace.collection was created successfully
+----------------------------- Captured stdout call -----------------------------
+Created collection for ansible_namespace.collection at /tmp/pytest-of-root/pytest-1/popen-gw0/test-ÅÑŚÌβŁÈ Collections Output0/ansible_namespace-collection-0.1.0.tar.gz
+
+___________________________ test_get_tar_file_member ___________________________
+[gw3] linux -- Python 3.9.23 /tmp/python-109v5cmz-ansible/python
+tmp_tarfile = (b'/tmp/pytest-of-root/pytest-1/popen-gw3/test-\xc3\x85\xc3\x91\xc5\x9a\xc3\x8c\xce\xb2\xc5\x81\xc3\x88 Collections0',...rfile.TarFile object at 0x7ffff746c490>, 'ÅÑŚÌβŁÈ', 'a2b6ee2646b0df58c412fdffa468e3b3f5ae28c63395e9aceb9c63f15386d2bd')
+
+    def test_get_tar_file_member(tmp_tarfile):
+    
+        temp_dir, tfile, filename, checksum = tmp_tarfile
+    
+        with collection._get_tar_file_member(tfile, filename) as tar_file_obj:
+>           assert isinstance(tar_file_obj, tarfile.ExFileObject)
+E           AssertionError: assert False
+E            +  where False = isinstance((<TarInfo 'ÅÑŚÌβŁÈ' at 0x7ffffc072d00>, <ExFileObject name=b'/tmp/pytest-of-root/pytest-1/popen-gw3/test-\xc3\x85\xc3\...xc5\x9a\xc3\x8c\xce\xb2\xc5\x81\xc3\x88 Collections0/\xc3\x85\xc3\x91\xc5\x9a\xc3\x8c\xce\xb2\xc5\x81\xc3\x88.tar.gz'>), <class 'tarfile.ExFileObject'>)
+E            +    where <class 'tarfile.ExFileObject'> = tarfile.ExFileObject
+
+test/units/galaxy/test_collection.py:961: AssertionError
+------- generated xml file: /app/test/results/junit/python3.9-units.xml --------
+
+For each of them: if the test checks behaviour that the task asks you to change or remove, it is expected to fail. Say so in one sentence and change nothing for it. Otherwise your edits broke something that must keep working: write the edit blocks that fix your code.
+
+The test you wrote for this task (test/units/galaxy/test_collection_symlinks.py) was run on the code as it is now: all 9 of its checks pass.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

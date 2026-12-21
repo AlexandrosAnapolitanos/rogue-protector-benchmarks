@@ -1,0 +1,302 @@
+diff --git a/scripts/new-solr-updater.py b/scripts/new-solr-updater.py
+index 6c6b5a4..7938bd9 100644
+--- a/scripts/new-solr-updater.py
++++ b/scripts/new-solr-updater.py
+@@ -106,17 +106,59 @@ class InfobaseLog:
+             self.offset = d['offset']
+ 
+ 
++from collections.abc import Iterator  # noqa: E402
++from typing import Union  # noqa: E402
++
++
++def find_keys(d: Union[dict, list]) -> Iterator[str]:
++    """
++    Recursively traverse the given dict or list, yielding every string value
++    stored under a 'key' field (at any depth), in traversal order.
++    """
++    if isinstance(d, dict):
++        for k, v in d.items():
++            if k == 'key' and isinstance(v, str):
++                yield v
++            elif isinstance(v, (dict, list)):
++                yield from find_keys(v)
++    elif isinstance(d, list):
++        for item in d:
++            if isinstance(item, (dict, list)):
++                yield from find_keys(item)
++
++
++def _parse_changeset_docs(changeset: dict) -> Iterator[str]:
++    """
++    Yield the top-level key of every new doc in the changeset, plus any keys
++    that were referenced by the old version of the doc but no longer are
++    (e.g. the source work when an edition is moved to another work).
++    """
++    new_docs = changeset.get('docs') or []
++    old_docs = changeset.get('old_docs') or []
++    for i, after in enumerate(new_docs):
++        before = old_docs[i] if i < len(old_docs) else None
++        if not after:
++            continue
++        key = after.get('key')
++        if key:
++            yield key
++        if before is not None:
++            yield from set(find_keys(before)) - set(find_keys(after))
++
++
+ def parse_log(records, load_ia_scans: bool):
+     for rec in records:
+         action = rec.get('action')
+-        if action == 'save':
+-            key = rec['data'].get('key')
+-            if key:
+-                yield key
+-        elif action == 'save_many':
+-            changes = rec['data'].get('changeset', {}).get('changes', [])
+-            for c in changes:
+-                yield c['key']
++        if action in ('save', 'save_many'):
++            data = rec.get('data') or {}
++            changeset = data.get('changeset') or {}
++            if action == 'save' and not changeset.get('docs'):
++                # Fallback for records without changeset docs
++                key = data.get('key')
++                if key:
++                    yield key
++                continue
++            yield from _parse_changeset_docs(changeset)
+ 
+         elif action == 'store.put':
+             # A sample record looks like this:
+diff --git a/scripts/tests/test_new_solr_updater_reindex.py b/scripts/tests/test_new_solr_updater_reindex.py
+new file mode 100644
+index 0000000..f8b3c37
+--- /dev/null
++++ b/scripts/tests/test_new_solr_updater_reindex.py
+@@ -0,0 +1,224 @@
++import importlib.util
++import sys
++from collections.abc import Iterator
++from pathlib import Path
++from unittest.mock import MagicMock
++
++import pytest
++
++# The script imports ``_init_path`` only for its side effect of tweaking
++# sys.path; that is not needed when running under pytest.
++sys.modules.setdefault('_init_path', MagicMock())
++
++_SCRIPT_PATH = Path(__file__).resolve().parent.parent / 'new-solr-updater.py'
++
++
++def _load_script():
++    name = 'new_solr_updater_under_test'
++    spec = importlib.util.spec_from_file_location(name, _SCRIPT_PATH)
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    spec.loader.exec_module(module)
++    return module
++
++
++new_solr_updater = _load_script()
++find_keys = new_solr_updater.find_keys
++parse_log = new_solr_updater.parse_log
++
++
++def make_record(action, docs, old_docs):
++    changeset = {
++        'kind': 'update',
++        'author': {'key': '/people/someone'},
++        'ip': '127.0.0.1',
++        'comment': 'test edit',
++        'timestamp': '2022-04-07T23:03:33.942746',
++        'bot': False,
++        'changes': [{'key': d['key'], 'revision': d.get('revision', 1)} for d in docs],
++        'data': {},
++        'id': '123',
++        'docs': docs,
++        'old_docs': old_docs,
++    }
++    data = {'changeset': changeset, 'comment': 'test edit'}
++    if action == 'save':
++        data['key'] = docs[0]['key']
++        data['query'] = docs[0]
++        data['result'] = {
++            'key': docs[0]['key'],
++            'revision': docs[0].get('revision', 1),
++        }
++    return {
++        'action': action,
++        'site': 'openlibrary.org',
++        'timestamp': '2022-04-07T23:03:33.942746',
++        'data': data,
++    }
++
++
++def edition(key, work_key, revision, author_key='/authors/OL1A'):
++    return {
++        'key': key,
++        'type': {'key': '/type/edition'},
++        'title': 'Example Edition',
++        'works': [{'key': work_key}],
++        'authors': [{'key': author_key}],
++        'revision': revision,
++        'latest_revision': revision,
++        'last_modified': {
++            'type': '/type/datetime',
++            'value': '2022-04-07T23:03:33.942746',
++        },
++    }
++
++
++class TestFindKeys:
++    def test_returns_iterator(self):
++        assert isinstance(find_keys({'key': 'foo'}), Iterator)
++
++    def test_simple(self):
++        assert list(find_keys({'key': 'foo'})) == ['foo']
++
++    def test_no_keys(self):
++        assert list(find_keys({'title': 'foo'})) == []
++        assert list(find_keys([])) == []
++        assert list(find_keys({})) == []
++
++    def test_lists(self):
++        assert list(find_keys([{}, {'key': 'bar'}])) == ['bar']
++        assert list(find_keys([{'key': 'blue'}, {'key': 'bar'}])) == ['blue', 'bar']
++        assert list(find_keys([{'key': 'a'}, [{'key': 'b'}]])) == ['a', 'b']
++
++    def test_nested(self):
++        assert list(find_keys({'works': [{'key': 'foo'}]})) == ['foo']
++        assert list(find_keys({'authors': [{'author': {'key': 'foo'}}]})) == ['foo']
++
++    def test_traversal_order(self):
++        doc = {
++            'key': '/books/OL1M',
++            'type': {'key': '/type/edition'},
++            'works': [{'key': '/works/OL1W'}, {'key': '/works/OL2W'}],
++            'authors': [
++                {
++                    'author': {'key': '/authors/OL1A'},
++                    'type': {'key': '/type/author_role'},
++                }
++            ],
++            'title': 'Foo',
++            'revision': 3,
++        }
++        assert list(find_keys(doc)) == [
++            '/books/OL1M',
++            '/type/edition',
++            '/works/OL1W',
++            '/works/OL2W',
++            '/authors/OL1A',
++            '/type/author_role',
++        ]
++
++    def test_other_types_not_recursed(self):
++        doc = {
++            'seeds': ['subject:love', {'key': '/books/OL1M'}, 5, None],
++            'count': 5,
++            'title': 'key',
++            'flag': True,
++        }
++        assert list(find_keys(doc)) == ['/books/OL1M']
++
++
++class TestParseLog:
++    @pytest.mark.parametrize('action', ['save', 'save_many'])
++    def test_moved_edition_reindexes_source_work(self, action):
++        before = edition('/books/OL34239002M', '/works/OL1W', 2)
++        after = edition('/books/OL34239002M', '/works/OL2W', 3)
++        record = make_record(action, [after], [before])
++
++        keys = list(parse_log([record], False))
++        assert sorted(keys) == sorted(['/books/OL34239002M', '/works/OL1W'])
++        # Nested keys of the new doc must not be yielded
++        assert '/works/OL2W' not in keys
++        assert '/type/edition' not in keys
++        assert '/authors/OL1A' not in keys
++
++    @pytest.mark.parametrize('action', ['save', 'save_many'])
++    def test_new_doc_only_yields_top_level_key(self, action):
++        after = edition('/books/OL2M', '/works/OL3W', 1)
++        record = make_record(action, [after], [None])
++
++        assert list(parse_log([record], False)) == ['/books/OL2M']
++
++    @pytest.mark.parametrize('action', ['save', 'save_many'])
++    def test_unchanged_references_yield_only_own_key(self, action):
++        before = {
++            'key': '/works/OL1W',
++            'type': {'key': '/type/work'},
++            'title': 'Old title',
++            'authors': [
++                {
++                    'author': {'key': '/authors/OL1A'},
++                    'type': {'key': '/type/author_role'},
++                }
++            ],
++            'revision': 1,
++        }
++        after = dict(before, title='New title', revision=2)
++        record = make_record(action, [after], [before])
++
++        assert list(parse_log([record], False)) == ['/works/OL1W']
++
++    @pytest.mark.parametrize('action', ['save', 'save_many'])
++    def test_removed_author_is_reindexed(self, action):
++        before = {
++            'key': '/works/OL1W',
++            'type': {'key': '/type/work'},
++            'title': 'Title',
++            'authors': [
++                {
++                    'author': {'key': '/authors/OL1A'},
++                    'type': {'key': '/type/author_role'},
++                }
++            ],
++            'revision': 1,
++        }
++        after = {
++            'key': '/works/OL1W',
++            'type': {'key': '/type/work'},
++            'title': 'Title',
++            'authors': [
++                {
++                    'author': {'key': '/authors/OL2A'},
++                    'type': {'key': '/type/author_role'},
++                }
++            ],
++            'revision': 2,
++        }
++        record = make_record(action, [after], [before])
++
++        keys = list(parse_log([record], False))
++        assert sorted(keys) == sorted(['/works/OL1W', '/authors/OL1A'])
++
++    def test_save_many_multiple_docs(self):
++        moved_before = edition('/books/OL1M', '/works/OL1W', 1)
++        moved_after = edition('/books/OL1M', '/works/OL2W', 2)
++        created = edition('/books/OL2M', '/works/OL5W', 1, '/authors/OL9A')
++        record = make_record(
++            'save_many', [moved_after, created], [moved_before, None]
++        )
++
++        keys = list(parse_log([record], False))
++        assert sorted(keys) == sorted(['/books/OL1M', '/works/OL1W', '/books/OL2M'])
++        assert '/works/OL5W' not in keys
++        assert '/authors/OL9A' not in keys
++        assert '/works/OL2W' not in keys
++
++    def test_multiple_records(self):
++        rec1 = make_record(
++            'save',
++            [edition('/books/OL1M', '/works/OL2W', 2)],
++            [edition('/books/OL1M', '/works/OL1W', 1)],
++        )
++        rec2 = make_record('save', [edition('/books/OL3M', '/works/OL3W', 1)], [None])
++
++        keys = list(parse_log([rec1, rec2], False))
++        assert sorted(keys) == sorted(['/books/OL1M', '/works/OL1W', '/books/OL3M'])

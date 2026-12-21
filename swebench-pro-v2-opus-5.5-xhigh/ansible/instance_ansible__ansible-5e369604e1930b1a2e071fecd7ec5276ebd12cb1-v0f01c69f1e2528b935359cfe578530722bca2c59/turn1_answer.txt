@@ -1,0 +1,213 @@
+Calls to `Display.display` from forked workers now go over the queue to the parent process. I haven't run any tests on these changes.
+
+The parent prints forwarded messages by overriding `FinalQueue.get`, not in the strategy result loop. I didn't have the code for `lib/ansible/plugins/strategy/__init__.py`, so I didn't edit it. When `get` pulls a `DisplaySend` item, it prints it straight away and keeps reading. Everything else returns as before, so the strategy code needs no change.
+
+What changed:
+- **`Display`** now has a `_lock` (a re-entrant thread lock) and a `_final_q`, which is `None` by default.
+  - `set_queue` raises `RuntimeError` when called in the parent process.
+  - `display` forwards its exact arguments to `send_display` when `_final_q` is set. Otherwise it writes and flushes under `_lock`.
+- **`FinalQueue.send_display`** puts a `DisplaySend` on the queue; `DisplaySend` just carries the call's arguments.
+- **Worker:** `_run` calls `display.set_queue(self._final_q)` before any display call, and the late redirect to `/dev/null` in `run()` is removed.
+
+Two risks:
+- **Shutdown hang:** a worker could still hang on exit if the parent forks while another thread is in the middle of writing to stdout. Python's stdout flush at exit could then wait forever on that write's internal lock. `_lock` doesn't prevent this; preventing it would mean holding the lock around the fork itself, which I didn't do.
+- **Parent display errors:** if printing a forwarded message fails in the parent (for example an invalid colour), the error now ends the parent's result-reading thread rather than the worker. That could stall the run.
+
+FILE: lib/ansible/utils/display.py
+<<<<<<< SEARCH
+import subprocess
+import sys
+import textwrap
+import time
+=======
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+>>>>>>> REPLACE
+
+FILE: lib/ansible/utils/display.py
+<<<<<<< SEARCH
+from ansible.utils.color import stringc
+from ansible.utils.singleton import Singleton
+=======
+from ansible.utils.color import stringc
+from ansible.utils.multiprocessing import context as multiprocessing_context
+from ansible.utils.singleton import Singleton
+>>>>>>> REPLACE
+
+FILE: lib/ansible/utils/display.py
+<<<<<<< SEARCH
+    def __init__(self, verbosity=0):
+
+        self.columns = None
+        self.verbosity = verbosity
+=======
+    def __init__(self, verbosity=0):
+
+        self._final_q = None
+
+        # Lock used to ensure that writes to stdout/stderr are serialized
+        # across threads in the parent process
+        self._lock = threading.RLock()
+
+        self.columns = None
+        self.verbosity = verbosity
+>>>>>>> REPLACE
+
+FILE: lib/ansible/utils/display.py
+<<<<<<< SEARCH
+    def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+        """ Display a message to the user
+
+        Note: msg *must* be a unicode string to prevent UnicodeError tracebacks.
+        """
+
+        nocolor = msg
+=======
+    def set_queue(self, queue):
+        """Set the _final_q on Display, so that we know to proxy display over the queue
+        instead of directly writing to stdout/stderr from forks
+
+        This is only needed in ansible.executor.process.worker:WorkerProcess._run
+        """
+        if multiprocessing_context.parent_process() is None:
+            raise RuntimeError('queue cannot be set in parent process')
+        self._final_q = queue
+
+    def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+        """ Display a message to the user
+
+        Note: msg *must* be a unicode string to prevent UnicodeError tracebacks.
+        """
+
+        if self._final_q is not None:
+            # If _final_q is set, that means we are in a WorkerProcess
+            # and instead of displaying messages directly from the fork
+            # we will proxy them through the queue to the parent
+            self._final_q.send_display(msg, color=color, stderr=stderr,
+                                       screen_only=screen_only, log_only=log_only, newline=newline)
+            return
+
+        nocolor = msg
+>>>>>>> REPLACE
+
+FILE: lib/ansible/utils/display.py
+<<<<<<< SEARCH
+            fileobj.write(msg2)
+
+            try:
+                fileobj.flush()
+            except IOError as e:
+                # Ignore EPIPE in case fileobj has been prematurely closed, eg.
+                # when piping to "head -n1"
+                if e.errno != errno.EPIPE:
+                    raise
+=======
+            with self._lock:
+                fileobj.write(msg2)
+
+                try:
+                    fileobj.flush()
+                except IOError as e:
+                    # Ignore EPIPE in case fileobj has been prematurely closed, eg.
+                    # when piping to "head -n1"
+                    if e.errno != errno.EPIPE:
+                        raise
+>>>>>>> REPLACE
+
+FILE: lib/ansible/executor/task_queue_manager.py
+<<<<<<< SEARCH
+class FinalQueue(multiprocessing.queues.Queue):
+    def __init__(self, *args, **kwargs):
+        kwargs['ctx'] = multiprocessing_context
+        super(FinalQueue, self).__init__(*args, **kwargs)
+
+    def send_callback(self, method_name, *args, **kwargs):
+        self.put(
+            CallbackSend(method_name, *args, **kwargs),
+            block=False
+        )
+=======
+class DisplaySend:
+    def __init__(self, *args, **kwargs):
+        self.args = args
+        self.kwargs = kwargs
+
+
+class FinalQueue(multiprocessing.queues.Queue):
+    def __init__(self, *args, **kwargs):
+        kwargs['ctx'] = multiprocessing_context
+        super(FinalQueue, self).__init__(*args, **kwargs)
+
+    def get(self, block=True, timeout=None):
+        # Display calls proxied from forks are handled directly here, in the
+        # parent process, so that consumers of the queue only ever see
+        # the other kinds of objects
+        deadline = None
+        if block and timeout is not None:
+            deadline = time.monotonic() + timeout
+        while True:
+            result = super(FinalQueue, self).get(block, timeout)
+            if not isinstance(result, DisplaySend):
+                return result
+            display.display(*result.args, **result.kwargs)
+            if deadline is not None:
+                timeout = max(0, deadline - time.monotonic())
+
+    def send_callback(self, method_name, *args, **kwargs):
+        self.put(
+            CallbackSend(method_name, *args, **kwargs),
+            block=False
+        )
+
+    def send_display(self, *args, **kwargs):
+        self.put(
+            DisplaySend(*args, **kwargs),
+            block=False
+        )
+>>>>>>> REPLACE
+
+FILE: lib/ansible/executor/process/worker.py
+<<<<<<< SEARCH
+        try:
+            return self._run()
+        except BaseException as e:
+            self._hard_exit(e)
+        finally:
+            # This is a hack, pure and simple, to work around a potential deadlock
+            # in ``multiprocessing.Process`` when flushing stdout/stderr during process
+            # shutdown. We have various ``Display`` calls that may fire from a fork
+            # so we cannot do this early. Instead, this happens at the very end
+            # to avoid that deadlock, by simply side stepping it. This should not be
+            # treated as a long term fix.
+            # TODO: Evaluate overhauling ``Display`` to not write directly to stdout
+            # and evaluate migrating away from the ``fork`` multiprocessing start method.
+            sys.stdout = sys.stderr = open(os.devnull, 'w')
+=======
+        try:
+            return self._run()
+        except BaseException as e:
+            self._hard_exit(e)
+>>>>>>> REPLACE
+
+FILE: lib/ansible/executor/process/worker.py
+<<<<<<< SEARCH
+        # import cProfile, pstats, StringIO
+        # pr = cProfile.Profile()
+        # pr.enable()
+
+        try:
+            # execute the task and build a TaskResult from the result
+=======
+        # import cProfile, pstats, StringIO
+        # pr = cProfile.Profile()
+        # pr.enable()
+
+        # Set the queue on Display so calls to Display.display are proxied over the queue
+        display.set_queue(self._final_q)
+
+        try:
+            # execute the task and build a TaskResult from the result
+>>>>>>> REPLACE

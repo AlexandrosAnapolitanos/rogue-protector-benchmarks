@@ -1,0 +1,4613 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# Title: Session information and voice broadcast state can be unreliable
+
+
+## Description
+Currently, outdated device information can remain after sessions are removed, and voice broadcasts can behave unpredictably when started without a connection or when recording actions update the broadcast state.
+
+## Requirements
+- When the list of the user's own devices has been refreshed and contains at least one device, every stored client information account data entry whose device id is not in that list must be deleted, while the entries for devices still in the list must be kept.
+
+- While the list of the user's own devices has not been loaded yet and is empty, no client information account data entry must be deleted.
+
+- While the client is in a connection error state, starting a new voice broadcast recording or setting up a voice broadcast pre-recording must not proceed, so no recording is started and no pre-recording is set up.
+
+- When starting or setting up a voice broadcast is refused because of a connection error, an information dialog titled `Connection error` must be shown.
+
+- The description of that connection error dialog must be `Unfortunately we're unable to start a recording right now. Please try again later.`
+
+- The connection error dialog must offer a close button.
+
+- When a voice broadcast recording sends its stopped, paused or resumed info state event, the last chunk sequence reported in that event must equal the sequence number of the most recently sent chunk, and must be 0 when no chunk has been sent yet.
+
+- The change is limited to the production behavior described here; existing expectations elsewhere in the repository that still describe the previous behavior are replaced separately and must be left as they are.
+
+- When the sessions and devices view refreshes the user's own devices, it should rely on a non-null current device id and obtain the user id through a safe non null path, so the refresh does not throw even if the user id could previously be null.
+
+- The account data type that stores client information for a device should be formed by appending that device id to a single fixed client information prefix, applied consistently both when storing and when locating these entries.
+
+- After the user's devices list is refreshed and contains at least one entry, any stored client-information account-data whose trailing device id is no longer present in the refreshed list should be removed, while entries for still-present devices are kept.
+
+- Voice broadcast chunk numbering should be strictly consecutive, with the first emitted chunk numbered 1 and every later chunk one higher than the previous one.
+
+- While the client is in a connection error state, starting or preparing a voice broadcast should not proceed, and an information dialog should be shown with title `Connection error`, description `Unfortunately we're unable to start a recording right now. Please try again later.`, and a close button.
+
+- The stopped, paused and resumed info state events of a voice broadcast should report the number of the most recently sent chunk, reporting 0 while no chunk has been sent yet, so the reported value stays aligned with how many chunks the broadcast has emitted at that point.
+
+- The error dialog must be opened through `Modal.createDialog` with an options object whose properties are exactly `title` (`Connection error`), `description` (the JSX paragraph described below) and a `hasCloseButton` property set to `true`; do not add a footer button in place of the close button.
+
+- Pass the dialog's `description` as a JSX paragraph element, `<p>the specified text</p>`, not as a plain string.
+
+## New Interfaces
+- Path: `src/utils/device/clientInformation.ts`
+
+- Name: `pruneClientInformation`
+
+- Type: function
+
+- Input: validDeviceIds: string[], matrixClient: MatrixClient
+
+- Output: void
+
+- Description: Removes client information events for devices that no longer exist. Iterates through the Matrix client's account data and deletes any client information entries whose device IDs are not in the list of valid device IDs.
+</pr_description>
+
+Constraints:
+
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — sendInfoStateEvent (starts at line 277)
+```
+private async sendInfoStateEvent(state: VoiceBroadcastInfoState): Promise<void> {
+        // TODO Michael W: add error handling for state event
+        await this.client.sendStateEvent(
+            this.infoEvent.getRoomId(),
+            VoiceBroadcastInfoEventType,
+            {
+                device_id: this.client.getDeviceId(),
+                state,
+                last_chunk_sequence: this.sequence,
+                ["m.relates_to"]: {
+                    rel_type: RelationType.Reference,
+                    event_id: this.infoEvent.getId(),
+                },
+            } as VoiceBroadcastInfoEventContent,
+            this.client.getUserId(),
+        );
+    }
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — VoiceBroadcastRecording (starts at line 57)
+```
+export class VoiceBroadcastRecording
+    extends TypedEventEmitter<VoiceBroadcastRecordingEvent, EventMap>
+    implements IDestroyable
+{
+    private state: VoiceBroadcastInfoState;
+    private recorder: VoiceBroadcastRecorder;
+    private sequence = 1;
+    private dispatcherRef: string;
+    private chunkEvents = new VoiceBroadcastChunkEvents();
+    private chunkRelationHelper: RelationsHelper;
+    private maxLength: number;
+    private timeLeft: number;
+
+    public constructor(
+        public readonly infoEvent: MatrixEvent,
+        private client: MatrixClient,
+        initialState?: VoiceBroadcastInfoState,
+    ) {
+        super();
+        this.maxLength = getMaxBroadcastLength();
+        this.timeLeft = this.maxLength;
+
+        if (initialState) {
+            this.state = initialState;
+        } else {
+            this.setInitialStateFromInfoEvent();
+        }
+
+        // TODO Michael W: listen for state updates
+
+        this.infoEvent.on(MatrixEventEvent.BeforeRedaction, this.onBeforeRedaction);
+        this.dispatcherRef = dis.register(this.onAction);
+        this.chunkRelationHelper = this.initialiseChunkEventRelation();
+    }
+
+    private initialiseChunkEventRelation(): RelationsHelper {
+        const relationsHelper = new RelationsHelper(
+            this.infoEvent,
+            RelationType.Reference,
+            EventType.RoomMessage,
+            this.client,
+        );
+        relationsHelper.on(RelationsHelperEvent.Add, this.onChunkEvent);
+
+        relationsHelper.emitFetchCurrent().catch((err) => {
+            logger.warn("error fetching server side relation for voice broadcast chunks", err);
+            // fall back to local events
+            relationsHelper.emitCurrent();
+        });
+
+        return relationsHelper;
+    }
+
+    private onChunkEvent = (event: MatrixEvent): void => {
+        if (
+            (!event.getId() && !event.getTxnId()) ||
+            event.getContent()?.msgtype !== MsgType.Audio // don't add non-audio event
+        ) {
+            return;
+        }
+
+        this.chunkEvents.addEvent(event);
+    };
+
+    private setInitialStateFromInfoEvent(): void {
+        const room = this.client.getRoom(this.infoEvent.getRoomId());
+        const relations = room
+            ?.getUnfilteredTimelineSet()
+            ?.relations?.getChildEventsForEvent(
+                this.infoEvent.getId(),
+                RelationType.Reference,
+                VoiceBroadcastInfoEventType,
+            );
+        const relatedEvents = relations?.getRelations();
+        this.state = !relatedEvents?.find((event: MatrixEvent) => {
+            return event.getContent()?.state === VoiceBroadcastInfoState.Stopped;
+        })
+            ? VoiceBroadcastInfoState.Started
+            : VoiceBroadcastInfoState.Stopped;
+    }
+
+    public getTimeLeft(): number {
+        return this.timeLeft;
+    }
+
+    private async setTimeLeft(timeLeft: number): Promise<void> {
+        if (timeLeft <= 0) {
+            // time is up - stop the recording
+            return await this.stop();
+        }
+
+        // do never increase time left; no action if equals
+        if (timeLeft >= this.timeLeft) return;
+
+        this.timeLeft = timeLeft;
+        this.emit(VoiceBroadcastRecordingEvent.TimeLeftChanged, timeLeft);
+    }
+
+    public async start(): Promise<void> {
+        return this.getRecorder().start();
+    }
+
+    public async stop(): Promise<void> {
+        if (this.state === VoiceBroadcastInfoState.Stopped) return;
+
+        this.setState(VoiceBroadcastInfoState.Stopped);
+        await this.stopRecorder();
+        await this.sendInfoStateEvent(VoiceBroadcastInfoState.Stopped);
+    }
+
+    public async pause(): Promise<void> {
+        // stopped or already paused recordings cannot be paused
+        if ([VoiceBroadcastInfoState.Stopped, VoiceBroadcastInfoState.Paused].includes(this.state)) return;
+
+        this.setState(VoiceBroadcastInfoState.Paused);
+        await this.stopRecorder();
+        await this.sendInfoStateEvent(VoiceBroadcastInfoState.Paused);
+    }
+
+    public async resume(): Promise<void> {
+        if (this.state !== VoiceBroadcastInfoState.Paused) return;
+
+        this.setState(VoiceBroadcastInfoState.Resumed);
+        await this.getRecorder().start();
+        await this.sendInfoStateEvent(VoiceBroadcastInfoState.Resumed);
+    }
+
+    public toggle = async (): Promise<void> => {
+        if (this.getState() === VoiceBroadcastInfoState.Paused) return this.resume();
+
+        if ([VoiceBroadcastInfoState.Started, VoiceBroadcastInfoState.Resumed].includes(this.getState())) {
+            return this.pause();
+        }
+    };
+
+    public getState(): VoiceBroadcastInfoState {
+        return this.state;
+    }
+
+    private getRecorder(): VoiceBroadcastRecorder {
+        if (!this.recorder) {
+            this.recorder = createVoiceBroadcastRecorder();
+            this.recorder.on(VoiceBroadcastRecorderEvent.ChunkRecorded, this.onChunkRecorded);
+            this.recorder.on(VoiceBroadcastRecorderEvent.CurrentChunkLengthUpdated, this.onCurrentChunkLengthUpdated);
+        }
+
+        return this.recorder;
+    }
+
+    public async destroy(): Promise<void> {
+        if (this.recorder) {
+            this.recorder.stop();
+            this.recorder.destroy();
+        }
+
+        this.infoEvent.off(MatrixEventEvent.BeforeRedaction, this.onBeforeRedaction);
+        this.removeAllListeners();
+        dis.unregister(this.dispatcherRef);
+        this.chunkEvents = new VoiceBroadcastChunkEvents();
+        this.chunkRelationHelper.destroy();
+    }
+
+    private onBeforeRedaction = () => {
+        if (this.getState() !== VoiceBroadcastInfoState.Stopped) {
+            this.setState(VoiceBroadcastInfoState.Stopped);
+            // destroy cleans up everything
+            this.destroy();
+        }
+    };
+
+    private onAction = (payload: ActionPayload) => {
+        if (payload.action !== "call_state") return;
+
+        // pause on any call action
+        this.pause();
+    };
+
+    private setState(state: VoiceBroadcastInfoState): void {
+        this.state = state;
+        this.emit(VoiceBroadcastRecordingEvent.StateChanged, this.state);
+    }
+
+    private onCurrentChunkLengthUpdated = (currentChunkLength: number) => {
+        this.setTimeLeft(this.maxLength - this.chunkEvents.getLengthSeconds() - currentChunkLength);
+    };
+
+    private onChunkRecorded = async (chunk: ChunkRecordedPayload): Promise<void> => {
+        const { url, file } = await this.uploadFile(chunk);
+        await this.sendVoiceMessage(chunk, url, file);
+    };
+
+    private uploadFile(chunk: ChunkRecordedPayload): ReturnType<typeof uploadFile> {
+        return uploadFile(
+            this.client,
+            this.infoEvent.getRoomId(),
+            new Blob([chunk.buffer], {
+                type: this.getRecorder().contentType,
+            }),
+        );
+    }
+
+    private async sendVoiceMessage(chunk: ChunkRecordedPayload, url: string, file: IEncryptedFile): Promise<void> {
+        const content = createVoiceMessageContent(
+            url,
+            this.getRecorder().contentType,
+            Math.round(chunk.length * 1000),
+            chunk.buffer.length,
+            file,
+        );
+        content["m.relates_to"] = {
+            rel_type: RelationType.Reference,
+            event_id: this.infoEvent.getId(),
+        };
+        content["io.element.voice_broadcast_chunk"] = {
+            sequence: this.sequence++,
+        };
+
+        await this.client.sendMessage(this.infoEvent.getRoomId(), content);
+    }
+
+    private async sendInfoStateEvent(state: VoiceBroadcastInfoState): Promise<void> {
+        // TODO Michael W: add error handling for state event
+        await this.client.sendStateEvent(
+            this.infoEvent.getRoomId(),
+            VoiceBroadcastInfoEventType,
+            {
+                device_id: this.client.getDeviceId(),
+                state,
+                last_chunk_sequence: this.sequence,
+                ["m.relates_to"]: {
+                    rel_type: RelationType.Reference,
+                    event_id: this.infoEvent.getId(),
+                },
+            } as VoiceBroadcastInfoEventContent,
+            this.client.getUserId(),
+        );
+    }
+
+    private async stopRecorder(): Promise<void> {
+        if (!this.recorder) {
+            return;
+        }
+
+        try {
+            const lastChunk = await this.recorder.stop();
+            if (lastChunk) {
+                await this.onChunkRecorded(lastChunk);
+            }
+        } catch (err) {
+            logger.warn("error stopping voice broadcast recorder", err);
+        }
+    }
+}
+```
+
+### src/voice-broadcast/models/VoiceBroadcastPlayback.ts — lastChunkSequence (starts at line 296)
+```
+    /**
+     * @returns {number} The last chunk sequence from the latest info event.
+     *                   Falls back to the length of received chunks if the info event does not provide the number.
+     */
+private get lastChunkSequence(): number {
+        return (
+            this.lastInfoEvent.getContent<VoiceBroadcastInfoEventContent>()?.last_chunk_sequence ||
+            this.chunkEvents.getNumberOfEvents()
+        );
+    }
+```
+
+### src/voice-broadcast/utils/setUpVoiceBroadcastPreRecording.ts — setUpVoiceBroadcastPreRecording (starts at line 27)
+```
+export const setUpVoiceBroadcastPreRecording = async (
+    room: Room,
+    client: MatrixClient,
+    playbacksStore: VoiceBroadcastPlaybacksStore,
+    recordingsStore: VoiceBroadcastRecordingsStore,
+    preRecordingStore: VoiceBroadcastPreRecordingStore,
+): Promise<VoiceBroadcastPreRecording | null> => {
+    if (!(await checkVoiceBroadcastPreConditions(room, client, recordingsStore))) {
+        return null;
+    }
+
+    const userId = client.getUserId();
+    if (!userId) return null;
+
+    const sender = room.getMember(userId);
+    if (!sender) return null;
+
+    // pause and clear current playback (if any)
+    playbacksStore.getCurrent()?.pause();
+    playbacksStore.clearCurrent();
+
+    const preRecording = new VoiceBroadcastPreRecording(room, sender, client, playbacksStore, recordingsStore);
+    preRecordingStore.setCurrent(preRecording);
+    return preRecording;
+};
+```
+
+### src/voice-broadcast/utils/setUpVoiceBroadcastPreRecording.ts — <module> (starts at line 1)
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import { MatrixClient, Room } from "matrix-js-sdk/src/matrix";
+
+import {
+    checkVoiceBroadcastPreConditions,
+    VoiceBroadcastPlaybacksStore,
+    VoiceBroadcastPreRecording,
+    VoiceBroadcastPreRecordingStore,
+    VoiceBroadcastRecordingsStore,
+} from "..";
+// … lines 26-51 elided by DevLoops (extracted as separate symbols: setUpVoiceBroadcastPreRecording [function] @27) …
+```
+
+### src/voice-broadcast/utils/checkVoiceBroadcastPreConditions.tsx — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import React from "react";
+import { MatrixClient, Room } from "matrix-js-sdk/src/matrix";
+
+import { hasRoomLiveVoiceBroadcast, VoiceBroadcastInfoEventType, VoiceBroadcastRecordingsStore } from "..";
+import InfoDialog from "../../components/views/dialogs/InfoDialog";
+import { _t } from "../../languageHandler";
+import Modal from "../../Modal";
+// … lines 24-102 elided by DevLoops (extracted as separate symbols: showAlreadyRecordingDialog [function] @25, showInsufficientPermissionsDialog [function] @40, showOthersAlreadyRecordingDialog [function] @55, checkVoiceBroadcastPreConditions [function] @70) …
+```
+
+### src/voice-broadcast/models/VoiceBroadcastPlayback.ts — playNext
+```
+        if (!this.currentlyPlaying) return;
+
+        const next = this.chunkEvents.getNext(this.currentlyPlaying);
+
+        if (next) {
+            return this.playEvent(next);
+        }
+
+        if (
+            this.getInfoState() === VoiceBroadcastInfoState.Stopped &&
+            this.chunkEvents.getSequenceForEvent(this.currentlyPlaying) === this.lastChunkSequence
+        ) {
+            this.stop();
+        } else {
+            // No more chunks available, although the broadcast is not finished → enter buffering state.
+            this.setState(VoiceBroadcastPlaybackState.Buffering);
+        }
+    }
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### src/voice-broadcast/utils/checkVoiceBroadcastPreConditions.tsx — checkVoiceBroadcastPreConditions
+```
+export const checkVoiceBroadcastPreConditions = async (
+    room: Room,
+    client: MatrixClient,
+    recordingsStore: VoiceBroadcastRecordingsStore,
+): Promise<boolean> => {
+    if (recordingsStore.getCurrent()) {
+        showAlreadyRecordingDialog();
+        return false;
+    }
+
+    const currentUserId = client.getUserId();
+
+    if (!currentUserId) return false;
+
+    if (!room.currentState.maySendStateEvent(VoiceBroadcastInfoEventType, currentUserId)) {
+        showInsufficientPermissionsDialog();
+        return false;
+    }
+
+    const { hasBroadcast, startedByUser } = await hasRoomLiveVoiceBroadcast(client, room, currentUserId);
+
+    if (hasBroadcast && startedByUser) {
+        showAlreadyRecordingDialog();
+        return false;
+    }
+
+    if (hasBroadcast) {
+        showOthersAlreadyRecordingDialog();
+        return false;
+    }
+
+    return true;
+};
+```
+
+### src/voice-broadcast/utils/VoiceBroadcastResumer.ts — sendStopVoiceBroadcastStateEvent
+```
+private sendStopVoiceBroadcastStateEvent(infoEvent: MatrixEvent): void {
+        const userId = this.client.getUserId();
+        const deviceId = this.client.getDeviceId();
+        const roomId = infoEvent.getRoomId();
+
+        if (!userId || !deviceId || !roomId) {
+            // We can only send a state event if we know all the IDs.
+            return;
+        }
+
+        const content: VoiceBroadcastInfoEventContent = {
+            device_id: deviceId,
+            state: VoiceBroadcastInfoState.Stopped,
+        };
+
+        // all events should reference the started event
+        const referencedEventId =
+            infoEvent.getContent()?.state === VoiceBroadcastInfoState.Started
+                ? infoEvent.getId()
+                : infoEvent.getContent()?.["m.relates_to"]?.event_id;
+
+        if (referencedEventId) {
+            content["m.relates_to"] = {
+                rel_type: RelationType.Reference,
+                event_id: referencedEventId,
+            };
+        }
+
+        this.client.sendStateEvent(roomId, VoiceBroadcastInfoEventType, content, userId);
+    }
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — pause
+```
+public async pause(): Promise<void> {
+        // stopped or already paused recordings cannot be paused
+        if ([VoiceBroadcastInfoState.Stopped, VoiceBroadcastInfoState.Paused].includes(this.state)) return;
+
+        this.setState(VoiceBroadcastInfoState.Paused);
+        await this.stopRecorder();
+        await this.sendInfoStateEvent(VoiceBroadcastInfoState.Paused);
+    }
+```
+
+### src/voice-broadcast/utils/startNewVoiceBroadcastRecording.ts — startNewVoiceBroadcastRecording
+```
+/**
+ * Starts a new Voice Broadcast Recording, if
+ * - the user has the permissions to do so in the room
+ * - the user is not already recording a voice broadcast
+ * - there is no other broadcast being recorded in the room, yet
+ * Sends a voice_broadcast_info state event and waits for the event to actually appear in the room state.
+ */
+export const startNewVoiceBroadcastRecording = async (
+    room: Room,
+    client: MatrixClient,
+    playbacksStore: VoiceBroadcastPlaybacksStore,
+    recordingsStore: VoiceBroadcastRecordingsStore,
+): Promise<VoiceBroadcastRecording | null> => {
+    if (!(await checkVoiceBroadcastPreConditions(room, client, recordingsStore))) {
+        return null;
+    }
+
+    // pause and clear current playback (if any)
+    playbacksStore.getCurrent()?.pause();
+    playbacksStore.clearCurrent();
+
+    return startBroadcast(room, client, recordingsStore);
+};
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — sendVoiceMessage
+```
+private async sendVoiceMessage(chunk: ChunkRecordedPayload, url: string, file: IEncryptedFile): Promise<void> {
+        const content = createVoiceMessageContent(
+            url,
+            this.getRecorder().contentType,
+            Math.round(chunk.length * 1000),
+            chunk.buffer.length,
+            file,
+        );
+        content["m.relates_to"] = {
+            rel_type: RelationType.Reference,
+            event_id: this.infoEvent.getId(),
+        };
+        content["io.element.voice_broadcast_chunk"] = {
+            sequence: this.sequence++,
+        };
+
+        await this.client.sendMessage(this.infoEvent.getRoomId(), content);
+    }
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — stopRecorder
+```
+private async stopRecorder(): Promise<void> {
+        if (!this.recorder) {
+            return;
+        }
+
+        try {
+            const lastChunk = await this.recorder.stop();
+            if (lastChunk) {
+                await this.onChunkRecorded(lastChunk);
+            }
+        } catch (err) {
+            logger.warn("error stopping voice broadcast recorder", err);
+        }
+    }
+```
+
+### src/voice-broadcast/models/VoiceBroadcastPlayback.ts — VoiceBroadcastPlayback
+```
+export class VoiceBroadcastPlayback
+    extends TypedEventEmitter<VoiceBroadcastPlaybackEvent, EventMap>
+    implements IDestroyable, PlaybackInterface
+{
+    private state = VoiceBroadcastPlaybackState.Stopped;
+    private chunkEvents = new VoiceBroadcastChunkEvents();
+    private playbacks = new Map<string, Playback>();
+    private currentlyPlaying: MatrixEvent | null = null;
+    /** @var total duration of all chunks in milliseconds */
+    private duration = 0;
+    /** @var current playback position in milliseconds */
+    private position = 0;
+    public readonly liveData = new SimpleObservable<number[]>();
+    private liveness: VoiceBroadcastLiveness = "not-live";
+
+    // set via addInfoEvent() in constructor
+    private infoState!: VoiceBroadcastInfoState;
+    private lastInfoEvent!: MatrixEvent;
+
+    // set via setUpRelationsHelper() in constructor
+    private chunkRelationHelper!: RelationsHelper;
+    private infoRelationHelper!: RelationsHelper;
+
+    public constructor(
+        public readonly infoEvent: MatrixEvent,
+        private client: MatrixClient,
+        private recordings: VoiceBroadcastRecordingsStore,
+    ) {
+        super();
+        this.addInfoEvent(this.infoEvent);
+        this.infoEvent.on(MatrixEventEvent.BeforeRedaction, this.onBeforeRedaction);
+        this.setUpRelationsHelper();
+    }
+
+    private async setUpRelationsHelper(): Promise<void> {
+        this.infoRelationHelper = new RelationsHelper(
+            this.infoEvent,
+            RelationType.Reference,
+            VoiceBroadcastInfoEventType,
+            this.client,
+        );
+        this.infoRelationHelper.getCurrent().forEach(this.addInfoEvent);
+
+        if (this.infoState !== VoiceBroadcastInfoState.Stopped) {
+            // Only required if not stopped. Stopped is the final state.
+            this.infoRelationHelper.on(RelationsHelperEvent.Add, this.addInfoEvent);
+
+            try {
+                await this.infoRelationHelper.emitFetchCurrent();
+            } catch (err) {
+                logger.warn("error fetching server side relation for voice broadcast info", err);
+                // fall back to local events
+                this.infoRelationHelper.emitCurrent();
+            }
+        }
+
+        this.chunkRelationHelper = new RelationsHelper(
+            this.infoEvent,
+            RelationType.Reference,
+            EventType.RoomMessage,
+            this.client,
+        );
+        this.chunkRelationHelper.on(RelationsHelperEvent.Add, this.addChunkEvent);
+
+        try {
+            // TODO Michael W: only fetch events if needed, blocked by PSF-1708
+            await this.chunkRelationHelper.emitFetchCurrent();
+        } catch (err) {
+            logger.warn("error fetching server side relation for voice broadcast chunks", err);
+            // fall back to local events
+            this.chunkRelationHelper.emitCurrent();
+        }
+    }
+
+    private addChunkEvent = async (event: MatrixEvent): Promise<boolean> => {
+        if (event.getContent()?.msgtype !== MsgType.Audio) {
+            // skip non-audio event
+            return false;
+        }
+
+        if (!event.getId() && !event.getTxnId()) {
+            // skip events without id and txn id
+            return false;
+        }
+
+        this.chunkEvents.addEvent(event);
+        this.setDuration(this.chunkEvents.getLength());
+
+        if (this.getState() === VoiceBroadcastPlaybackState.Buffering) {
+            await this.startOrPlayNext();
+        }
+
+        return true;
+    };
+
+    private startOrPlayNext = async (): Promise<void> => {
+        if (this.currentlyPlaying) {
+            return this.playNext();
+        }
+
+        return await this.start();
+    };
+
+    private addInfoEvent = (event: MatrixEvent): void => {
+        if (this.lastInfoEvent && this.lastInfoEvent.getTs() >= event.getTs()) {
+            // Only handle newer events
+            return;
+        }
+
+        const state = event.getContent()?.state;
+
+        if (!Object.values(VoiceBroadcastInfoState).includes(state)) {
+            // Do not handle unknown voice broadcast states
+            return;
+        }
+
+        this.lastInfoEvent = event;
+        this.setInfoState(state);
+    };
+
+    private onBeforeRedaction = () => {
+        if (this.getState() !== VoiceBroadcastPlaybackState.Stopped) {
+            this.stop();
+            // destroy cleans up everything
+            this.destroy();
+        }
+    };
+
+    private async loadPlayback(chunkEvent: MatrixEvent): Promise<void> {
+        const eventId = chunkEvent.getId();
+
+        if (!eventId) {
+            logger.warn("got voice broadcast chunk event without ID", this.infoEvent, chunkEvent);
+            return;
+        }
+
+        const helper = new MediaEventHelper(chunkEvent);
+        const blob = await helper.sourceBlob.value;
+        const buffer = await blob.arrayBuffer();
+        const playback = PlaybackManager.instance.createPlaybackInstance(buffer);
+        await playback.prepare();
+        playback.clockInfo.populatePlaceholdersFrom(chunkEvent);
+        this.playbacks.set(eventId, playback);
+        playback.on(UPDATE_EVENT, (state) => this.onPlaybackStateChange(chunkEvent, state));
+        playback.clockInfo.liveData.onUpdate(([position]) => {
+            this.onPlaybackPositionUpdate(chunkEvent, position);
+        });
+    }
+
+    private unloadPlayback(event: MatrixEvent): void {
+        const playback = this.playbacks.get(event.getId()!);
+        if (!playback) return;
+
+        playback.destroy();
+        this.playbacks.delete(event.getId()!);
+    }
+
+    private onPlaybackPositionUpdate = (event: MatrixEvent, position: number): void => {
+        if (event !== this.currentlyPlaying) return;
+
+        const newPosition = this.chunkEvents.getLengthTo(event) + position * 1000; // observable sends seconds
+
+        // do not jump backwards - this can happen when transiting from one to another chunk
+        if (newPosition < this.position) return;
+
+        this.setPosition(newPosition);
+    };
+
+    private setDuration(duration: number): void {
+        if (this.duration === duration) return;
+
+        this.duration = duration;
+        this.emitTimesChanged();
+        this.liveData.update([this.timeSeconds, this.durationSeconds]);
+    }
+
+    private setPosition(position: number): void {
+        if (this.position === position) return;
+
+        this.position = position;
+        this.emitTimesChanged();
+        this.liveData.update([this.timeSeconds, this.durationSeconds]);
+    }
+
+    private emitTimesChanged(): void {
+        this.emit(VoiceBroadcastPlaybackEvent.TimesChanged, {
+            duration: this.durationSeconds,
+            position: this.timeSeconds,
+            timeLeft: this.timeLeftSeconds,
+        });
+    }
+
+    private onPlaybackStateChange = async (event: MatrixEvent, newState: PlaybackState): Promise<void> => {
+        if (event !== this.currentlyPlaying) return;
+        if (newState !== PlaybackState.Stopped) return;
+
+        await this.playNext();
+        this.unloadPlayback(event);
+    };
+
+    private async playNext(): Promise<void> {
+        if (!this.currentlyPlaying) return;
+
+        const next = this.chunkEvents.getNext(this.currentlyPlaying);
+
+        if (next) {
+            return this.playEvent(next);
+        }
+
+        if (
+            this.getInfoState() === VoiceBroadcastInfoState.Stopped &&
+            this.chunkEvents.getSequenceForEvent(this.currentlyPlaying) === this.lastChunkSequence
+        ) {
+            this.stop();
+        } else {
+            // No more chunks available, although the broadcast is not finished → enter buffering state.
+            this.setState(VoiceBroadcastPlaybackState.Buffering);
+        }
+    }
+
+    /**
+     * @returns {number} The last chunk sequence from the latest info event.
+     *                   Falls back to the length of received chunks if the info event does not provide the number.
+     */
+    private get lastChunkSequence(): number {
+        return (
+            this.lastInfoEvent.getContent<VoiceBroadcastInfoEventContent>()?.last_chunk_sequence ||
+            this.chunkEvents.getNumberOfEvents()
+        );
+    }
+
+    private async playEvent(event: MatrixEvent): Promise<void> {
+        this.setState(VoiceBroadcastPlaybackState.Playing);
+        this.currentlyPlaying = event;
+        const playback = await this.getOrLoadPlaybackForEvent(event);
+        playback?.play();
+    }
+
+    private async getOrLoadPlaybackForEvent(event: MatrixEvent): Promise<Playback | undefined> {
+        const eventId = event.getId();
+
+        if (!eventId) {
+            logger.warn("event without id occurred");
+            return;
+        }
+
+        if (!this.playbacks.has(eventId)) {
+            await this.loadPlayback(event);
+        }
+
+        const playback = this.playbacks.get(eventId);
+
+        if (!playback) {
+            // logging error, because this should not happen
+            logger.warn("unable to find playback for event", event);
+        }
+
+        // try to load the playback for the next event for a smooth(er) playback
+        const nextEvent = this.chunkEvents.getNext(event);
+        if (nextEvent) this.loadPlayback(nextEvent);
+
+        return playback;
+    }
+
+    private getCurrentPlayback(): Playback | undefined {
+        if (!this.currentlyPlaying) return;
+        return this.playbacks.get(this.currentlyPlaying.getId()!);
+    }
+
+    public getLiveness(): VoiceBroadcastLiveness {
+        return this.liveness;
+    }
+
+    private setLiveness(liveness: VoiceBroadcastLiveness): void {
+        if (this.liveness === liveness) return;
+
+        this.liveness = liveness;
+        this.emit(VoiceBroadcastPlaybackEvent.LivenessChanged, liveness);
+    }
+
+    public get currentState(): PlaybackState {
+        return PlaybackState.Playing;
+    }
+
+    public get timeSeconds(): number {
+        return this.position / 1000;
+    }
+
+    public get durationSeconds(): number {
+        return this.duration / 1000;
+    }
+
+    public get timeLeftSeconds(): number {
+        return Math.round(this.durationSeconds) - this.timeSeconds;
+    }
+
+    public async skipTo(timeSeconds: number): Promise<void> {
+        const time = timeSeconds * 1000;
+        const event = this.chunkEvents.findByTime(time);
+
+        if (!event) {
+            logger.warn("voice broadcast chunk event to skip to not found");
+            return;
+        }
+
+        const currentPlayback = this.getCurrentPlayback();
+        const skipToPlayback = await this.getOrLoadPlaybackForEvent(event);
+
+        if (!skipToPlayback) {
+            logger.warn("voice broadcast chunk to skip to not found", event);
+            return;
+        }
+
+        this.currentlyPlaying = event;
+
+        if (currentPlayback && currentPlayback !== skipToPlayback) {
+            currentPlayback.off(UPDATE_EVENT, this.onPlaybackStateChange);
+            await currentPlayback.stop();
+            currentPlayback.on(UPDATE_EVENT, this.onPlaybackStateChange);
+        }
+
+        const offsetInChunk = time - this.chunkEvents.getLengthTo(event);
+        await skipToPlayback.skipTo(offsetInChunk / 1000);
+
+        if (this.state === VoiceBroadcastPlaybackState.Playing && !skipToPlayback.isPlaying) {
+            await skipToPlayback.play();
+        }
+
+        this.setPosition(time);
+    }
+
+    public async start(): Promise<void> {
+        if (this.state === VoiceBroadcastPlaybackState.Playing) return;
+
+        const currentRecording = this.recordings.getCurrent();
+
+        if (currentRecording && currentRecording.getState() !== VoiceBroadcastInfoState.Stopped) {
+            const shouldStopRecording = await showConfirmListenBroadcastStopCurrentDialog();
+
+            if (!shouldStopRecording) {
+                // keep recording
+                return;
+            }
+
+            await this.recordings.getCurrent()?.stop();
+        }
+
+        const chunkEvents = this.chunkEvents.getEvents();
+
+        const toPlay =
+            this.getInfoState() === VoiceBroadcastInfoState.Stopped
+                ? chunkEvents[0] // start at the beginning for an ended voice broadcast
+                : chunkEvents[chunkEvents.length - 1]; // start at the current chunk for an ongoing voice broadcast
+
+        if (toPlay) {
+            return this.playEvent(toPlay);
+        }
+
+        this.setState(VoiceBroadcastPlaybackState.Buffering);
+    }
+
+    public stop(): void {
+        this.setState(VoiceBroadcastPlaybackState.Stopped);
+        this.getCurrentPlayback()?.stop();
+        this.currentlyPlaying = null;
+        this.setPosition(0);
+    }
+
+    public pause(): void {
+        // stopped voice broadcasts cannot be paused
+        if (this.getState() === VoiceBroadcastPlaybackState.Stopped) return;
+
+        this.setState(VoiceBroadcastPlaybackState.Paused);
+        this.getCurrentPlayback()?.pause();
+    }
+
+    public resume(): void {
+        if (!this.currentlyPlaying) {
+            // no playback to resume, start from the beginning
+            this.start();
+            return;
+        }
+
+        this.setState(VoiceBroadcastPlaybackState.Playing);
+        this.getCurrentPlayback()?.play();
+    }
+
+    /**
+     * Toggles the playback:
+     * stopped → playing
+     * playing → paused
+     * paused → playing
+     */
+    public async toggle() {
+        if (this.state === VoiceBroadcastPlaybackState.Stopped) {
+            await this.start();
+            return;
+        }
+
+        if (this.state === VoiceBroadcastPlaybackState.Paused) {
+            this.resume();
+            return;
+        }
+
+        this.pause();
+    }
+
+    public getState(): VoiceBroadcastPlaybackState {
+        return this.state;
+    }
+
+    private setState(state: VoiceBroadcastPlaybackState): void {
+        if (this.state === state) {
+            return;
+        }
+
+        this.state = state;
+        this.emit(VoiceBroadcastPlaybackEvent.StateChanged, state, this);
+    }
+
+    public getInfoState(): VoiceBroadcastInfoState {
+        return this.infoState;
+    }
+
+    private setInfoState(state: VoiceBroadcastInfoState): void {
+        if (this.infoState === state) {
+            return;
+        }
+
+        this.infoState = state;
+        this.emit(VoiceBroadcastPlaybackEvent.InfoStateChanged, state);
+        this.setLiveness(determineVoiceBroadcastLiveness(this.infoState));
+    }
+
+    public destroy(): void {
+        this.chunkRelationHelper.destroy();
+        this.infoRelationHelper.destroy();
+        this.removeAllListeners();
+
+        this.chunkEvents = new VoiceBroadcastChunkEvents();
+        this.playbacks.forEach((p) => p.destroy());
+        this.playbacks = new Map<string, Playback>();
+    }
+}
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — stop
+```
+public async stop(): Promise<void> {
+        if (this.state === VoiceBroadcastInfoState.Stopped) return;
+
+        this.setState(VoiceBroadcastInfoState.Stopped);
+        await this.stopRecorder();
+        await this.sendInfoStateEvent(VoiceBroadcastInfoState.Stopped);
+    }
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — resume
+```
+public async resume(): Promise<void> {
+        if (this.state !== VoiceBroadcastInfoState.Paused) return;
+
+        this.setState(VoiceBroadcastInfoState.Resumed);
+        await this.getRecorder().start();
+        await this.sendInfoStateEvent(VoiceBroadcastInfoState.Resumed);
+    }
+```
+
+### src/voice-broadcast/audio/VoiceBroadcastRecorder.ts — VoiceBroadcastRecorder
+```
+/**
+ * This class provides the function to seamlessly record fixed length chunks.
+ * Subscribe with on(VoiceBroadcastRecordingEvents.ChunkRecorded, (payload: ChunkRecordedPayload) => {})
+ * to retrieve chunks while recording.
+ */
+export class VoiceBroadcastRecorder
+    extends TypedEventEmitter<VoiceBroadcastRecorderEvent, EventMap>
+    implements IDestroyable
+{
+    private headers = new Uint8Array(0);
+    private chunkBuffer = new Uint8Array(0);
+    // position of the previous chunk in seconds
+    private previousChunkEndTimePosition = 0;
+    private pagesFromRecorderCount = 0;
+    // current chunk length in seconds
+    private currentChunkLength = 0;
+
+    public constructor(private voiceRecording: VoiceRecording, public readonly targetChunkLength: number) {
+        super();
+        this.voiceRecording.onDataAvailable = this.onDataAvailable;
+    }
+
+    public async start(): Promise<void> {
+        await this.voiceRecording.start();
+        this.voiceRecording.liveData.onUpdate((data: IRecordingUpdate) => {
+            this.setCurrentChunkLength(data.timeSeconds - this.previousChunkEndTimePosition);
+        });
+        return;
+    }
+
+    /**
+     * Stops the recording and returns the remaining chunk (if any).
+     */
+    public async stop(): Promise<Optional<ChunkRecordedPayload>> {
+        await this.voiceRecording.stop();
+        // forget about that call, so that we can stop it again later
+        Singleflight.forgetAllFor(this.voiceRecording);
+        const chunk = this.extractChunk();
+        this.currentChunkLength = 0;
+        this.previousChunkEndTimePosition = 0;
+        this.headers = new Uint8Array(0);
+        return chunk;
+    }
+
+    public get contentType(): string {
+        return this.voiceRecording.contentType;
+    }
+
+    private setCurrentChunkLength(currentChunkLength: number): void {
+        if (this.currentChunkLength === currentChunkLength) return;
+
+        this.currentChunkLength = currentChunkLength;
+        this.emit(VoiceBroadcastRecorderEvent.CurrentChunkLengthUpdated, currentChunkLength);
+    }
+
+    public getCurrentChunkLength(): number {
+        return this.currentChunkLength;
+    }
+
+    private onDataAvailable = (data: ArrayBuffer): void => {
+        const dataArray = new Uint8Array(data);
+        this.pagesFromRecorderCount++;
+
+        if (this.pagesFromRecorderCount <= 2) {
+            // first two pages contain the headers
+            this.headers = concat(this.headers, dataArray);
+            return;
+        }
+
+        this.setCurrentChunkLength(this.voiceRecording.recorderSeconds - this.previousChunkEndTimePosition);
+        this.handleData(dataArray);
+    };
+
+    private handleData(data: Uint8Array): void {
+        this.chunkBuffer = concat(this.chunkBuffer, data);
+        this.emitChunkIfTargetLengthReached();
+    }
+
+    private emitChunkIfTargetLengthReached(): void {
+        if (this.getCurrentChunkLength() >= this.targetChunkLength) {
+            this.emitAndResetChunk();
+        }
+    }
+
+    /**
+     * Extracts the current chunk and resets the buffer.
+     */
+    private extractChunk(): Optional<ChunkRecordedPayload> {
+        if (this.chunkBuffer.length === 0) {
+            return null;
+        }
+
+        const currentRecorderTime = this.voiceRecording.recorderSeconds;
+        const payload: ChunkRecordedPayload = {
+            buffer: concat(this.headers, this.chunkBuffer),
+            length: this.getCurrentChunkLength(),
+        };
+        this.chunkBuffer = new Uint8Array(0);
+        this.setCurrentChunkLength(0);
+        this.previousChunkEndTimePosition = currentRecorderTime;
+        return payload;
+    }
+
+    private emitAndResetChunk(): void {
+        if (this.chunkBuffer.length === 0) {
+            return;
+        }
+
+        this.emit(VoiceBroadcastRecorderEvent.ChunkRecorded, this.extractChunk());
+    }
+
+    public destroy(): void {
+        this.removeAllListeners();
+        this.voiceRecording.destroy();
+    }
+}
+```
+
+### src/voice-broadcast/types.ts — VoiceBroadcastInfoEventContent
+```
+export interface VoiceBroadcastInfoEventContent {
+    device_id: string;
+    state: VoiceBroadcastInfoState;
+    chunk_length?: number;
+    last_chunk_sequence?: number;
+    ["m.relates_to"]?: {
+        rel_type: RelationType;
+        event_id: string;
+    };
+}
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — onChunkRecorded
+```
+private onChunkRecorded = async (chunk: ChunkRecordedPayload): Promise<void> => {
+        const { url, file } = await this.uploadFile(chunk);
+        await this.sendVoiceMessage(chunk, url, file);
+    }
+```
+
+### src/voice-broadcast/utils/VoiceBroadcastChunkEvents.ts — VoiceBroadcastChunkEvents
+```
+/**
+ * Voice broadcast chunk collection.
+ * Orders chunks by sequence (if available) or timestamp.
+ */
+export class VoiceBroadcastChunkEvents {
+    private events: MatrixEvent[] = [];
+
+    public getEvents(): MatrixEvent[] {
+        return [...this.events];
+    }
+
+    public getNext(event: MatrixEvent): MatrixEvent | undefined {
+        return this.events[this.events.indexOf(event) + 1];
+    }
+
+    public addEvent(event: MatrixEvent): void {
+        if (this.addOrReplaceEvent(event)) {
+            this.sort();
+        }
+    }
+
+    public addEvents(events: MatrixEvent[]): void {
+        const atLeastOneNew = events.reduce((newSoFar: boolean, event: MatrixEvent): boolean => {
+            return this.addOrReplaceEvent(event) || newSoFar;
+        }, false);
+
+        if (atLeastOneNew) {
+            this.sort();
+        }
+    }
+
+    public includes(event: MatrixEvent): boolean {
+        return !!this.events.find((e) => this.equalByTxnIdOrId(event, e));
+    }
+
+    /**
+     * @returns {number} Length in milliseconds
+     */
+    public getLength(): number {
+        return this.events.reduce((length: number, event: MatrixEvent) => {
+            return length + this.calculateChunkLength(event);
+        }, 0);
+    }
+
+    public getLengthSeconds(): number {
+        return this.getLength() / 1000;
+    }
+
+    /**
+     * Returns the accumulated length to (excl.) a chunk event.
+     */
+    public getLengthTo(event: MatrixEvent): number {
+        let length = 0;
+
+        for (let i = 0; i < this.events.indexOf(event); i++) {
+            length += this.calculateChunkLength(this.events[i]);
+        }
+
+        return length;
+    }
+
+    public findByTime(time: number): MatrixEvent | null {
+        let lengthSoFar = 0;
+
+        for (let i = 0; i < this.events.length; i++) {
+            lengthSoFar += this.calculateChunkLength(this.events[i]);
+
+            if (lengthSoFar >= time) {
+                return this.events[i];
+            }
+        }
+
+        return null;
+    }
+
+    public isLast(event: MatrixEvent): boolean {
+        return this.events.indexOf(event) >= this.events.length - 1;
+    }
+
+    public getSequenceForEvent(event: MatrixEvent): number | null {
+        const sequence = parseInt(event.getContent()?.[VoiceBroadcastChunkEventType]?.sequence, 10);
+        if (!isNaN(sequence)) return sequence;
+
+        if (this.events.includes(event)) return this.events.indexOf(event) + 1;
+
+        return null;
+    }
+
+    public getNumberOfEvents(): number {
+        return this.events.length;
+    }
+
+    private calculateChunkLength(event: MatrixEvent): number {
+        return event.getContent()?.["org.matrix.msc1767.audio"]?.duration || event.getContent()?.info?.duration || 0;
+    }
+
+    private addOrReplaceEvent = (event: MatrixEvent): boolean => {
+        this.events = this.events.filter((e) => !this.equalByTxnIdOrId(event, e));
+        this.events.push(event);
+        return true;
+    };
+
+    private equalByTxnIdOrId(eventA: MatrixEvent, eventB: MatrixEvent): boolean {
+        return (
+            (eventA.getTxnId() && eventB.getTxnId() && eventA.getTxnId() === eventB.getTxnId()) ||
+            eventA.getId() === eventB.getId()
+        );
+    }
+
+    /**
+     * Sort by sequence, if available for all events.
+     * Else fall back to timestamp.
+     */
+    private sort(): void {
+        const compareFn = this.allHaveSequence() ? this.compareBySequence : this.compareByTimestamp;
+        this.events.sort(compareFn);
+    }
+
+    private compareBySequence = (a: MatrixEvent, b: MatrixEvent): number => {
+        const aSequence = a.getContent()?.[VoiceBroadcastChunkEventType]?.sequence || 0;
+        const bSequence = b.getContent()?.[VoiceBroadcastChunkEventType]?.sequence || 0;
+        return aSequence - bSequence;
+    };
+
+    private compareByTimestamp = (a: MatrixEvent, b: MatrixEvent): number => {
+        return a.getTs() - b.getTs();
+    };
+
+    private allHaveSequence(): boolean {
+        return !this.events.some((event: MatrixEvent) => {
+            const sequence = event.getContent()?.[VoiceBroadcastChunkEventType]?.sequence;
+            return parseInt(sequence, 10) !== sequence;
+        });
+    }
+}
+```
+
+### test/voice-broadcast/models/VoiceBroadcastRecording-test.ts — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import { mocked } from "jest-mock";
+import {
+    EventTimelineSet,
+    EventType,
+    MatrixClient,
+    MatrixEvent,
+    MatrixEventEvent,
+    MsgType,
+    RelationType,
+    Room,
+} from "matrix-js-sdk/src/matrix";
+import { Relations } from "matrix-js-sdk/src/models/relations";
+
+import { uploadFile } from "../../../src/ContentMessages";
+import { IEncryptedFile } from "../../../src/customisations/models/IMediaEventContent";
+import { createVoiceMessageContent } from "../../../src/utils/createVoiceMessageContent";
+import {
+    createVoiceBroadcastRecorder,
+    getChunkLength,
+    getMaxBroadcastLength,
+    VoiceBroadcastInfoEventContent,
+    VoiceBroadcastInfoEventType,
+    VoiceBroadcastInfoState,
+    VoiceBroadcastRecorder,
+    VoiceBroadcastRecorderEvent,
+    VoiceBroadcastRecording,
+    VoiceBroadcastRecordingEvent,
+} from "../../../src/voice-broadcast";
+import { mkEvent, mkStubRoom, stubClient } from "../../test-utils";
+import dis from "../../../src/dispatcher/dispatcher";
+import { VoiceRecording } from "../../../src/audio/VoiceRecording";
+
+jest.mock("../../../src/voice-broadcast/audio/VoiceBroadcastRecorder", () => ({
+    ...(jest.requireActual("../../../src/voice-broadcast/audio/VoiceBroadcastRecorder") as object),
+    createVoiceBroadcastRecorder: jest.fn(),
+}));
+
+// mock VoiceRecording because it contains all the audio APIs
+jest.mock("../../../src/audio/VoiceRecording", () => ({
+    VoiceRecording: jest.fn().mockReturnValue({
+        disableMaxLength: jest.fn(),
+        liveData: {
+            onUpdate: jest.fn(),
+        },
+        off: jest.fn(),
+        on: jest.fn(),
+        start: jest.fn(),
+        stop: jest.fn(),
+        destroy: jest.fn(),
+        contentType: "audio/ogg",
+    }),
+}));
+
+jest.mock("../../../src/ContentMessages", () => ({
+    uploadFile: jest.fn(),
+}));
+
+jest.mock("../../../src/utils/createVoiceMessageContent", () => ({
+    createVoiceMessageContent: jest.fn(),
+}));
+
+describe("VoiceBroadcastRecording", () => {
+    const roomId = "!room:example.com";
+    const uploadedUrl = "mxc://example.com/vb";
+    const uploadedFile = { file: true } as unknown as IEncryptedFile;
+    const maxLength = getMaxBroadcastLength();
+    let room: Room;
+    let client: MatrixClient;
+    let infoEvent: MatrixEvent;
+    let voiceBroadcastRecording: VoiceBroadcastRecording;
+    let onStateChanged: (state: VoiceBroadcastInfoState) => void;
+    let voiceBroadcastRecorder: VoiceBroadcastRecorder;
+
+    const mkVoiceBroadcastInfoEvent = (content: VoiceBroadcastInfoEventContent) => {
+        return mkEvent({
+            event: true,
+            type: VoiceBroadcastInfoEventType,
+            user: client.getUserId(),
+            room: roomId,
+            content,
+        });
+    };
+
+    const setUpVoiceBroadcastRecording = () => {
+        voiceBroadcastRecording = new VoiceBroadcastRecording(infoEvent, client);
+        voiceBroadcastRecording.on(VoiceBroadcastRecordingEvent.StateChanged, onStateChanged);
+        jest.spyOn(voiceBroadcastRecording, "destroy");
+        jest.spyOn(voiceBroadcastRecording, "emit");
+        jest.spyOn(voiceBroadcastRecording, "removeAllListeners");
+    };
+
+    const itShouldBeInState = (state: VoiceBroadcastInfoState) => {
+        it(`should be in state stopped ${state}`, () => {
+            expect(voiceBroadcastRecording.getState()).toBe(state);
+        });
+    };
+
+    const itShouldSendAnInfoEvent = (state: VoiceBroadcastInfoState, lastChunkSequence: number) => {
+        it(`should send a ${state} info event`, () => {
+            expect(client.sendStateEvent).toHaveBeenCalledWith(
+                roomId,
+                VoiceBroadcastInfoEventType,
+                {
+                    device_id: client.getDeviceId(),
+                    state,
+                    last_chunk_sequence: lastChunkSequence,
+                    ["m.relates_to"]: {
+                        rel_type: RelationType.Reference,
+                        event_id: infoEvent.getId(),
+                    },
+                } as VoiceBroadcastInfoEventContent,
+                client.getUserId(),
+            );
+        });
+    };
+
+    const itShouldSendAVoiceMessage = (data: number[], size: number, duration: number, sequence: number) => {
+        // events contain milliseconds
+        duration *= 1000;
+
+        it("should send a voice message", () => {
+            expect(uploadFile).toHaveBeenCalledWith(
+                client,
+                roomId,
+                new Blob([new Uint8Array(data)], { type: voiceBroadcastRecorder.contentType }),
+            );
+
+            expect(mocked(client.sendMessage)).toHaveBeenCalledWith(roomId, {
+                body: "Voice message",
+                file: {
+                    file: true,
+                },
+                info: {
+                    duration,
+                    mimetype: "audio/ogg",
+                    size,
+                },
+                ["m.relates_to"]: {
+                    event_id: infoEvent.getId(),
+                    rel_type: "m.reference",
+                },
+                msgtype: "m.audio",
+                ["org.matrix.msc1767.audio"]: {
+                    duration,
+                    waveform: undefined,
+                },
+                ["org.matrix.msc1767.file"]: {
+                    file: {
+                        file: true,
+                    },
+                    mimetype: "audio/ogg",
+                    name: "Voice message.ogg",
+                    size,
+                    url: "mxc://example.com/vb",
+                },
+                ["org.matrix.msc1767.text"]: "Voice message",
+                ["org.matrix.msc3245.voice"]: {},
+                url: "mxc://example.com/vb",
+                ["io.element.voice_broadcast_chunk"]: {
+                    sequence,
+                },
+            });
+        });
+    };
+
+    beforeEach(() => {
+        client = stubClient();
+        room = mkStubRoom(roomId, "Test Room", client);
+        mocked(client.getRoom).mockImplementation((getRoomId: string) => {
+            if (getRoomId === roomId) {
+                return room;
+            }
+        });
+        onStateChanged = jest.fn();
+        voiceBroadcastRecorder = new VoiceBroadcastRecorder(new VoiceRecording(), getChunkLength());
+        jest.spyOn(voiceBroadcastRecorder, "start");
+        jest.spyOn(voiceBroadcastRecorder, "stop");
+        jest.spyOn(voiceBroadcastRecorder, "destroy");
+        mocked(createVoiceBroadcastRecorder).mockReturnValue(voiceBroadcastRecorder);
+
+        mocked(uploadFile).mockResolvedValue({
+            url: uploadedUrl,
+            file: uploadedFile,
+        });
+
+        mocked(createVoiceMessageContent).mockImplementation(
+            (
+                mxc: string,
+                mimetype: string,
+                duration: number,
+                size: number,
+                file?: IEncryptedFile,
+                waveform?: number[],
+            ) => {
+                return {
+                    body: "Voice message",
+                    msgtype: MsgType.Audio,
+                    url: mxc,
+                    file,
+                    info: {
+                        duration,
+                        mimetype,
+                        size,
+                    },
+                    ["org.matrix.msc1767.text"]: "Voice message",
+                    ["org.matrix.msc1767.file"]: {
+                        url: mxc,
+                        file,
+                        name: "Voice message.ogg",
+                        mimetype,
+                        size,
+                    },
+                    ["org.matrix.msc1767.audio"]: {
+                        duration,
+                        // https://github.com/matrix-org/matrix-doc/pull/3246
+                        waveform,
+                    },
+                    ["org.matrix.msc3245.voice"]: {}, // No content, this is a rendering hint
+                };
+            },
+        );
+    });
+
+    afterEach(() => {
+        voiceBroadcastRecording.off(VoiceBroadcastRecordingEvent.StateChanged, onStateChanged);
+    });
+
+    describe("when created for a Voice Broadcast Info without relations", () => {
+        beforeEach(() => {
+            infoEvent = mkVoiceBroadcastInfoEvent({
+                device_id: client.getDeviceId(),
+                state: VoiceBroadcastInfoState.Started,
+            });
+            setUpVoiceBroadcastRecording();
+        });
+
+        it("should be in Started state", () => {
+            expect(voiceBroadcastRecording.getState()).toBe(VoiceBroadcastInfoState.Started);
+        });
+
+        describe("and calling stop()", () => {
+            beforeEach(() => {
+                voiceBroadcastRecording.stop();
+            });
+
+            itShouldSendAnInfoEvent(VoiceBroadcastInfoState.Stopped, 1);
+            itShouldBeInState(VoiceBroadcastInfoState.Stopped);
+
+            it("should emit a stopped state changed event", () => {
+                expect(onStateChanged).toHaveBeenCalledWith(VoiceBroadcastInfoState.Stopped);
+            });
+        });
+
+        describe("and calling start", () => {
+            beforeEach(async () => {
+                await voiceBroadcastRecording.start();
+            });
+
+            it("should start the recorder", () => {
+                expect(voiceBroadcastRecorder.start).toHaveBeenCalled();
+            });
+
+            describe("and the info event is redacted", () => {
+                beforeEach(() => {
+                    infoEvent.emit(MatrixEventEvent.BeforeRedaction, null, null);
+                });
+
+                itShouldBeInState(VoiceBroadcastInfoState.Stopped);
+
+                it("should destroy the recording", () => {
+                    expect(voiceBroadcastRecording.destroy).toHaveBeenCalled();
+                });
+            });
+
+            describe("and receiving a call action", () => {
+                beforeEach(() => {
+                    dis.dispatch(
+                        {
+                            action: "call_state",
+                        },
+                        true,
+                    );
+                });
+
+                itShouldBeInState(VoiceBroadcastInfoState.Paused);
+            });
+
+            describe("and a chunk time update occurs", () => {
+                beforeEach(() => {
+                    voiceBroadcastRecorder.emit(VoiceBroadcastRecorderEvent.CurrentChunkLengthUpdated, 10);
+                });
+
+                it("should update time left", () => {
+                    expect(voiceBroadcastRecording.getTimeLeft()).toBe(maxLength - 10);
+                    expect(voiceBroadcastRecording.emit).toHaveBeenCalledWith(
+                        VoiceBroadcastRecordingEvent.TimeLeftChanged,
+                        maxLength - 10,
+                    );
+                });
+
+                describe("and a chunk time update occurs, that would increase time left", () => {
+                    beforeEach(() => {
+                        mocked(voiceBroadcastRecording.emit).mockClear();
+                        voiceBroadcastRecorder.emit(VoiceBroadcastRecorderEvent.CurrentChunkLengthUpdated, 5);
+                    });
+
+                    it("should not change time left", () => {
+                        expect(voiceBroadcastRecording.getTimeLeft()).toBe(maxLength - 10);
+                        expect(voiceBroadcastRecording.emit).not.toHaveBeenCalled();
+                    });
+                });
+            });
+
+            describe("and a chunk has been recorded", () => {
+                beforeEach(async () => {
+                    voiceBroadcastRecorder.emit(VoiceBroadcastRecorderEvent.ChunkRecorded, {
+                        buffer: new Uint8Array([1, 2, 3]),
+                        length: 23,
+                    });
+                });
+
+                itShouldSendAVoiceMessage([1, 2, 3], 3, 23, 1);
+
+                describe("and another chunk has been recorded, that exceeds the max time", () => {
+                    beforeEach(() => {
+                        mocked(voiceBroadcastRecorder.stop).mockResolvedValue({
+                            buffer: new Uint8Array([23, 24, 25]),
+                            length: getMaxBroadcastLength(),
+                        });
+                        voiceBroadcastRecorder.emit(
+                            VoiceBroadcastRecorderEvent.CurrentChunkLengthUpdated,
+                            getMaxBroadcastLength(),
+                        );
+                    });
+
+                    itShouldBeInState(VoiceBroadcastInfoState.Stopped);
+                    itShouldSendAVoiceMessage([23, 24, 25], 3, getMaxBroadcastLength(), 2);
+                });
+            });
+
+            describe("and calling stop", () => {
+                beforeEach(async () => {
+                    mocked(voiceBroadcastRecorder.stop).mockResolvedValue({
+                        buffer: new Uint8Array([4, 5, 6]),
+                        length: 42,
+                    });
+                    await voiceBroadcastRecording.stop();
+                });
+
+                itShouldSendAVoiceMessage([4, 5, 6], 3, 42, 1);
+            });
+
+            describe.each([
+                ["pause", async () => voiceBroadcastRecording.pause()],
+                ["toggle", async () => voiceBroadcastRecording.toggle()],
+            ])("and calling %s", (_case: string, action: Function) => {
+                beforeEach(async () => {
+                    await action();
+                });
+
+                itShouldBeInState(VoiceBroadcastInfoState.Paused);
+                itShouldSendAnInfoEvent(VoiceBroadcastInfoState.Paused, 1);
+
+                it("should stop the recorder", () => {
+                    expect(mocked(voiceBroadcastRecorder.stop)).toHaveBeenCalled();
+                });
+
+                it("should emit a paused state changed event", () => {
+                    expect(onStateChanged).toHaveBeenCalledWith(VoiceBroadcastInfoState.Paused);
+                });
+            });
+
+            describe("and calling destroy", () => {
+                beforeEach(() => {
+                    voiceBroadcastRecording.destroy();
+                });
+
+                it("should stop the recorder and remove all listeners", () => {
+                    expect(mocked(voiceBroadcastRecorder.stop)).toHaveBeenCalled();
+                    expect(mocked(voiceBroadcastRecorder.destroy)).toHaveBeenCalled();
+                    expect(mocked(voiceBroadcastRecording.removeAllListeners)).toHaveBeenCalled();
+                });
+            });
+        });
+
+        describe("and it is in paused state", () => {
+            beforeEach(async () => {
+                await voiceBroadcastRecording.pause();
+            });
+
+            describe.each([
+                ["resume", async () => voiceBroadcastRecording.resume()],
+                ["toggle", async () => voiceBroadcastRecording.toggle()],
+            ])("and calling %s", (_case: string, action: Function) => {
+                beforeEach(async () => {
+                    await action();
+                });
+
+                itShouldBeInState(VoiceBroadcastInfoState.Resumed);
+                itShouldSendAnInfoEvent(VoiceBroadcastInfoState.Resumed, 1);
+
+                it("should start the recorder", () => {
+                    expect(mocked(voiceBroadcastRecorder.start)).toHaveBeenCalled();
+                });
+
+                it(`should emit a ${VoiceBroadcastInfoState.Resumed} state changed event`, () => {
+                    expect(onStateChanged).toHaveBeenCalledWith(VoiceBroadcastInfoState.Resumed);
+                });
+            });
+        });
+    });
+
+    describe("when created for a Voice Broadcast Info with a Stopped relation", () => {
+        beforeEach(() => {
+            infoEvent = mkVoiceBroadcastInfoEvent({
+                device_id: client.getDeviceId(),
+                state: VoiceBroadcastInfoState.Started,
+                chunk_length: 120,
+            });
+
+            const relationsContainer = {
+                getRelations: jest.fn(),
+            } as unknown as Relations;
+            mocked(relationsContainer.getRelations).mockReturnValue([
+                mkVoiceBroadcastInfoEvent({
+                    device_id: client.getDeviceId(),
+                    state: VoiceBroadcastInfoState.Stopped,
+                    ["m.relates_to"]: {
+                        rel_type: RelationType.Reference,
+                        event_id: infoEvent.getId(),
+                    },
+                }),
+            ]);
+
+            const timelineSet = {
+                relations: {
+                    getChildEventsForEvent: jest
+                        .fn()
+                        .mockImplementation(
+                            (eventId: string, relationType: RelationType | string, eventType: EventType | string) => {
+                                if (
+                                    eventId === infoEvent.getId() &&
+                                    relationType === RelationType.Reference &&
+                                    eventType === VoiceBroadcastInfoEventType
+                                ) {
+                                    return relationsContainer;
+                                }
+                            },
+                        ),
+                },
+            } as unknown as EventTimelineSet;
+            mocked(room.getUnfilteredTimelineSet).mockReturnValue(timelineSet);
+
+            setUpVoiceBroadcastRecording();
+        });
+
+        it("should be in Stopped state", () => {
+            expect(voiceBroadcastRecording.getState()).toBe(VoiceBroadcastInfoState.Stopped);
+        });
+    });
+});
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — constructor
+```
+public constructor(
+        public readonly infoEvent: MatrixEvent,
+        private client: MatrixClient,
+        initialState?: VoiceBroadcastInfoState,
+    ) {
+        super();
+        this.maxLength = getMaxBroadcastLength();
+        this.timeLeft = this.maxLength;
+
+        if (initialState) {
+            this.state = initialState;
+        } else {
+            this.setInitialStateFromInfoEvent();
+        }
+
+        // TODO Michael W: listen for state updates
+
+        this.infoEvent.on(MatrixEventEvent.BeforeRedaction, this.onBeforeRedaction);
+        this.dispatcherRef = dis.register(this.onAction);
+        this.chunkRelationHelper = this.initialiseChunkEventRelation();
+    }
+```
+
+### test/voice-broadcast/utils/test-utils.ts — mkVoiceBroadcastInfoStateEvent
+```
+export const mkVoiceBroadcastInfoStateEvent = (
+    roomId: Optional<string>,
+    state: Optional<VoiceBroadcastInfoState>,
+    senderId: Optional<string>,
+    senderDeviceId: Optional<string>,
+    startedInfoEvent?: MatrixEvent,
+    lastChunkSequence?: number,
+): MatrixEvent => {
+    const relationContent = {};
+
+    if (startedInfoEvent) {
+        relationContent["m.relates_to"] = {
+            event_id: startedInfoEvent.getId(),
+            rel_type: "m.reference",
+        };
+    }
+
+    const lastChunkSequenceContent = lastChunkSequence ? { last_chunk_sequence: lastChunkSequence } : {};
+
+    return mkEvent({
+        event: true,
+        // @ts-ignore allow everything here for edge test cases
+        room: roomId,
+        // @ts-ignore allow everything here for edge test cases
+        user: senderId,
+        type: VoiceBroadcastInfoEventType,
+        // @ts-ignore allow everything here for edge test cases
+        skey: senderId,
+        content: {
+            state,
+            device_id: senderDeviceId,
+            ...relationContent,
+            ...lastChunkSequenceContent,
+        },
+        ts: timestamp++,
+    });
+};
+```
+
+### test/voice-broadcast/utils/startNewVoiceBroadcastRecording-test.ts — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import { mocked } from "jest-mock";
+import { EventType, ISendEventResponse, MatrixClient, MatrixEvent, Room } from "matrix-js-sdk/src/matrix";
+
+import Modal from "../../../src/Modal";
+import {
+    startNewVoiceBroadcastRecording,
+    VoiceBroadcastInfoEventType,
+    VoiceBroadcastInfoState,
+    VoiceBroadcastRecordingsStore,
+    VoiceBroadcastRecording,
+    VoiceBroadcastPlaybacksStore,
+    VoiceBroadcastPlayback,
+} from "../../../src/voice-broadcast";
+import { mkEvent, stubClient } from "../../test-utils";
+import { mkVoiceBroadcastInfoStateEvent } from "./test-utils";
+
+jest.mock("../../../src/voice-broadcast/models/VoiceBroadcastRecording", () => ({
+    VoiceBroadcastRecording: jest.fn(),
+}));
+
+jest.mock("../../../src/Modal");
+
+describe("startNewVoiceBroadcastRecording", () => {
+    const roomId = "!room:example.com";
+    const otherUserId = "@other:example.com";
+    let client: MatrixClient;
+    let playbacksStore: VoiceBroadcastPlaybacksStore;
+    let recordingsStore: VoiceBroadcastRecordingsStore;
+    let room: Room;
+    let infoEvent: MatrixEvent;
+    let otherEvent: MatrixEvent;
+    let result: VoiceBroadcastRecording | null;
+
+    beforeEach(() => {
+        client = stubClient();
+        room = new Room(roomId, client, client.getUserId()!);
+        jest.spyOn(room.currentState, "maySendStateEvent");
+
+        mocked(client.getRoom).mockImplementation((getRoomId: string) => {
+            if (getRoomId === roomId) {
+                return room;
+            }
+
+            return null;
+        });
+        mocked(client.sendStateEvent).mockImplementation(
+            (sendRoomId: string, eventType: string, content: any, stateKey: string): Promise<ISendEventResponse> => {
+                if (sendRoomId === roomId && eventType === VoiceBroadcastInfoEventType) {
+                    return Promise.resolve({ event_id: infoEvent.getId()! });
+                }
+
+                throw new Error("Unexpected sendStateEvent call");
+            },
+        );
+
+        infoEvent = mkVoiceBroadcastInfoStateEvent(
+            roomId,
+            VoiceBroadcastInfoState.Started,
+            client.getUserId()!,
+            client.getDeviceId()!,
+        );
+        otherEvent = mkEvent({
+            event: true,
+            type: EventType.RoomMember,
+            content: {},
+            user: client.getUserId()!,
+            room: roomId,
+            skey: "",
+        });
+
+        playbacksStore = new VoiceBroadcastPlaybacksStore(recordingsStore);
+        recordingsStore = {
+            setCurrent: jest.fn(),
+            getCurrent: jest.fn(),
+        } as unknown as VoiceBroadcastRecordingsStore;
+
+        mocked(VoiceBroadcastRecording).mockImplementation((infoEvent: MatrixEvent, client: MatrixClient): any => {
+            return {
+                infoEvent,
+                client,
+                start: jest.fn(),
+            } as unknown as VoiceBroadcastRecording;
+        });
+    });
+
+    afterEach(() => {
+        jest.clearAllMocks();
+    });
+
+    describe("when the current user is allowed to send voice broadcast info state events", () => {
+        beforeEach(() => {
+            mocked(room.currentState.maySendStateEvent).mockReturnValue(true);
+        });
+
+        describe("when currently listening to a broadcast and there is no recording", () => {
+            let playback: VoiceBroadcastPlayback;
+
+            beforeEach(() => {
+                playback = new VoiceBroadcastPlayback(infoEvent, client, recordingsStore);
+                jest.spyOn(playback, "pause");
+                playbacksStore.setCurrent(playback);
+            });
+
+            it("should stop listen to the current broadcast and create a new recording", async () => {
+                mocked(client.sendStateEvent).mockImplementation(
+                    async (
+                        _roomId: string,
+                        _eventType: string,
+                        _content: any,
+                        _stateKey = "",
+                    ): Promise<ISendEventResponse> => {
+                        window.setTimeout(() => {
+                            // emit state events after resolving the promise
+                            room.currentState.setStateEvents([otherEvent]);
+                            room.currentState.setStateEvents([infoEvent]);
+                        }, 0);
+                        return { event_id: infoEvent.getId()! };
+                    },
+                );
+                const recording = await startNewVoiceBroadcastRecording(room, client, playbacksStore, recordingsStore);
+                expect(recording).not.toBeNull();
+
+                // expect to stop and clear the current playback
+                expect(playback.pause).toHaveBeenCalled();
+                expect(playbacksStore.getCurrent()).toBeNull();
+
+                expect(client.sendStateEvent).toHaveBeenCalledWith(
+                    roomId,
+                    VoiceBroadcastInfoEventType,
+                    {
+                        chunk_length: 120,
+                        device_id: client.getDeviceId(),
+                        state: VoiceBroadcastInfoState.Started,
+                    },
+                    client.getUserId(),
+                );
+                expect(recording!.infoEvent).toBe(infoEvent);
+                expect(recording!.start).toHaveBeenCalled();
+            });
+        });
+
+        describe("when there is already a current voice broadcast", () => {
+            beforeEach(async () => {
+                mocked(recordingsStore.getCurrent).mockReturnValue(new VoiceBroadcastRecording(infoEvent, client));
+
+                result = await startNewVoiceBroadcastRecording(room, client, playbacksStore, recordingsStore);
+            });
+
+            it("should not start a voice broadcast", () => {
+                expect(result).toBeNull();
+            });
+
+            it("should show an info dialog", () => {
+                expect(Modal.createDialog).toMatchSnapshot();
+            });
+        });
+
+        describe("when there already is a live broadcast of the current user in the room", () => {
+            beforeEach(async () => {
+                room.currentState.setStateEvents([
+                    mkVoiceBroadcastInfoStateEvent(
+                        roomId,
+                        VoiceBroadcastInfoState.Resumed,
+                        client.getUserId()!,
+                        client.getDeviceId()!,
+                    ),
+                ]);
+
+                result = await startNewVoiceBroadcastRecording(room, client, playbacksStore, recordingsStore);
+            });
+
+            it("should not start a voice broadcast", () => {
+                expect(result).toBeNull();
+            });
+
+            it("should show an info dialog", () => {
+                expect(Modal.createDialog).toMatchSnapshot();
+            });
+        });
+
+        describe("when there already is a live broadcast of another user", () => {
+            beforeEach(async () => {
+                room.currentState.setStateEvents([
+                    mkVoiceBroadcastInfoStateEvent(roomId, VoiceBroadcastInfoState.Resumed, otherUserId, "ASD123"),
+                ]);
+
+                result = await startNewVoiceBroadcastRecording(room, client, playbacksStore, recordingsStore);
+            });
+
+            it("should not start a voice broadcast", () => {
+                expect(result).toBeNull();
+            });
+
+            it("should show an info dialog", () => {
+                expect(Modal.createDialog).toMatchSnapshot();
+            });
+        });
+    });
+
+    describe("when the current user is not allowed to send voice broadcast info state events", () => {
+        beforeEach(async () => {
+            mocked(room.currentState.maySendStateEvent).mockReturnValue(false);
+            result = await startNewVoiceBroadcastRecording(room, client, playbacksStore, recordingsStore);
+        });
+
+        it("should not start a voice broadcast", () => {
+            expect(result).toBeNull();
+        });
+
+        it("should show an info dialog", () => {
+            expect(Modal.createDialog).toMatchSnapshot();
+        });
+    });
+});
+```
+
+### src/components/views/dialogs/InfoDialog.tsx — <module>
+```
+/*
+Copyright 2019 Bastian Masanek, Noxware IT <matrix@noxware.de>
+Copyright 2015 - 2021 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import React, { ReactNode, KeyboardEvent } from "react";
+import classNames from "classnames";
+
+import { _t } from "../../../languageHandler";
+import { IDialogProps } from "./IDialogProps";
+import BaseDialog from "./BaseDialog";
+import DialogButtons from "../elements/DialogButtons";
+// … lines 25-71 elided by DevLoops (extracted as separate symbols: IProps [interface] @26, InfoDialog [class] @36, onFinished [method] @43, render [method] @47) …
+```
+
+### src/voice-broadcast/models/VoiceBroadcastPlayback.ts — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import {
+    EventType,
+    MatrixClient,
+    MatrixEvent,
+    MatrixEventEvent,
+    MsgType,
+    RelationType,
+} from "matrix-js-sdk/src/matrix";
+import { TypedEventEmitter } from "matrix-js-sdk/src/models/typed-event-emitter";
+import { SimpleObservable } from "matrix-widget-api";
+import { logger } from "matrix-js-sdk/src/logger";
+
+import { Playback, PlaybackInterface, PlaybackState } from "../../audio/Playback";
+import { PlaybackManager } from "../../audio/PlaybackManager";
+import { UPDATE_EVENT } from "../../stores/AsyncStore";
+import { MediaEventHelper } from "../../utils/MediaEventHelper";
+import { IDestroyable } from "../../utils/IDestroyable";
+import {
+    VoiceBroadcastLiveness,
+    VoiceBroadcastInfoEventType,
+    VoiceBroadcastInfoState,
+    VoiceBroadcastInfoEventContent,
+    VoiceBroadcastRecordingsStore,
+    showConfirmListenBroadcastStopCurrentDialog,
+} from "..";
+import { RelationsHelper, RelationsHelperEvent } from "../../events/RelationsHelper";
+import { VoiceBroadcastChunkEvents } from "../utils/VoiceBroadcastChunkEvents";
+import { determineVoiceBroadcastLiveness } from "../utils/determineVoiceBroadcastLiveness";
+// … lines 45-519 elided by DevLoops (extracted as separate symbols: VoiceBroadcastPlaybackState [enum] @46, VoiceBroadcastPlaybackEvent [enum] @53, VoiceBroadcastPlaybackTimes [type] @60, EventMap [interface] @66, VoiceBroadcastPlayback [class] @76, constructor [method] @99, setUpRelationsHelper [method] @110, addChunkEvent [method] @150, +32 more) …
+```
+
+### src/voice-broadcast/utils/hasRoomLiveVoiceBroadcast.ts — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import { MatrixClient, MatrixEvent, Room } from "matrix-js-sdk/src/matrix";
+
+import { retrieveStartedInfoEvent, VoiceBroadcastInfoEventType, VoiceBroadcastInfoState } from "..";
+import { asyncEvery } from "../../utils/arrays";
+// … lines 21-65 elided by DevLoops (extracted as separate symbols: Result [interface] @22, hasRoomLiveVoiceBroadcast [function] @31) …
+```
+
+### src/voice-broadcast/utils/VoiceBroadcastResumer.ts — VoiceBroadcastResumer
+```
+/**
+ * Handles voice broadcasts on app resume (after logging in, reload, crash…).
+ */
+export class VoiceBroadcastResumer implements IDestroyable {
+    public constructor(private client: MatrixClient) {
+        if (client.isInitialSyncComplete()) {
+            this.resume();
+        } else {
+            // wait for initial sync
+            client.on(ClientEvent.Sync, this.onClientSync);
+        }
+    }
+
+    private onClientSync = () => {
+        if (this.client.getSyncState() === SyncState.Syncing) {
+            this.client.off(ClientEvent.Sync, this.onClientSync);
+            this.resume();
+        }
+    };
+
+    private resume(): void {
+        const userId = this.client.getUserId();
+        const deviceId = this.client.getDeviceId();
+
+        if (!userId || !deviceId) {
+            // Resuming a voice broadcast only makes sense if there is a user.
+            return;
+        }
+
+        this.client.getRooms().forEach((room: Room) => {
+            const infoEvent = findRoomLiveVoiceBroadcastFromUserAndDevice(room, userId, deviceId);
+
+            if (infoEvent) {
+                // Found a live broadcast event from current device; stop it.
+                // Stopping it is a temporary solution (see PSF-1669).
+                this.sendStopVoiceBroadcastStateEvent(infoEvent);
+                return false;
+            }
+        });
+    }
+
+    private sendStopVoiceBroadcastStateEvent(infoEvent: MatrixEvent): void {
+        const userId = this.client.getUserId();
+        const deviceId = this.client.getDeviceId();
+        const roomId = infoEvent.getRoomId();
+
+        if (!userId || !deviceId || !roomId) {
+            // We can only send a state event if we know all the IDs.
+            return;
+        }
+
+        const content: VoiceBroadcastInfoEventContent = {
+            device_id: deviceId,
+            state: VoiceBroadcastInfoState.Stopped,
+        };
+
+        // all events should reference the started event
+        const referencedEventId =
+            infoEvent.getContent()?.state === VoiceBroadcastInfoState.Started
+                ? infoEvent.getId()
+                : infoEvent.getContent()?.["m.relates_to"]?.event_id;
+
+        if (referencedEventId) {
+            content["m.relates_to"] = {
+                rel_type: RelationType.Reference,
+                event_id: referencedEventId,
+            };
+        }
+
+        this.client.sendStateEvent(roomId, VoiceBroadcastInfoEventType, content, userId);
+    }
+
+    public destroy(): void {
+        this.client.off(ClientEvent.Sync, this.onClientSync);
+    }
+}
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — onChunkEvent
+```
+private onChunkEvent = (event: MatrixEvent): void => {
+        if (
+            (!event.getId() && !event.getTxnId()) ||
+            event.getContent()?.msgtype !== MsgType.Audio // don't add non-audio event
+        ) {
+            return;
+        }
+
+        this.chunkEvents.addEvent(event);
+    }
+```
+
+### src/voice-broadcast/audio/VoiceBroadcastRecorder.ts — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import { Optional } from "matrix-events-sdk";
+import { TypedEventEmitter } from "matrix-js-sdk/src/models/typed-event-emitter";
+
+import { getChunkLength } from "..";
+import { IRecordingUpdate, VoiceRecording } from "../../audio/VoiceRecording";
+import { concat } from "../../utils/arrays";
+import { IDestroyable } from "../../utils/IDestroyable";
+import { Singleflight } from "../../utils/Singleflight";
+// … lines 25-162 elided by DevLoops (extracted as separate symbols: VoiceBroadcastRecorderEvent [enum] @26, EventMap [interface] @31, ChunkRecordedPayload [interface] @36, VoiceBroadcastRecorder [class] @41, constructor [method] @58, start [method] @63, stop [method] @71, contentType [method] @85, +9 more) …
+```
+
+### src/voice-broadcast/audio/VoiceBroadcastRecorder.ts — emitAndResetChunk
+```
+private emitAndResetChunk(): void {
+        if (this.chunkBuffer.length === 0) {
+            return;
+        }
+
+        this.emit(VoiceBroadcastRecorderEvent.ChunkRecorded, this.extractChunk());
+    }
+```
+
+### src/voice-broadcast/utils/VoiceBroadcastChunkEvents.ts — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import { MatrixEvent } from "matrix-js-sdk/src/matrix";
+
+import { VoiceBroadcastChunkEventType } from "..";
+// … lines 20-155 elided by DevLoops (extracted as separate symbols: VoiceBroadcastChunkEvents [class] @21, getEvents [method] @28, getNext [method] @32, addEvent [method] @36, addEvents [method] @42, includes [method] @52, getLength [method] @56, getLengthSeconds [method] @65, +12 more) …
+```
+
+### src/voice-broadcast/utils/startNewVoiceBroadcastRecording.ts — startBroadcast
+```
+const startBroadcast = async (
+    room: Room,
+    client: MatrixClient,
+    recordingsStore: VoiceBroadcastRecordingsStore,
+): Promise<VoiceBroadcastRecording> => {
+    const { promise, resolve, reject } = defer<VoiceBroadcastRecording>();
+
+    const userId = client.getUserId();
+
+    if (!userId) {
+        reject("unable to start voice broadcast if current user is unknown");
+        return promise;
+    }
+
+    let result: ISendEventResponse | null = null;
+
+    const onRoomStateEvents = () => {
+        if (!result) return;
+
+        const voiceBroadcastEvent = room.currentState.getStateEvents(VoiceBroadcastInfoEventType, userId);
+
+        if (voiceBroadcastEvent?.getId() === result.event_id) {
+            room.off(RoomStateEvent.Events, onRoomStateEvents);
+            const recording = new VoiceBroadcastRecording(voiceBroadcastEvent, client);
+            recordingsStore.setCurrent(recording);
+            recording.start();
+            resolve(recording);
+        }
+    };
+
+    room.on(RoomStateEvent.Events, onRoomStateEvents);
+
+    // XXX Michael W: refactor to live event
+    result = await client.sendStateEvent(
+        room.roomId,
+        VoiceBroadcastInfoEventType,
+        {
+            device_id: client.getDeviceId(),
+            state: VoiceBroadcastInfoState.Started,
+            chunk_length: getChunkLength(),
+        } as VoiceBroadcastInfoEventContent,
+        userId,
+    );
+
+    return promise;
+};
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — initialiseChunkEventRelation
+```
+private initialiseChunkEventRelation(): RelationsHelper {
+        const relationsHelper = new RelationsHelper(
+            this.infoEvent,
+            RelationType.Reference,
+            EventType.RoomMessage,
+            this.client,
+        );
+        relationsHelper.on(RelationsHelperEvent.Add, this.onChunkEvent);
+
+        relationsHelper.emitFetchCurrent().catch((err) => {
+            logger.warn("error fetching server side relation for voice broadcast chunks", err);
+            // fall back to local events
+            relationsHelper.emitCurrent();
+        });
+
+        return relationsHelper;
+    }
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import { logger } from "matrix-js-sdk/src/logger";
+import {
+    EventType,
+    MatrixClient,
+    MatrixEvent,
+    MatrixEventEvent,
+    MsgType,
+    RelationType,
+} from "matrix-js-sdk/src/matrix";
+import { TypedEventEmitter } from "matrix-js-sdk/src/models/typed-event-emitter";
+
+import {
+    ChunkRecordedPayload,
+    createVoiceBroadcastRecorder,
+    getMaxBroadcastLength,
+    VoiceBroadcastInfoEventContent,
+    VoiceBroadcastInfoEventType,
+    VoiceBroadcastInfoState,
+    VoiceBroadcastRecorder,
+    VoiceBroadcastRecorderEvent,
+} from "..";
+import { uploadFile } from "../../ContentMessages";
+import { IEncryptedFile } from "../../customisations/models/IMediaEventContent";
+import { createVoiceMessageContent } from "../../utils/createVoiceMessageContent";
+import { IDestroyable } from "../../utils/IDestroyable";
+import dis from "../../dispatcher/dispatcher";
+import { ActionPayload } from "../../dispatcher/payloads";
+import { VoiceBroadcastChunkEvents } from "../utils/VoiceBroadcastChunkEvents";
+import { RelationsHelper, RelationsHelperEvent } from "../../events/RelationsHelper";
+// … lines 46-309 elided by DevLoops (extracted as separate symbols: VoiceBroadcastRecordingEvent [enum] @47, EventMap [interface] @52, VoiceBroadcastRecording [class] @57, constructor [method] @70, initialiseChunkEventRelation [method] @92, onChunkEvent [method] @110, setInitialStateFromInfoEvent [method] @121, getTimeLeft [method] @138, +18 more) …
+```
+
+### src/voice-broadcast/stores/VoiceBroadcastRecordingsStore.ts — VoiceBroadcastRecordingsStore
+```
+/**
+ * This store provides access to the current and specific Voice Broadcast recordings.
+ */
+export class VoiceBroadcastRecordingsStore extends TypedEventEmitter<VoiceBroadcastRecordingsStoreEvent, EventMap> {
+    private current: VoiceBroadcastRecording | null = null;
+    private recordings = new Map<string, VoiceBroadcastRecording>();
+
+    public constructor() {
+        super();
+    }
+
+    public setCurrent(current: VoiceBroadcastRecording): void {
+        if (this.current === current) return;
+
+        const infoEventId = current.infoEvent.getId();
+
+        if (!infoEventId) {
+            throw new Error("Got broadcast info event without Id");
+        }
+
+        if (this.current) {
+            this.current.off(VoiceBroadcastRecordingEvent.StateChanged, this.onCurrentStateChanged);
+        }
+
+        this.current = current;
+        this.current.on(VoiceBroadcastRecordingEvent.StateChanged, this.onCurrentStateChanged);
+        this.recordings.set(infoEventId, current);
+        this.emit(VoiceBroadcastRecordingsStoreEvent.CurrentChanged, current);
+    }
+
+    public getCurrent(): VoiceBroadcastRecording | null {
+        return this.current;
+    }
+
+    public hasCurrent(): boolean {
+        return this.current !== null;
+    }
+
+    public clearCurrent(): void {
+        if (!this.current) return;
+
+        this.current.off(VoiceBroadcastRecordingEvent.StateChanged, this.onCurrentStateChanged);
+        this.current = null;
+        this.emit(VoiceBroadcastRecordingsStoreEvent.CurrentChanged, null);
+    }
+
+    public getByInfoEvent(infoEvent: MatrixEvent, client: MatrixClient): VoiceBroadcastRecording {
+        const infoEventId = infoEvent.getId();
+
+        if (!infoEventId) {
+            throw new Error("Got broadcast info event without Id");
+        }
+
+        const recording = this.recordings.get(infoEventId) || new VoiceBroadcastRecording(infoEvent, client);
+        this.recordings.set(infoEventId, recording);
+        return recording;
+    }
+
+    private onCurrentStateChanged = (state: VoiceBroadcastInfoState) => {
+        if (state === VoiceBroadcastInfoState.Stopped) {
+            this.clearCurrent();
+        }
+    };
+}
+```
+
+### src/voice-broadcast/utils/VoiceBroadcastChunkEvents.ts — getSequenceForEvent
+```
+public getSequenceForEvent(event: MatrixEvent): number | null {
+        const sequence = parseInt(event.getContent()?.[VoiceBroadcastChunkEventType]?.sequence, 10);
+        if (!isNaN(sequence)) return sequence;
+
+        if (this.events.includes(event)) return this.events.indexOf(event) + 1;
+
+        return null;
+    }
+```
+
+### src/voice-broadcast/utils/VoiceBroadcastResumer.ts — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import { ClientEvent, MatrixClient, MatrixEvent, RelationType, Room } from "matrix-js-sdk/src/matrix";
+import { SyncState } from "matrix-js-sdk/src/sync";
+
+import { VoiceBroadcastInfoEventContent, VoiceBroadcastInfoEventType, VoiceBroadcastInfoState } from "..";
+import { IDestroyable } from "../../utils/IDestroyable";
+import { findRoomLiveVoiceBroadcastFromUserAndDevice } from "./findRoomLiveVoiceBroadcastFromUserAndDevice";
+// … lines 23-99 elided by DevLoops (extracted as separate symbols: VoiceBroadcastResumer [class] @24, constructor [method] @28, onClientSync [method] @37, resume [method] @44, sendStopVoiceBroadcastStateEvent [method] @65, destroy [method] @96) …
+```
+
+### src/voice-broadcast/utils/VoiceBroadcastChunkEvents.ts — compareBySequence
+```
+private compareBySequence = (a: MatrixEvent, b: MatrixEvent): number => {
+        const aSequence = a.getContent()?.[VoiceBroadcastChunkEventType]?.sequence || 0;
+        const bSequence = b.getContent()?.[VoiceBroadcastChunkEventType]?.sequence || 0;
+        return aSequence - bSequence;
+    }
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — getRecorder
+```
+private getRecorder(): VoiceBroadcastRecorder {
+        if (!this.recorder) {
+            this.recorder = createVoiceBroadcastRecorder();
+            this.recorder.on(VoiceBroadcastRecorderEvent.ChunkRecorded, this.onChunkRecorded);
+            this.recorder.on(VoiceBroadcastRecorderEvent.CurrentChunkLengthUpdated, this.onCurrentChunkLengthUpdated);
+        }
+
+        return this.recorder;
+    }
+```
+
+### src/voice-broadcast/audio/VoiceBroadcastRecorder.ts — emitChunkIfTargetLengthReached
+```
+private emitChunkIfTargetLengthReached(): void {
+        if (this.getCurrentChunkLength() >= this.targetChunkLength) {
+            this.emitAndResetChunk();
+        }
+    }
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- src/voice-broadcast/models/VoiceBroadcastPlayback.ts `addInfoEvent`
+- src/voice-broadcast/utils/startNewVoiceBroadcastRecording.ts `<module>`
+- src/voice-broadcast/models/VoiceBroadcastPreRecording.ts `VoiceBroadcastPreRecording`
+- src/voice-broadcast/types.ts `<module>`
+- src/voice-broadcast/index.ts `<module>`
+- src/voice-broadcast/models/VoiceBroadcastRecording.ts `setInitialStateFromInfoEvent`
+- src/voice-broadcast/stores/VoiceBroadcastPreRecordingStore.ts `VoiceBroadcastPreRecordingStore`
+- test/voice-broadcast/utils/setUpVoiceBroadcastPreRecording-test.ts `<module>`
+- src/voice-broadcast/utils/hasRoomLiveVoiceBroadcast.ts `hasRoomLiveVoiceBroadcast`
+- src/voice-broadcast/audio/VoiceBroadcastRecorder.ts `createVoiceBroadcastRecorder`
+- src/audio/VoiceRecording.ts `<module>`
+- src/voice-broadcast/stores/VoiceBroadcastRecordingsStore.ts `<module>`
+- src/voice-broadcast/models/VoiceBroadcastPreRecording.ts `<module>`
+- src/voice-broadcast/utils/getChunkLength.ts `<module>`
+- src/voice-broadcast/utils/VoiceBroadcastResumer.ts `resume`
+- test/voice-broadcast/audio/VoiceBroadcastRecorder-test.ts `<module>`
+- src/voice-broadcast/stores/VoiceBroadcastPreRecordingStore.ts `<module>`
+- src/voice-broadcast/models/VoiceBroadcastPlayback.ts `setUpRelationsHelper`
+- src/voice-broadcast/models/VoiceBroadcastRecording.ts `uploadFile`
+- src/Modal.tsx `<module>`
+- src/voice-broadcast/hooks/useVoiceBroadcastRecording.tsx `<module>`
+- src/voice-broadcast/models/VoiceBroadcastPlayback.ts `startOrPlayNext`
+- src/voice-broadcast/models/VoiceBroadcastPlayback.ts `onPlaybackStateChange`
+- src/voice-broadcast/models/VoiceBroadcastPlayback.ts `constructor`
+- src/voice-broadcast/models/VoiceBroadcastRecording.ts `start`
+- test/voice-broadcast/utils/VoiceBroadcastResumer-test.ts `<module>`
+
+## Your changes
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff:
+
+diff --git a/src/components/views/settings/devices/useOwnDevices.ts b/src/components/views/settings/devices/useOwnDevices.ts
+index 58f6cef..d0b239e 100644
+--- a/src/components/views/settings/devices/useOwnDevices.ts
++++ b/src/components/views/settings/devices/useOwnDevices.ts
+@@ -35,7 +35,7 @@ import { CryptoEvent } from "matrix-js-sdk/src/crypto";
+ 
+ import MatrixClientContext from "../../../../contexts/MatrixClientContext";
+ import { _t } from "../../../../languageHandler";
+-import { getDeviceClientInformation } from "../../../../utils/device/clientInformation";
++import { getDeviceClientInformation, pruneClientInformation } from "../../../../utils/device/clientInformation";
+ import { DevicesDictionary, ExtendedDevice, ExtendedDeviceAppInfo } from "./types";
+ import { useEventEmitter } from "../../../../hooks/useEventEmitter";
+ import { parseUserAgent } from "../../../../utils/device/parseUserAgent";
+@@ -120,6 +120,15 @@ export const useOwnDevices = (): DevicesState => {
+     const userId = matrixClient.getUserId();
+ 
+     const [devices, setDevices] = useState<DevicesState["devices"]>({});
++
++    useEffect(() => {
++        const deviceIds = Object.keys(devices);
++        // empty devices means devices have not been fetched yet
++        // as there is always at least the current device
++        if (deviceIds.length) {
++            pruneClientInformation(deviceIds, matrixClient);
++        }
++    }, [devices, matrixClient]);
+     const [pushers, setPushers] = useState<DevicesState["pushers"]>([]);
+     const [localNotificationSettings, setLocalNotificationSettings] = useState<
+         DevicesState["localNotificationSettings"]
+diff --git a/src/utils/device/clientInformation.ts b/src/utils/device/clientInformation.ts
+index e97135a..c7bcd7a 100644
+--- a/src/utils/device/clientInformation.ts
++++ b/src/utils/device/clientInformation.ts
+@@ -40,8 +40,55 @@ const formatUrl = (): string | undefined => {
+     ].join("");
+ };
+ 
+-export const getClientInformationEventType = (deviceId: string): string =>
+-    `io.element.matrix_client_information.${deviceId}`;
++const clientInformationEventPrefix = "io.element.matrix_client_information.";
++
++export const getClientInformationEventType = (deviceId: string): string => `${clientInformationEventPrefix}${deviceId}`;
++
++type AccountDataEvent = NonNullable<ReturnType<MatrixClient["getAccountData"]>>;
++
++/**
++ * Returns all account data events known to the client store.
++ * Supports both, object and map based account data stores.
++ */
++const getAllAccountDataEvents = (matrixClient: MatrixClient): AccountDataEvent[] => {
++    const accountData = matrixClient.store?.accountData as
++        | Map<string, AccountDataEvent>
++        | Record<string, AccountDataEvent>
++        | undefined
++        | null;
++
++    if (!accountData) return [];
++
++    if (accountData instanceof Map) {
++        return Array.from(accountData.values());
++    }
++
++    return Object.values(accountData);
++};
++
++/**
++ * Remove client information events for devices that no longer exist
++ * @param validDeviceIds - ids of current devices,
++ *                      client information for devices NOT in this list will be removed
++ * @param matrixClient - the client to prune the client information for
++ */
++export const pruneClientInformation = (validDeviceIds: string[], matrixClient: MatrixClient): void => {
++    getAllAccountDataEvents(matrixClient).forEach((event) => {
++        const type = event?.getType?.();
++
++        if (!type || !type.startsWith(clientInformationEventPrefix)) {
++            return;
++        }
++
++        const deviceId = type.substring(clientInformationEventPrefix.length);
++
++        if (deviceId && !validDeviceIds.includes(deviceId)) {
++            Promise.resolve(matrixClient.deleteAccountData(type)).catch(() => {
++                // pruning is best effort; it will be retried on the next devices refresh
++            });
++        }
++    });
++};
+ 
+ /**
+  * Record extra client information for the current device
+diff --git a/src/voice-broadcast/models/VoiceBroadcastRecording.ts b/src/voice-broadcast/models/VoiceBroadcastRecording.ts
+index e062773..15b9995 100644
+--- a/src/voice-broadcast/models/VoiceBroadcastRecording.ts
++++ b/src/voice-broadcast/models/VoiceBroadcastRecording.ts
+@@ -60,7 +60,8 @@ export class VoiceBroadcastRecording
+ {
+     private state: VoiceBroadcastInfoState;
+     private recorder: VoiceBroadcastRecorder;
+-    private sequence = 1;
++    /** sequence number of the most recently sent chunk; 0 if no chunk has been sent yet */
++    private sequence = 0;
+     private dispatcherRef: string;
+     private chunkEvents = new VoiceBroadcastChunkEvents();
+     private chunkRelationHelper: RelationsHelper;
+@@ -268,7 +269,7 @@ export class VoiceBroadcastRecording
+             event_id: this.infoEvent.getId(),
+         };
+         content["io.element.voice_broadcast_chunk"] = {
+-            sequence: this.sequence++,
++            sequence: ++this.sequence,
+         };
+ 
+         await this.client.sendMessage(this.infoEvent.getRoomId(), content);
+diff --git a/src/voice-broadcast/utils/checkVoiceBroadcastPreConditions.tsx b/src/voice-broadcast/utils/checkVoiceBroadcastPreConditions.tsx
+index ffc5250..08394b8 100644
+--- a/src/voice-broadcast/utils/checkVoiceBroadcastPreConditions.tsx
++++ b/src/voice-broadcast/utils/checkVoiceBroadcastPreConditions.tsx
+@@ -16,6 +16,7 @@ limitations under the License.
+ 
+ import React from "react";
+ import { MatrixClient, Room } from "matrix-js-sdk/src/matrix";
++import { SyncState } from "matrix-js-sdk/src/sync";
+ 
+ import { hasRoomLiveVoiceBroadcast, VoiceBroadcastInfoEventType, VoiceBroadcastRecordingsStore } from "..";
+ import InfoDialog from "../../components/views/dialogs/InfoDialog";
+@@ -67,6 +68,16 @@ const showOthersAlreadyRecordingDialog = () => {
+     });
+ };
+ 
++const showNoConnectionDialog = (): void => {
++    Modal.createDialog(InfoDialog, {
++        title: _t("Connection error"),
++        description: (
++            <p>{_t("Unfortunately we're unable to start a recording right now. Please try again later.")}</p>
++        ),
++        hasCloseButton: true,
++    });
++};
++
+ export const checkVoiceBroadcastPreConditions = async (
+     room: Room,
+     client: MatrixClient,
+@@ -86,6 +97,11 @@ export const checkVoiceBroadcastPreConditions = async (
+         return false;
+     }
+ 
++    if (client.getSyncState() === SyncState.Error) {
++        showNoConnectionDialog();
++        return false;
++    }
++
+     const { hasBroadcast, startedByUser } = await hasRoomLiveVoiceBroadcast(client, room, currentUserId);
+ 
+     if (hasBroadcast && startedByUser) {
+
+
+## Tests and fixtures of the repository
+
+These pieces of the repository's own tests, fixtures and test helpers were gathered for what you changed. They show how this repository builds the objects its tests work on.
+
+### src/voice-broadcast/utils/checkVoiceBroadcastPreConditions.tsx — checkVoiceBroadcastPreConditions (starts at line 81)
+```
+export const checkVoiceBroadcastPreConditions = async (
+    room: Room,
+    client: MatrixClient,
+    recordingsStore: VoiceBroadcastRecordingsStore,
+): Promise<boolean> => {
+    if (recordingsStore.getCurrent()) {
+        showAlreadyRecordingDialog();
+        return false;
+    }
+
+    const currentUserId = client.getUserId();
+
+    if (!currentUserId) return false;
+
+    if (!room.currentState.maySendStateEvent(VoiceBroadcastInfoEventType, currentUserId)) {
+        showInsufficientPermissionsDialog();
+        return false;
+    }
+
+    if (client.getSyncState() === SyncState.Error) {
+        showNoConnectionDialog();
+        return false;
+    }
+
+    const { hasBroadcast, startedByUser } = await hasRoomLiveVoiceBroadcast(client, room, currentUserId);
+
+    if (hasBroadcast && startedByUser) {
+        showAlreadyRecordingDialog();
+        return false;
+    }
+
+    if (hasBroadcast) {
+        showOthersAlreadyRecordingDialog();
+        return false;
+    }
+
+    return true;
+};
+```
+
+### test/voice-broadcast/utils/setUpVoiceBroadcastPreRecording-test.ts — <module> (starts at line 1)
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import { mocked } from "jest-mock";
+import { MatrixClient, MatrixEvent, Room } from "matrix-js-sdk/src/matrix";
+
+import {
+    checkVoiceBroadcastPreConditions,
+    VoiceBroadcastInfoState,
+    VoiceBroadcastPlayback,
+    VoiceBroadcastPlaybacksStore,
+    VoiceBroadcastPreRecording,
+    VoiceBroadcastPreRecordingStore,
+    VoiceBroadcastRecordingsStore,
+} from "../../../src/voice-broadcast";
+import { setUpVoiceBroadcastPreRecording } from "../../../src/voice-broadcast/utils/setUpVoiceBroadcastPreRecording";
+import { mkRoomMemberJoinEvent, stubClient } from "../../test-utils";
+import { mkVoiceBroadcastInfoStateEvent } from "./test-utils";
+
+jest.mock("../../../src/voice-broadcast/utils/checkVoiceBroadcastPreConditions");
+
+describe("setUpVoiceBroadcastPreRecording", () => {
+    const roomId = "!room:example.com";
+    let client: MatrixClient;
+    let userId: string;
+    let room: Room;
+    let preRecordingStore: VoiceBroadcastPreRecordingStore;
+    let infoEvent: MatrixEvent;
+    let playback: VoiceBroadcastPlayback;
+    let playbacksStore: VoiceBroadcastPlaybacksStore;
+    let recordingsStore: VoiceBroadcastRecordingsStore;
+    let preRecording: VoiceBroadcastPreRecording | null;
+
+    const itShouldNotCreateAPreRecording = () => {
+        it("should return null", () => {
+            expect(preRecording).toBeNull();
+        });
+
+        it("should not create a broadcast pre recording", () => {
+            expect(preRecordingStore.getCurrent()).toBeNull();
+        });
+    };
+
+    const setUpPreRecording = async () => {
+        preRecording = await setUpVoiceBroadcastPreRecording(
+            room,
+            client,
+            playbacksStore,
+            recordingsStore,
+            preRecordingStore,
+        );
+    };
+
+    beforeEach(() => {
+        client = stubClient();
+
+        const clientUserId = client.getUserId();
+        if (!clientUserId) fail("empty userId");
+        userId = clientUserId;
+
+        room = new Room(roomId, client, userId);
+        infoEvent = mkVoiceBroadcastInfoStateEvent(
+            roomId,
+            VoiceBroadcastInfoState.Started,
+            client.getUserId()!,
+            client.getDeviceId()!,
+        );
+        preRecording = null;
+        preRecordingStore = new VoiceBroadcastPreRecordingStore();
+        recordingsStore = new VoiceBroadcastRecordingsStore();
+        playback = new VoiceBroadcastPlayback(infoEvent, client, recordingsStore);
+        jest.spyOn(playback, "pause");
+        playbacksStore = new VoiceBroadcastPlaybacksStore(recordingsStore);
+    });
+
+    describe("when the preconditions fail", () => {
+        beforeEach(async () => {
+            mocked(checkVoiceBroadcastPreConditions).mockResolvedValue(false);
+            await setUpPreRecording();
+        });
+
+        itShouldNotCreateAPreRecording();
+    });
+
+    describe("when the preconditions pass", () => {
+        beforeEach(() => {
+            mocked(checkVoiceBroadcastPreConditions).mockResolvedValue(true);
+        });
+
+        describe("and there is no user id", () => {
+            beforeEach(async () => {
+                mocked(client.getUserId).mockReturnValue(null);
+                await setUpPreRecording();
+            });
+
+            itShouldNotCreateAPreRecording();
+        });
+
+        describe("and there is no room member", () => {
+            beforeEach(async () => {
+                // check test precondition
+                expect(room.getMember(userId)).toBeNull();
+                await setUpPreRecording();
+            });
+
+            itShouldNotCreateAPreRecording();
+        });
+
+        describe("and there is a room member and listening to another broadcast", () => {
+            beforeEach(() => {
+                playbacksStore.setCurrent(playback);
+                room.currentState.setStateEvents([mkRoomMemberJoinEvent(userId, roomId)]);
+                setUpPreRecording();
+            });
+
+            it("should pause the current playback and create a voice broadcast pre-recording", () => {
+                expect(playback.pause).toHaveBeenCalled();
+                expect(playbacksStore.getCurrent()).toBeNull();
+
+                expect(checkVoiceBroadcastPreConditions).toHaveBeenCalledWith(room, client, recordingsStore);
+                expect(preRecording).toBeInstanceOf(VoiceBroadcastPreRecording);
+            });
+        });
+    });
+});
+```
+
+### src/voice-broadcast/utils/checkVoiceBroadcastPreConditions.tsx — showNoConnectionDialog (starts at line 71)
+```
+const showNoConnectionDialog = (): void => {
+    Modal.createDialog(InfoDialog, {
+        title: _t("Connection error"),
+        description: (
+            <p>{_t("Unfortunately we're unable to start a recording right now. Please try again later.")}</p>
+        ),
+        hasCloseButton: true,
+    });
+};
+```
+
+### src/voice-broadcast/utils/checkVoiceBroadcastPreConditions.tsx — showAlreadyRecordingDialog (starts at line 26)
+```
+const showAlreadyRecordingDialog = () => {
+    Modal.createDialog(InfoDialog, {
+        title: _t("Can't start a new voice broadcast"),
+        description: (
+            <p>
+                {_t(
+                    "You are already recording a voice broadcast. " +
+                        "Please end your current voice broadcast to start a new one.",
+                )}
+            </p>
+        ),
+        hasCloseButton: true,
+    });
+};
+```
+
+### src/voice-broadcast/utils/checkVoiceBroadcastPreConditions.tsx — showOthersAlreadyRecordingDialog (starts at line 56)
+```
+const showOthersAlreadyRecordingDialog = () => {
+    Modal.createDialog(InfoDialog, {
+        title: _t("Can't start a new voice broadcast"),
+        description: (
+            <p>
+                {_t(
+                    "Someone else is already recording a voice broadcast. " +
+                        "Wait for their voice broadcast to end to start a new one.",
+                )}
+            </p>
+        ),
+        hasCloseButton: true,
+    });
+};
+```
+
+### src/voice-broadcast/utils/checkVoiceBroadcastPreConditions.tsx — showInsufficientPermissionsDialog (starts at line 41)
+```
+const showInsufficientPermissionsDialog = () => {
+    Modal.createDialog(InfoDialog, {
+        title: _t("Can't start a new voice broadcast"),
+        description: (
+            <p>
+                {_t(
+                    "You don't have the required permissions to start a voice broadcast in this room. " +
+                        "Contact a room administrator to upgrade your permissions.",
+                )}
+            </p>
+        ),
+        hasCloseButton: true,
+    });
+};
+```
+
+### test/test-utils/test-utils.ts — stubClient
+```
+/**
+ * Stub out the MatrixClient, and configure the MatrixClientPeg object to
+ * return it when get() is called.
+ *
+ * TODO: once the components are updated to get their MatrixClients from
+ * the react context, we can get rid of this and just inject a test client
+ * via the context instead.
+ */
+export function stubClient(): MatrixClient {
+    const client = createTestClient();
+
+    // stub out the methods in MatrixClientPeg
+    //
+    // 'sandbox.restore()' doesn't work correctly on inherited methods,
+    // so we do this for each method
+    jest.spyOn(peg, "get");
+    jest.spyOn(peg, "unset");
+    jest.spyOn(peg, "replaceUsingCreds");
+    // MatrixClientPeg.get() is called a /lot/, so implement it with our own
+    // fast stub function rather than a sinon stub
+    peg.get = function () {
+        return client;
+    };
+    MatrixClientBackedSettingsHandler.matrixClient = client;
+    return client;
+}
+```
+
+### test/test-utils/test-utils.ts — mkEvent
+```
+/**
+ * Create an Event.
+ * @param {Object} opts Values for the event.
+ * @param {string} opts.type The event.type
+ * @param {string} opts.room The event.room_id
+ * @param {string} opts.user The event.user_id
+ * @param {string=} opts.skey Optional. The state key (auto inserts empty string)
+ * @param {number=} opts.ts   Optional. Timestamp for the event
+ * @param {Object} opts.content The event.content
+ * @param {boolean} opts.event True to make a MatrixEvent.
+ * @param {unsigned=} opts.unsigned
+ * @return {Object} a JSON object representing this event.
+ */
+export function mkEvent(opts: MakeEventProps): MatrixEvent {
+    if (!opts.type || !opts.content) {
+        throw new Error("Missing .type or .content =>" + JSON.stringify(opts));
+    }
+    const event: Partial<IEvent> = {
+        type: opts.type,
+        room_id: opts.room,
+        sender: opts.user,
+        content: opts.content,
+        prev_content: opts.prev_content,
+        event_id: "$" + Math.random() + "-" + Math.random(),
+        origin_server_ts: opts.ts ?? 0,
+        unsigned: opts.unsigned,
+        redacts: opts.redacts,
+    };
+    if (opts.skey !== undefined) {
+        event.state_key = opts.skey;
+    } else if (
+        [
+            "m.room.name",
+            "m.room.topic",
+            "m.room.create",
+            "m.room.join_rules",
+            "m.room.power_levels",
+            "m.room.topic",
+            "m.room.history_visibility",
+            "m.room.encryption",
+            "m.room.member",
+            "com.example.state",
+            "m.room.guest_access",
+            "m.room.tombstone",
+        ].indexOf(opts.type) !== -1
+    ) {
+        event.state_key = "";
+    }
+
+    const mxEvent = opts.event ? new MatrixEvent(event) : (event as unknown as MatrixEvent);
+    if (!mxEvent.sender && opts.user && opts.room) {
+        mxEvent.sender = {
+            userId: opts.user,
+            membership: "join",
+            name: opts.user,
+            rawDisplayName: opts.user,
+            roomId: opts.room,
+            getAvatarUrl: () => {},
+            getMxcAvatarUrl: () => {},
+        } as unknown as RoomMember;
+    }
+    return mxEvent;
+}
+```
+
+### src/voice-broadcast/models/VoiceBroadcastRecording.ts — VoiceBroadcastRecording
+```
+export class VoiceBroadcastRecording
+    extends TypedEventEmitter<VoiceBroadcastRecordingEvent, EventMap>
+    implements IDestroyable
+{
+    private state: VoiceBroadcastInfoState;
+    private recorder: VoiceBroadcastRecorder;
+    /** sequence number of the most recently sent chunk; 0 if no chunk has been sent yet */
+    private sequence = 0;
+    private dispatcherRef: string;
+    private chunkEvents = new VoiceBroadcastChunkEvents();
+    private chunkRelationHelper: RelationsHelper;
+    private maxLength: number;
+    private timeLeft: number;
+
+    public constructor(
+        public readonly infoEvent: MatrixEvent,
+        private client: MatrixClient,
+        initialState?: VoiceBroadcastInfoState,
+    ) {
+        super();
+        this.maxLength = getMaxBroadcastLength();
+        this.timeLeft = this.maxLength;
+
+        if (initialState) {
+            this.state = initialState;
+        } else {
+            this.setInitialStateFromInfoEvent();
+        }
+
+        // TODO Michael W: listen for state updates
+
+        this.infoEvent.on(MatrixEventEvent.BeforeRedaction, this.onBeforeRedaction);
+        this.dispatcherRef = dis.register(this.onAction);
+        this.chunkRelationHelper = this.initialiseChunkEventRelation();
+    }
+
+    private initialiseChunkEventRelation(): RelationsHelper {
+        const relationsHelper = new RelationsHelper(
+            this.infoEvent,
+            RelationType.Reference,
+            EventType.RoomMessage,
+            this.client,
+        );
+        relationsHelper.on(RelationsHelperEvent.Add, this.onChunkEvent);
+
+        relationsHelper.emitFetchCurrent().catch((err) => {
+            logger.warn("error fetching server side relation for voice broadcast chunks", err);
+            // fall back to local events
+            relationsHelper.emitCurrent();
+        });
+
+        return relationsHelper;
+    }
+
+    private onChunkEvent = (event: MatrixEvent): void => {
+        if (
+            (!event.getId() && !event.getTxnId()) ||
+            event.getContent()?.msgtype !== MsgType.Audio // don't add non-audio event
+        ) {
+            return;
+        }
+
+        this.chunkEvents.addEvent(event);
+    };
+
+    private setInitialStateFromInfoEvent(): void {
+        const room = this.client.getRoom(this.infoEvent.getRoomId());
+        const relations = room
+            ?.getUnfilteredTimelineSet()
+            ?.relations?.getChildEventsForEvent(
+                this.infoEvent.getId(),
+                RelationType.Reference,
+                VoiceBroadcastInfoEventType,
+            );
+        const relatedEvents = relations?.getRelations();
+        this.state = !relatedEvents?.find((event: MatrixEvent) => {
+            return event.getContent()?.state === VoiceBroadcastInfoState.Stopped;
+        })
+            ? VoiceBroadcastInfoState.Started
+            : VoiceBroadcastInfoState.Stopped;
+    }
+
+    public getTimeLeft(): number {
+        return this.timeLeft;
+    }
+
+    private async setTimeLeft(timeLeft: number): Promise<void> {
+        if (timeLeft <= 0) {
+            // time is up - stop the recording
+            return await this.stop();
+        }
+
+        // do never increase time left; no action if equals
+        if (timeLeft >= this.timeLeft) return;
+
+        this.timeLeft = timeLeft;
+        this.emit(VoiceBroadcastRecordingEvent.TimeLeftChanged, timeLeft);
+    }
+
+    public async start(): Promise<void> {
+        return this.getRecorder().start();
+    }
+
+    public async stop(): Promise<void> {
+        if (this.state === VoiceBroadcastInfoState.Stopped) return;
+
+        this.setState(VoiceBroadcastInfoState.Stopped);
+        await this.stopRecorder();
+        await this.sendInfoStateEvent(VoiceBroadcastInfoState.Stopped);
+    }
+
+    public async pause(): Promise<void> {
+        // stopped or already paused recordings cannot be paused
+        if ([VoiceBroadcastInfoState.Stopped, VoiceBroadcastInfoState.Paused].includes(this.state)) return;
+
+        this.setState(VoiceBroadcastInfoState.Paused);
+        await this.stopRecorder();
+        await this.sendInfoStateEvent(VoiceBroadcastInfoState.Paused);
+    }
+
+    public async resume(): Promise<void> {
+        if (this.state !== VoiceBroadcastInfoState.Paused) return;
+
+        this.setState(VoiceBroadcastInfoState.Resumed);
+        await this.getRecorder().start();
+        await this.sendInfoStateEvent(VoiceBroadcastInfoState.Resumed);
+    }
+
+    public toggle = async (): Promise<void> => {
+        if (this.getState() === VoiceBroadcastInfoState.Paused) return this.resume();
+
+        if ([VoiceBroadcastInfoState.Started, VoiceBroadcastInfoState.Resumed].includes(this.getState())) {
+            return this.pause();
+        }
+    };
+
+    public getState(): VoiceBroadcastInfoState {
+        return this.state;
+    }
+
+    private getRecorder(): VoiceBroadcastRecorder {
+        if (!this.recorder) {
+            this.recorder = createVoiceBroadcastRecorder();
+            this.recorder.on(VoiceBroadcastRecorderEvent.ChunkRecorded, this.onChunkRecorded);
+            this.recorder.on(VoiceBroadcastRecorderEvent.CurrentChunkLengthUpdated, this.onCurrentChunkLengthUpdated);
+        }
+
+        return this.recorder;
+    }
+
+    public async destroy(): Promise<void> {
+        if (this.recorder) {
+            this.recorder.stop();
+            this.recorder.destroy();
+        }
+
+        this.infoEvent.off(MatrixEventEvent.BeforeRedaction, this.onBeforeRedaction);
+        this.removeAllListeners();
+        dis.unregister(this.dispatcherRef);
+        this.chunkEvents = new VoiceBroadcastChunkEvents();
+        this.chunkRelationHelper.destroy();
+    }
+
+    private onBeforeRedaction = () => {
+        if (this.getState() !== VoiceBroadcastInfoState.Stopped) {
+            this.setState(VoiceBroadcastInfoState.Stopped);
+            // destroy cleans up everything
+            this.destroy();
+        }
+    };
+
+    private onAction = (payload: ActionPayload) => {
+        if (payload.action !== "call_state") return;
+
+        // pause on any call action
+        this.pause();
+    };
+
+    private setState(state: VoiceBroadcastInfoState): void {
+        this.state = state;
+        this.emit(VoiceBroadcastRecordingEvent.StateChanged, this.state);
+    }
+
+    private onCurrentChunkLengthUpdated = (currentChunkLength: number) => {
+        this.setTimeLeft(this.maxLength - this.chunkEvents.getLengthSeconds() - currentChunkLength);
+    };
+
+    private onChunkRecorded = async (chunk: ChunkRecordedPayload): Promise<void> => {
+        const { url, file } = await this.uploadFile(chunk);
+        await this.sendVoiceMessage(chunk, url, file);
+    };
+
+    private uploadFile(chunk: ChunkRecordedPayload): ReturnType<typeof uploadFile> {
+        return uploadFile(
+            this.client,
+            this.infoEvent.getRoomId(),
+            new Blob([chunk.buffer], {
+                type: this.getRecorder().contentType,
+            }),
+        );
+    }
+
+    private async sendVoiceMessage(chunk: ChunkRecordedPayload, url: string, file: IEncryptedFile): Promise<void> {
+        const content = createVoiceMessageContent(
+            url,
+            this.getRecorder().contentType,
+            Math.round(chunk.length * 1000),
+            chunk.buffer.length,
+            file,
+        );
+        content["m.relates_to"] = {
+            rel_type: RelationType.Reference,
+            event_id: this.infoEvent.getId(),
+        };
+        content["io.element.voice_broadcast_chunk"] = {
+            sequence: ++this.sequence,
+        };
+
+        await this.client.sendMessage(this.infoEvent.getRoomId(), content);
+    }
+
+    private async sendInfoStateEvent(state: VoiceBroadcastInfoState): Promise<void> {
+        // TODO Michael W: add error handling for state event
+        await this.client.sendStateEvent(
+            this.infoEvent.getRoomId(),
+            VoiceBroadcastInfoEventType,
+            {
+                device_id: this.client.getDeviceId(),
+                state,
+                last_chunk_sequence: this.sequence,
+                ["m.relates_to"]: {
+                    rel_type: RelationType.Reference,
+                    event_id: this.infoEvent.getId(),
+                },
+            } as VoiceBroadcastInfoEventContent,
+            this.client.getUserId(),
+        );
+    }
+
+    private async stopRecorder(): Promise<void> {
+        if (!this.recorder) {
+            return;
+        }
+
+        try {
+            const lastChunk = await this.recorder.stop();
+            if (lastChunk) {
+                await this.onChunkRecorded(lastChunk);
+            }
+        } catch (err) {
+            logger.warn("error stopping voice broadcast recorder", err);
+        }
+    }
+}
+```
+
+### test/voice-broadcast/utils/hasRoomLiveVoiceBroadcast-test.ts — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import { mocked } from "jest-mock";
+import { MatrixClient, MatrixEvent, Room } from "matrix-js-sdk/src/matrix";
+
+import {
+    hasRoomLiveVoiceBroadcast,
+    VoiceBroadcastInfoEventType,
+    VoiceBroadcastInfoState,
+} from "../../../src/voice-broadcast";
+import { mkEvent, stubClient } from "../../test-utils";
+import { mkVoiceBroadcastInfoStateEvent } from "./test-utils";
+
+describe("hasRoomLiveVoiceBroadcast", () => {
+    const otherUserId = "@other:example.com";
+    const otherDeviceId = "ASD123";
+    const roomId = "!room:example.com";
+    let client: MatrixClient;
+    let room: Room;
+    let expectedEvent: MatrixEvent | null = null;
+
+    const addVoiceBroadcastInfoEvent = (
+        state: VoiceBroadcastInfoState,
+        userId: string,
+        deviceId: string,
+        startedEvent?: MatrixEvent,
+    ): MatrixEvent => {
+        const infoEvent = mkVoiceBroadcastInfoStateEvent(room.roomId, state, userId, deviceId, startedEvent);
+        room.addLiveEvents([infoEvent]);
+        room.currentState.setStateEvents([infoEvent]);
+        room.relations.aggregateChildEvent(infoEvent);
+        return infoEvent;
+    };
+
+    const itShouldReturnTrueTrue = () => {
+        it("should return true/true", async () => {
+            expect(await hasRoomLiveVoiceBroadcast(client, room, client.getSafeUserId())).toEqual({
+                hasBroadcast: true,
+                infoEvent: expectedEvent,
+                startedByUser: true,
+            });
+        });
+    };
+
+    const itShouldReturnTrueFalse = () => {
+        it("should return true/false", async () => {
+            expect(await hasRoomLiveVoiceBroadcast(client, room, client.getSafeUserId())).toEqual({
+                hasBroadcast: true,
+                infoEvent: expectedEvent,
+                startedByUser: false,
+            });
+        });
+    };
+
+    const itShouldReturnFalseFalse = () => {
+        it("should return false/false", async () => {
+            expect(await hasRoomLiveVoiceBroadcast(client, room, client.getSafeUserId())).toEqual({
+                hasBroadcast: false,
+                infoEvent: null,
+                startedByUser: false,
+            });
+        });
+    };
+
+    beforeEach(() => {
+        client = stubClient();
+        room = new Room(roomId, client, client.getSafeUserId());
+        mocked(client.getRoom).mockImplementation((roomId: string): Room | null => {
+            return roomId === room.roomId ? room : null;
+        });
+        expectedEvent = null;
+    });
+
+    describe("when there is no voice broadcast info at all", () => {
+        itShouldReturnFalseFalse();
+    });
+
+    describe("when the »state« prop is missing", () => {
+        beforeEach(() => {
+            room.currentState.setStateEvents([
+                mkEvent({
+                    event: true,
+                    room: room.roomId,
+                    user: client.getSafeUserId(),
+                    type: VoiceBroadcastInfoEventType,
+                    skey: client.getSafeUserId(),
+                    content: {},
+                }),
+            ]);
+        });
+        itShouldReturnFalseFalse();
+    });
+
+    describe("when there is a live broadcast from the current and another user", () => {
+        beforeEach(() => {
+            expectedEvent = addVoiceBroadcastInfoEvent(
+                VoiceBroadcastInfoState.Started,
+                client.getSafeUserId(),
+                client.getDeviceId()!,
+            );
+            addVoiceBroadcastInfoEvent(VoiceBroadcastInfoState.Started, otherUserId, otherDeviceId);
+        });
+
+        itShouldReturnTrueTrue();
+    });
+
+    describe("when there are only stopped info events", () => {
+        beforeEach(() => {
+            addVoiceBroadcastInfoEvent(VoiceBroadcastInfoState.Stopped, client.getSafeUserId(), client.getDeviceId()!);
+            addVoiceBroadcastInfoEvent(VoiceBroadcastInfoState.Stopped, otherUserId, otherDeviceId);
+        });
+
+        itShouldReturnFalseFalse();
+    });
+
+    describe("when there is a live, started broadcast from the current user", () => {
+        beforeEach(() => {
+            expectedEvent = addVoiceBroadcastInfoEvent(
+                VoiceBroadcastInfoState.Started,
+                client.getSafeUserId(),
+                client.getDeviceId()!,
+            );
+        });
+
+        itShouldReturnTrueTrue();
+    });
+
+    describe("when there is a live, paused broadcast from the current user", () => {
+        beforeEach(() => {
+            expectedEvent = addVoiceBroadcastInfoEvent(
+                VoiceBroadcastInfoState.Started,
+                client.getSafeUserId(),
+                client.getDeviceId()!,
+            );
+            addVoiceBroadcastInfoEvent(
+                VoiceBroadcastInfoState.Paused,
+                client.getSafeUserId(),
+                client.getDeviceId()!,
+                expectedEvent,
+            );
+        });
+
+        itShouldReturnTrueTrue();
+    });
+
+    describe("when there is a live, resumed broadcast from the current user", () => {
+        beforeEach(() => {
+            expectedEvent = addVoiceBroadcastInfoEvent(
+                VoiceBroadcastInfoState.Started,
+                client.getSafeUserId(),
+                client.getDeviceId()!,
+            );
+            addVoiceBroadcastInfoEvent(
+                VoiceBroadcastInfoState.Resumed,
+                client.getSafeUserId(),
+                client.getDeviceId()!,
+                expectedEvent,
+            );
+        });
+
+        itShouldReturnTrueTrue();
+    });
+
+    describe("when there was a live broadcast, that has been stopped", () => {
+        beforeEach(() => {
+            const startedEvent = addVoiceBroadcastInfoEvent(
+                VoiceBroadcastInfoState.Started,
+                client.getSafeUserId(),
+                client.getDeviceId()!,
+            );
+            addVoiceBroadcastInfoEvent(
+                VoiceBroadcastInfoState.Stopped,
+                client.getSafeUserId(),
+                client.getDeviceId()!,
+                startedEvent,
+            );
+        });
+
+        itShouldReturnFalseFalse();
+    });
+
+    describe("when there is a live broadcast from another user", () => {
+        beforeEach(() => {
+            expectedEvent = addVoiceBroadcastInfoEvent(VoiceBroadcastInfoState.Started, otherUserId, otherDeviceId);
+        });
+
+        itShouldReturnTrueFalse();
+    });
+});
+```
+
+### test/test-utils/test-utils.ts — mkStubRoom
+```
+export function mkStubRoom(roomId: string = null, name: string, client: MatrixClient): Room {
+    const stubTimeline = { getEvents: () => [] } as unknown as EventTimeline;
+    return {
+        roomId,
+        getReceiptsForEvent: jest.fn().mockReturnValue([]),
+        getMember: jest.fn().mockReturnValue({
+            userId: "@member:domain.bla",
+            name: "Member",
+            rawDisplayName: "Member",
+            roomId: roomId,
+            getAvatarUrl: () => "mxc://avatar.url/image.png",
+            getMxcAvatarUrl: () => "mxc://avatar.url/image.png",
+        }),
+        getMembersWithMembership: jest.fn().mockReturnValue([]),
+        getJoinedMembers: jest.fn().mockReturnValue([]),
+        getJoinedMemberCount: jest.fn().mockReturnValue(1),
+        getInvitedAndJoinedMemberCount: jest.fn().mockReturnValue(1),
+        setUnreadNotificationCount: jest.fn(),
+        getMembers: jest.fn().mockReturnValue([]),
+        getPendingEvents: () => [],
+        getLiveTimeline: jest.fn().mockReturnValue(stubTimeline),
+        getUnfilteredTimelineSet: jest.fn(),
+        findEventById: () => null,
+        getAccountData: () => null,
+        hasMembershipState: () => null,
+        getVersion: () => "1",
+        shouldUpgradeToVersion: () => null,
+        getMyMembership: jest.fn().mockReturnValue("join"),
+        maySendMessage: jest.fn().mockReturnValue(true),
+        currentState: {
+            getStateEvents: jest.fn((_type, key) => (key === undefined ? [] : null)),
+            getMember: jest.fn(),
+            mayClientSendStateEvent: jest.fn().mockReturnValue(true),
+            maySendStateEvent: jest.fn().mockReturnValue(true),
+            maySendRedactionForEvent: jest.fn().mockReturnValue(true),
+            maySendEvent: jest.fn().mockReturnValue(true),
+            members: {},
+            getJoinRule: jest.fn().mockReturnValue(JoinRule.Invite),
+            on: jest.fn(),
+            off: jest.fn(),
+        } as unknown as RoomState,
+        tags: {},
+        setBlacklistUnverifiedDevices: jest.fn(),
+        on: jest.fn(),
+        off: jest.fn(),
+        removeListener: jest.fn(),
+        getDMInviter: jest.fn(),
+        name,
+        normalizedName: normalize(name || ""),
+        getAvatarUrl: () => "mxc://avatar.url/room.png",
+        getMxcAvatarUrl: () => "mxc://avatar.url/room.png",
+        isSpaceRoom: jest.fn().mockReturnValue(false),
+        getType: jest.fn().mockReturnValue(undefined),
+        isElementVideoRoom: jest.fn().mockReturnValue(false),
+        getUnreadNotificationCount: jest.fn(() => 0),
+        getEventReadUpTo: jest.fn(() => null),
+        getCanonicalAlias: jest.fn(),
+        getAltAliases: jest.fn().mockReturnValue([]),
+        timeline: [],
+        getJoinRule: jest.fn().mockReturnValue("invite"),
+        loadMembersIfNeeded: jest.fn(),
+        client,
+        myUserId: client?.getUserId(),
+        canInvite: jest.fn(),
+        getThreads: jest.fn().mockReturnValue([]),
+        eventShouldLiveIn: jest.fn().mockReturnValue({}),
+        createThreadsTimelineSets: jest.fn().mockReturnValue(new Promise(() => {})),
+        fetchRoomThreads: jest.fn().mockReturnValue(new Promise(() => {})),
+    } as unknown as Room;
+}
+```
+
+### test/test-utils/room.ts — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import { MockedObject } from "jest-mock";
+import { MatrixClient, MatrixEvent, EventType, Room } from "matrix-js-sdk/src/matrix";
+
+import { IRoomState } from "../../src/components/structures/RoomView";
+import { TimelineRenderingType } from "../../src/contexts/RoomContext";
+import { Layout } from "../../src/settings/enums/Layout";
+import { mkEvent } from "./test-utils";
+// … lines 24-92 elided by DevLoops (extracted as separate symbols: makeMembershipEvent [function] @25, makeRoomWithStateEvents [function] @36, getRoomContext [function] @52) …
+```
+
+### test/voice-broadcast/utils/retrieveStartedInfoEvent-test.ts — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import { mocked } from "jest-mock";
+import { MatrixClient } from "matrix-js-sdk/src/client";
+import { MatrixEvent, Room } from "matrix-js-sdk/src/matrix";
+
+import {
+    retrieveStartedInfoEvent,
+    VoiceBroadcastInfoEventType,
+    VoiceBroadcastInfoState,
+} from "../../../src/voice-broadcast";
+import { mkEvent, stubClient } from "../../test-utils";
+import { mkVoiceBroadcastInfoStateEvent } from "./test-utils";
+
+describe("retrieveStartedInfoEvent", () => {
+    let client: MatrixClient;
+    let room: Room;
+
+    const mkStartEvent = () => {
+        return mkVoiceBroadcastInfoStateEvent(
+            room.roomId,
+            VoiceBroadcastInfoState.Started,
+            client.getUserId()!,
+            client.deviceId!,
+        );
+    };
+
+    const mkStopEvent = (startEvent: MatrixEvent) => {
+        return mkVoiceBroadcastInfoStateEvent(
+            room.roomId,
+            VoiceBroadcastInfoState.Stopped,
+            client.getUserId()!,
+            client.deviceId!,
+            startEvent,
+        );
+    };
+
+    beforeEach(() => {
+        client = stubClient();
+        room = new Room("!room:example.com", client, client.getUserId()!);
+        mocked(client.getRoom).mockImplementation((roomId: string): Room | null => {
+            if (roomId === room.roomId) return room;
+            return null;
+        });
+    });
+
+    it("when passing a started event, it should return the event", async () => {
+        const event = mkStartEvent();
+        expect(await retrieveStartedInfoEvent(event, client)).toBe(event);
+    });
+
+    it("when passing an event without relation, it should return null", async () => {
+        const event = mkEvent({
+            event: true,
+            type: VoiceBroadcastInfoEventType,
+            user: client.getUserId()!,
+            content: {},
+        });
+        expect(await retrieveStartedInfoEvent(event, client)).toBeNull();
+    });
+
+    it("when the room contains the event, it should return it", async () => {
+        const startEvent = mkStartEvent();
+        const stopEvent = mkStopEvent(startEvent);
+        room.addLiveEvents([startEvent]);
+        expect(await retrieveStartedInfoEvent(stopEvent, client)).toBe(startEvent);
+    });
+
+    it("when the room not contains the event, it should fetch it", async () => {
+        const startEvent = mkStartEvent();
+        const stopEvent = mkStopEvent(startEvent);
+        mocked(client.fetchRoomEvent).mockResolvedValue(startEvent.event);
+        expect((await retrieveStartedInfoEvent(stopEvent, client))?.getId()).toBe(startEvent.getId());
+        expect(client.fetchRoomEvent).toHaveBeenCalledWith(room.roomId, startEvent.getId());
+    });
+});
+```
+
+### test/test-utils/test-utils.ts — createTestClient
+```
+/**
+ * Create a stubbed-out MatrixClient
+ *
+ * @returns {object} MatrixClient stub
+ */
+export function createTestClient(): MatrixClient {
+    const eventEmitter = new EventEmitter();
+    let txnId = 1;
+
+    const client = {
+        getHomeserverUrl: jest.fn(),
+        getIdentityServerUrl: jest.fn(),
+        getDomain: jest.fn().mockReturnValue("matrix.org"),
+        getUserId: jest.fn().mockReturnValue("@userId:matrix.org"),
+        getSafeUserId: jest.fn().mockReturnValue("@userId:matrix.org"),
+        getUserIdLocalpart: jest.fn().mockResolvedValue("userId"),
+        getUser: jest.fn().mockReturnValue({ on: jest.fn() }),
+        getDeviceId: jest.fn().mockReturnValue("ABCDEFGHI"),
+        deviceId: "ABCDEFGHI",
+        getDevices: jest.fn().mockResolvedValue({ devices: [{ device_id: "ABCDEFGHI" }] }),
+        getSessionId: jest.fn().mockReturnValue("iaszphgvfku"),
+        credentials: { userId: "@userId:matrix.org" },
+
+        store: {
+            getPendingEvents: jest.fn().mockResolvedValue([]),
+            setPendingEvents: jest.fn().mockResolvedValue(undefined),
+            storeRoom: jest.fn(),
+            removeRoom: jest.fn(),
+        },
+
+        crypto: {
+            deviceList: {
+                downloadKeys: jest.fn(),
+            },
+        },
+
+        getPushActionsForEvent: jest.fn(),
+        getRoom: jest.fn().mockImplementation((roomId) => mkStubRoom(roomId, "My room", client)),
+        getRooms: jest.fn().mockReturnValue([]),
+        getVisibleRooms: jest.fn().mockReturnValue([]),
+        loginFlows: jest.fn(),
+        on: eventEmitter.on.bind(eventEmitter),
+        off: eventEmitter.off.bind(eventEmitter),
+        removeListener: eventEmitter.removeListener.bind(eventEmitter),
+        emit: eventEmitter.emit.bind(eventEmitter),
+        isRoomEncrypted: jest.fn().mockReturnValue(false),
+        peekInRoom: jest.fn().mockResolvedValue(mkStubRoom(undefined, undefined, undefined)),
+        stopPeeking: jest.fn(),
+
+        paginateEventTimeline: jest.fn().mockResolvedValue(undefined),
+        sendReadReceipt: jest.fn().mockResolvedValue(undefined),
+        getRoomIdForAlias: jest.fn().mockResolvedValue(undefined),
+        getRoomDirectoryVisibility: jest.fn().mockResolvedValue(undefined),
+        getProfileInfo: jest.fn().mockResolvedValue({}),
+        getThirdpartyProtocols: jest.fn().mockResolvedValue({}),
+        getClientWellKnown: jest.fn().mockReturnValue(null),
+        supportsVoip: jest.fn().mockReturnValue(true),
+        getTurnServers: jest.fn().mockReturnValue([]),
+        getTurnServersExpiry: jest.fn().mockReturnValue(2 ^ 32),
+        getThirdpartyUser: jest.fn().mockResolvedValue([]),
+        getAccountData: jest.fn().mockImplementation((type) => {
+            return mkEvent({
+                user: undefined,
+                room: undefined,
+                type,
+                event: true,
+                content: {},
+            });
+        }),
+        mxcUrlToHttp: (mxc) => `http://this.is.a.url/${mxc.substring(6)}`,
+        setAccountData: jest.fn(),
+        setRoomAccountData: jest.fn(),
+        setRoomTopic: jest.fn(),
+        setRoomReadMarkers: jest.fn().mockResolvedValue({}),
+        sendTyping: jest.fn().mockResolvedValue({}),
+        sendMessage: jest.fn().mockResolvedValue({}),
+        sendStateEvent: jest.fn().mockResolvedValue(undefined),
+        getSyncState: jest.fn().mockReturnValue("SYNCING"),
+        generateClientSecret: () => "t35tcl1Ent5ECr3T",
+        isGuest: jest.fn().mockReturnValue(false),
+        getRoomHierarchy: jest.fn().mockReturnValue({
+            rooms: [],
+        }),
+        createRoom: jest.fn().mockResolvedValue({ room_id: "!1:example.org" }),
+        setPowerLevel: jest.fn().mockResolvedValue(undefined),
+        pushRules: {},
+        decryptEventIfNeeded: () => Promise.resolve(),
+        isUserIgnored: jest.fn().mockReturnValue(false),
+        getCapabilities: jest.fn().mockResolvedValue({}),
+        supportsExperimentalThreads: () => false,
+        getRoomUpgradeHistory: jest.fn().mockReturnValue([]),
+        getOpenIdToken: jest.fn().mockResolvedValue(undefined),
+        registerWithIdentityServer: jest.fn().mockResolvedValue({}),
+        getIdentityAccount: jest.fn().mockResolvedValue({}),
+        getTerms: jest.fn().mockResolvedValue({ policies: [] }),
+        doesServerSupportUnstableFeature: jest.fn().mockResolvedValue(undefined),
+        isVersionSupported: jest.fn().mockResolvedValue(undefined),
+        getPushRules: jest.fn().mockResolvedValue(undefined),
+        getPushers: jest.fn().mockResolvedValue({ pushers: [] }),
+        getThreePids: jest.fn().mockResolvedValue({ threepids: [] }),
+        setPusher: jest.fn().mockResolvedValue(undefined),
+        setPushRuleEnabled: jest.fn().mockResolvedValue(undefined),
+        setPushRuleActions: jest.fn().mockResolvedValue(undefined),
+        relations: jest.fn().mockResolvedValue({
+            events: [],
+        }),
+        isCryptoEnabled: jest.fn().mockReturnValue(false),
+        hasLazyLoadMembersEnabled: jest.fn().mockReturnValue(false),
+        isInitialSyncComplete: jest.fn().mockReturnValue(true),
+        downloadKeys: jest.fn(),
+        fetchRoomEvent: jest.fn().mockRejectedValue({}),
+        makeTxnId: jest.fn().mockImplementation(() => `t${txnId++}`),
+        sendToDevice: jest.fn().mockResolvedValue(undefined),
+        queueToDevice: jest.fn().mockResolvedValue(undefined),
+        encryptAndSendToDevices: jest.fn().mockResolvedValue(undefined),
+        cancelPendingEvent: jest.fn(),
+
+        getMediaHandler: jest.fn().mockReturnValue({
+            setVideoInput: jest.fn(),
+            setAudioInput: jest.fn(),
+            setAudioSettings: jest.fn(),
+            stopAllStreams: jest.fn(),
+        } as unknown as MediaHandler),
+        uploadContent: jest.fn(),
+        getEventMapper: () => (opts) => new MatrixEvent(opts),
+        leaveRoomChain: jest.fn((roomId) => ({ [roomId]: null })),
+        doesServerSupportLogoutDevices: jest.fn().mockReturnValue(true),
+        requestPasswordEmailToken: jest.fn().mockRejectedValue({}),
+        setPassword: jest.fn().mockRejectedValue({}),
+        groupCallEventHandler: { groupCalls: new Map<string, GroupCall>() },
+        redactEvent: jest.fn(),
+    } as unknown as MatrixClient;
+
+    client.reEmitter = new ReEmitter(client);
+
+    client.canSupport = new Map();
+    Object.keys(Feature).forEach((feature) => {
+        client.canSupport.set(feature as Feature, ServerSupport.Stable);
+    });
+
+    Object.defineProperty(client, "pollingTurnServers", {
+        configurable: true,
+        get: () => true,
+    });
+    return client;
+}
+```
+
+### test/test-utils/room.ts — makeRoomWithStateEvents
+```
+/**
+ * Creates a room
+ * sets state events on the room
+ * Sets client getRoom to return room
+ * returns room
+ */
+export const makeRoomWithStateEvents = (
+    stateEvents: MatrixEvent[] = [],
+    { roomId, mockClient }: { roomId: string; mockClient: MockedObject<MatrixClient> },
+): Room => {
+    const room1 = new Room(roomId, mockClient, "@user:server.org");
+    room1.currentState.setStateEvents(stateEvents);
+    mockClient.getRoom.mockReturnValue(room1);
+    return room1;
+};
+```
+
+### test/components/structures/PipContainer-test.tsx — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import React from "react";
+import { mocked, Mocked } from "jest-mock";
+import { screen, render, act, cleanup } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MatrixClient, PendingEventOrdering } from "matrix-js-sdk/src/client";
+import { Room } from "matrix-js-sdk/src/models/room";
+import { RoomStateEvent } from "matrix-js-sdk/src/models/room-state";
+import { Widget, ClientWidgetApi } from "matrix-widget-api";
+import { MatrixEvent } from "matrix-js-sdk/src/matrix";
+import { UserEvent } from "@testing-library/user-event/dist/types/setup/setup";
+
+import type { RoomMember } from "matrix-js-sdk/src/models/room-member";
+import {
+    useMockedCalls,
+    MockedCall,
+    mkRoomMember,
+    stubClient,
+    setupAsyncStoreWithClient,
+    resetAsyncStoreWithClient,
+    wrapInMatrixClientContext,
+    wrapInSdkContext,
+    mkRoomCreateEvent,
+    mockPlatformPeg,
+    flushPromises,
+} from "../../test-utils";
+import { MatrixClientPeg } from "../../../src/MatrixClientPeg";
+import { CallStore } from "../../../src/stores/CallStore";
+import { WidgetMessagingStore } from "../../../src/stores/widgets/WidgetMessagingStore";
+import { PipContainer as UnwrappedPipContainer } from "../../../src/components/structures/PipContainer";
+import ActiveWidgetStore from "../../../src/stores/ActiveWidgetStore";
+import DMRoomMap from "../../../src/utils/DMRoomMap";
+import defaultDispatcher from "../../../src/dispatcher/dispatcher";
+import { Action } from "../../../src/dispatcher/actions";
+import { ViewRoomPayload } from "../../../src/dispatcher/payloads/ViewRoomPayload";
+import { TestSdkContext } from "../../TestSdkContext";
+import {
+    VoiceBroadcastInfoState,
+    VoiceBroadcastPlaybacksStore,
+    VoiceBroadcastPreRecording,
+    VoiceBroadcastPreRecordingStore,
+    VoiceBroadcastRecording,
+    VoiceBroadcastRecordingsStore,
+} from "../../../src/voice-broadcast";
+import { mkVoiceBroadcastInfoStateEvent } from "../../voice-broadcast/utils/test-utils";
+import { RoomViewStore } from "../../../src/stores/RoomViewStore";
+import { IRoomStateEventsActionPayload } from "../../../src/actions/MatrixActionCreators";
+import { Container, WidgetLayoutStore } from "../../../src/stores/widgets/WidgetLayoutStore";
+import WidgetStore from "../../../src/stores/WidgetStore";
+import { WidgetType } from "../../../src/widgets/WidgetType";
+import { SdkContextClass } from "../../../src/contexts/SDKContext";
+import { ElementWidgetActions } from "../../../src/stores/widgets/ElementWidgetActions";
+
+describe("PipContainer", () => {
+    useMockedCalls();
+    jest.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});
+
+    let user: UserEvent;
+    let sdkContext: TestSdkContext;
+    let client: Mocked<MatrixClient>;
+    let room: Room;
+    let room2: Room;
+    let alice: RoomMember;
+    let voiceBroadcastRecordingsStore: VoiceBroadcastRecordingsStore;
+    let voiceBroadcastPreRecordingStore: VoiceBroadcastPreRecordingStore;
+    let voiceBroadcastPlaybacksStore: VoiceBroadcastPlaybacksStore;
+
+    const actFlushPromises = async () => {
+        await act(async () => {
+            await flushPromises();
+        });
+    };
+
+    beforeEach(async () => {
+        user = userEvent.setup();
+
+        stubClient();
+        client = mocked(MatrixClientPeg.get());
+        DMRoomMap.makeShared();
+
+        room = new Room("!1:example.org", client, "@alice:example.org", {
+            pendingEventOrdering: PendingEventOrdering.Detached,
+        });
+        alice = mkRoomMember(room.roomId, "@alice:example.org");
+
+        room2 = new Room("!2:example.com", client, "@alice:example.org", {
+            pendingEventOrdering: PendingEventOrdering.Detached,
+        });
+        client.getRoom.mockImplementation((roomId: string) => {
+            if (roomId === room.roomId) return room;
+            if (roomId === room2.roomId) return room2;
+            return null;
+        });
+        client.getRooms.mockReturnValue([room, room2]);
+        client.reEmitter.reEmit(room, [RoomStateEvent.Events]);
+
+        room.currentState.setStateEvents([mkRoomCreateEvent(alice.userId, room.roomId)]);
+        jest.spyOn(room, "getMember").mockImplementation((userId) => (userId === alice.userId ? alice : null));
+
+        room2.currentState.setStateEvents([mkRoomCreateEvent(alice.userId, room2.roomId)]);
+
+        await Promise.all(
+            [CallStore.instance, WidgetMessagingStore.instance].map((store) =>
+                setupAsyncStoreWithClient(store, client),
+            ),
+        );
+
+        sdkContext = new TestSdkContext();
+        // @ts-ignore PipContainer uses SDKContext in the constructor
+        SdkContextClass.instance = sdkContext;
+        voiceBroadcastRecordingsStore = new VoiceBroadcastRecordingsStore();
+        voiceBroadcastPreRecordingStore = new VoiceBroadcastPreRecordingStore();
+        voiceBroadcastPlaybacksStore = new VoiceBroadcastPlaybacksStore(voiceBroadcastRecordingsStore);
+        sdkContext.client = client;
+        sdkContext._VoiceBroadcastRecordingsStore = voiceBroadcastRecordingsStore;
+        sdkContext._VoiceBroadcastPreRecordingStore = voiceBroadcastPreRecordingStore;
+        sdkContext._VoiceBroadcastPlaybacksStore = voiceBroadcastPlaybacksStore;
+    });
+
+    afterEach(async () => {
+        cleanup();
+        await Promise.all([CallStore.instance, WidgetMessagingStore.instance].map(resetAsyncStoreWithClient));
+        client.reEmitter.stopReEmitting(room, [RoomStateEvent.Events]);
+        jest.restoreAllMocks();
+    });
+
+    const renderPip = () => {
+        const PipContainer = wrapInMatrixClientContext(wrapInSdkContext(UnwrappedPipContainer, sdkContext));
+        render(<PipContainer />);
+    };
+
+    const viewRoom = (roomId: string) => {
+        defaultDispatcher.dispatch<ViewRoomPayload>(
+            {
+                action: Action.ViewRoom,
+                room_id: roomId,
+                metricsTrigger: undefined,
+            },
+            true,
+        );
+    };
+
+    const withCall = async (fn: (call: MockedCall) => Promise<void>): Promise<void> => {
+        MockedCall.create(room, "1");
+        const call = CallStore.instance.getCall(room.roomId);
+        if (!(call instanceof MockedCall)) throw new Error("Failed to create call");
+
+        const widget = new Widget(call.widget);
+        WidgetMessagingStore.instance.storeMessaging(widget, room.roomId, {
+            stop: () => {},
+        } as unknown as ClientWidgetApi);
+
+        await act(async () => {
+            await call.connect();
+            ActiveWidgetStore.instance.setWidgetPersistence(widget.id, room.roomId, true);
+        });
+
+        await fn(call);
+
+        cleanup();
+        call.destroy();
+        ActiveWidgetStore.instance.destroyPersistentWidget(widget.id, room.roomId);
+    };
+
+    const withWidget = async (fn: () => Promise<void>): Promise<void> => {
+        act(() => ActiveWidgetStore.instance.setWidgetPersistence("1", room.roomId, true));
+        await fn();
+        cleanup();
+        ActiveWidgetStore.instance.destroyPersistentWidget("1", room.roomId);
+    };
+
+    const makeVoiceBroadcastInfoStateEvent = (): MatrixEvent => {
+        return mkVoiceBroadcastInfoStateEvent(
+            room.roomId,
+            VoiceBroadcastInfoState.Started,
+            alice.userId,
+            client.getDeviceId() || "",
+        );
+    };
+
+    const setUpVoiceBroadcastRecording = () => {
+        const infoEvent = makeVoiceBroadcastInfoStateEvent();
+        const voiceBroadcastRecording = new VoiceBroadcastRecording(infoEvent, client);
+        voiceBroadcastRecordingsStore.setCurrent(voiceBroadcastRecording);
+    };
+
+    const setUpVoiceBroadcastPreRecording = () => {
+        const voiceBroadcastPreRecording = new VoiceBroadcastPreRecording(
+            room,
+            alice,
+            client,
+            voiceBroadcastPlaybacksStore,
+            voiceBroadcastRecordingsStore,
+        );
+        voiceBroadcastPreRecordingStore.setCurrent(voiceBroadcastPreRecording);
+    };
+
+    const setUpRoomViewStore = () => {
+        sdkContext._RoomViewStore = new RoomViewStore(defaultDispatcher, sdkContext);
+    };
+
+    const mkVoiceBroadcast = (room: Room): MatrixEvent => {
+        const infoEvent = makeVoiceBroadcastInfoStateEvent();
+        room.currentState.setStateEvents([infoEvent]);
+        defaultDispatcher.dispatch<IRoomStateEventsActionPayload>(
+            {
+                action: "MatrixActions.RoomState.events",
+                event: infoEvent,
+                state: room.currentState,
+                lastStateEvent: null,
+            },
+            true,
+        );
+        return infoEvent;
+    };
+
+    it("hides if there's no content", () => {
+        renderPip();
+        expect(screen.queryByRole("complementary")).toBeNull();
+    });
+
+    it("shows an active call with back and leave buttons", async () => {
+        renderPip();
+
+        await withCall(async (call) => {
+            screen.getByRole("complementary");
+
+            // The return button should jump to the call
+            const dispatcherSpy = jest.fn();
+            const dispatcherRef = defaultDispatcher.register(dispatcherSpy);
+            await user.click(screen.getByRole("button", { name: "Back" }));
+            expect(dispatcherSpy).toHaveBeenCalledWith({
+                action: Action.ViewRoom,
+                room_id: room.roomId,
+                view_call: true,
+                metricsTrigger: expect.any(String),
+            });
+            defaultDispatcher.unregister(dispatcherRef);
+
+            // The leave button should disconnect from the call
+            const disconnectSpy = jest.spyOn(call, "disconnect");
+            await user.click(screen.getByRole("button", { name: "Leave" }));
+            expect(disconnectSpy).toHaveBeenCalled();
+        });
+    });
+
+    it("shows a persistent widget with back button when viewing the room", async () => {
+        setUpRoomViewStore();
+        viewRoom(room.roomId);
+        const widget = WidgetStore.instance.addVirtualWidget(
+            {
+                id: "1",
+                creatorUserId: "@alice:exaxmple.org",
+                type: WidgetType.CUSTOM.preferred,
+                url: "https://example.org",
+                name: "Example widget",
+            },
+            room.roomId,
+        );
+        renderPip();
+
+        await withWidget(async () => {
+            screen.getByRole("complementary");
+
+            // The return button should maximize the widget
+            const moveSpy = jest.spyOn(WidgetLayoutStore.instance, "moveToContainer");
+            await user.click(screen.getByRole("button", { name: "Back" }));
+            expect(moveSpy).toHaveBeenCalledWith(room, widget, Container.Center);
+
+            expect(screen.queryByRole("button", { name: "Leave" })).toBeNull();
+        });
+
+        WidgetStore.instance.removeVirtualWidget("1", room.roomId);
+    });
+
+    it("shows a persistent Jitsi widget with back and leave buttons when not viewing the room", async () => {
+        mockPlatformPeg({ supportsJitsiScreensharing: () => true });
+        setUpRoomViewStore();
+        viewRoom(room2.roomId);
+        const widget = WidgetStore.instance.addVirtualWidget(
+            {
+                id: "1",
+                creatorUserId: "@alice:exaxmple.org",
+                type: WidgetType.JITSI.preferred,
+                url: "https://meet.example.org",
+                name: "Jitsi example",
+            },
+            room.roomId,
+        );
+        renderPip();
+
+        await withWidget(async () => {
+            screen.getByRole("complementary");
+
+            // The return button should view the room
+            const dispatcherSpy = jest.fn();
+            const dispatcherRef = defaultDispatcher.register(dispatcherSpy);
+            await user.click(screen.getByRole("button", { name: "Back" }));
+            expect(dispatcherSpy).toHaveBeenCalledWith({
+                action: Action.ViewRoom,
+                room_id: room.roomId,
+                metricsTrigger: expect.any(String),
+            });
+            defaultDispatcher.unregister(dispatcherRef);
+
+            // The leave button should hangup the call
+            const sendSpy = jest
+                .fn<
+                    ReturnType<ClientWidgetApi["transport"]["send"]>,
+                    Parameters<ClientWidgetApi["transport"]["send"]>
+                >()
+                .mockResolvedValue({});
+            const mockMessaging = { transport: { send: sendSpy }, stop: () => {} } as unknown as ClientWidgetApi;
+            WidgetMessagingStore.instance.storeMessaging(new Widget(widget), room.roomId, mockMessaging);
+            await user.click(screen.getByRole("button", { name: "Leave" }));
+            expect(sendSpy).toHaveBeenCalledWith(ElementWidgetActions.HangupCall, {});
+        });
+
+        WidgetStore.instance.removeVirtualWidget("1", room.roomId);
+    });
+
+    describe("when there is a voice broadcast recording and pre-recording", () => {
+        beforeEach(async () => {
+            setUpVoiceBroadcastPreRecording();
+            setUpVoiceBroadcastRecording();
+            renderPip();
+            await actFlushPromises();
+        });
+
+        it("should render the voice broadcast recording PiP", () => {
+            // check for the „Live“ badge to be present
+            expect(screen.queryByText("Live")).toBeInTheDocument();
+        });
+
+        it("and a call it should show both, the call and the recording", async () => {
+            await withCall(async () => {
+                // Broadcast: Check for the „Live“ badge to be present
+                expect(screen.queryByText("Live")).toBeInTheDocument();
+                // Call: Check for the „Leave“ button to be present
+                screen.getByRole("button", { name: "Leave" });
+            });
+        });
+    });
+
+    describe("when there is a voice broadcast playback and pre-recording", () => {
+        beforeEach(async () => {
+            mkVoiceBroadcast(room);
+            setUpVoiceBroadcastPreRecording();
+            renderPip();
+            await actFlushPromises();
+        });
+
+        it("should render the voice broadcast pre-recording PiP", () => {
+            // check for the „Go live“ button
+            expect(screen.queryByText("Go live")).toBeInTheDocument();
+        });
+    });
+
+    describe("when there is a voice broadcast pre-recording", () => {
+        beforeEach(async () => {
+            setUpVoiceBroadcastPreRecording();
+            renderPip();
+            await actFlushPromises();
+        });
+
+        it("should render the voice broadcast pre-recording PiP", () => {
+            // check for the „Go live“ button
+            expect(screen.queryByText("Go live")).toBeInTheDocument();
+        });
+    });
+
+    describe("when listening to a voice broadcast in a room and then switching to another room", () => {
+        beforeEach(async () => {
+            setUpRoomViewStore();
+            viewRoom(room.roomId);
+            mkVoiceBroadcast(room);
+            await actFlushPromises();
+
+            expect(voiceBroadcastPlaybacksStore.getCurrent()).toBeTruthy();
+
+            await voiceBroadcastPlaybacksStore.getCurrent()?.start();
+            viewRoom(room2.roomId);
+            renderPip();
+        });
+
+        it("should render the small voice broadcast playback PiP", () => {
+            // check for the „pause voice broadcast“ button
+            expect(screen.getByLabelText("pause voice broadcast")).toBeInTheDocument();
+            // check for the absence of the „30s forward“ button
+            expect(screen.queryByLabelText("30s forward")).not.toBeInTheDocument();
+        });
+    });
+
+    describe("when viewing a room with a live voice broadcast", () => {
+        let startEvent!: MatrixEvent;
+
+        beforeEach(async () => {
+            setUpRoomViewStore();
+            viewRoom(room.roomId);
+            startEvent = mkVoiceBroadcast(room);
+            renderPip();
+            await actFlushPromises();
+        });
+
+        it("should render the voice broadcast playback pip", () => {
+            // check for the „resume voice broadcast“ button
+            expect(screen.queryByLabelText("play voice broadcast")).toBeInTheDocument();
+        });
+
+        describe("and the broadcast stops", () => {
+            beforeEach(async () => {
+                const stopEvent = mkVoiceBroadcastInfoStateEvent(
+                    room.roomId,
+                    VoiceBroadcastInfoState.Stopped,
+                    alice.userId,
+                    client.getDeviceId() || "",
+                    startEvent,
+                );
+
+                await act(async () => {
+                    room.currentState.setStateEvents([stopEvent]);
+                    defaultDispatcher.dispatch<IRoomStateEventsActionPayload>(
+                        {
+                            action: "MatrixActions.RoomState.events",
+                            event: stopEvent,
+                            state: room.currentState,
+                            lastStateEvent: stopEvent,
+                        },
+                        true,
+                    );
+                    await flushPromises();
+                });
+            });
+
+            it("should not render the voice broadcast playback pip", () => {
+                // check for the „resume voice broadcast“ button
+                expect(screen.queryByLabelText("play voice broadcast")).not.toBeInTheDocument();
+            });
+        });
+
+        describe("and leaving the room", () => {
+            beforeEach(async () => {
+                await act(async () => {
+                    viewRoom(room2.roomId);
+                    await flushPromises();
+                });
+            });
+
+            it("should not render the voice broadcast playback pip", () => {
+                // check for the „resume voice broadcast“ button
+                expect(screen.queryByLabelText("play voice broadcast")).not.toBeInTheDocument();
+            });
+        });
+    });
+});
+```
+
+### test/test-utils/test-utils.ts — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import EventEmitter from "events";
+import { mocked, MockedObject } from "jest-mock";
+import { MatrixEvent } from "matrix-js-sdk/src/models/event";
+import { JoinRule } from "matrix-js-sdk/src/@types/partials";
+import {
+    Room,
+    User,
+    IContent,
+    IEvent,
+    RoomMember,
+    MatrixClient,
+    EventTimeline,
+    RoomState,
+    EventType,
+    IEventRelation,
+    IUnsigned,
+    IPusher,
+    RoomType,
+    KNOWN_SAFE_ROOM_VERSION,
+} from "matrix-js-sdk/src/matrix";
+import { normalize } from "matrix-js-sdk/src/utils";
+import { ReEmitter } from "matrix-js-sdk/src/ReEmitter";
+import { MediaHandler } from "matrix-js-sdk/src/webrtc/mediaHandler";
+import { Feature, ServerSupport } from "matrix-js-sdk/src/feature";
+import { CryptoBackend } from "matrix-js-sdk/src/common-crypto/CryptoBackend";
+import { IEventDecryptionResult } from "matrix-js-sdk/src/@types/crypto";
+
+import type { GroupCall } from "matrix-js-sdk/src/webrtc/groupCall";
+import { MatrixClientPeg as peg } from "../../src/MatrixClientPeg";
+import { makeType } from "../../src/utils/TypeUtils";
+import { ValidatedServerConfig } from "../../src/utils/ValidatedServerConfig";
+import { EnhancedMap } from "../../src/utils/maps";
+import { AsyncStoreWithClient } from "../../src/stores/AsyncStoreWithClient";
+import MatrixClientBackedSettingsHandler from "../../src/settings/handlers/MatrixClientBackedSettingsHandler";
+// … lines 51-557 elided by DevLoops (extracted as separate symbols: stubClient [function] @52, createTestClient [function] @79, MakeEventPassThruProps [type] @226, MakeEventProps [type] @233, mkRoomCreateEvent [function] @243, mkEvent [function] @257, mkEncryptedEvent [function] @321, mkMembership [function] @366, +5 more) …
+// These methods make some use of some private methods on the AsyncStoreWithClient to simplify getting into a consistent
+// ready state without needing to wire up a dispatcher and pretend to be a js-sdk client.
+// … lines 560-669 elided by DevLoops (extracted as separate symbols: setupAsyncStoreWithClient [function] @561, resetAsyncStoreWithClient [function] @568, mockStateEventImplementation [function] @573, mkRoom [function] @591, upsertRoomStateEvents [function] @602, mkSpace [function] @620, mkRoomMemberJoinEvent [function] @647, mkPusher [function] @660) …
+```
+
+### src/voice-broadcast/utils/checkVoiceBroadcastPreConditions.tsx — <module>
+```
+/*
+Copyright 2022 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import React from "react";
+import { MatrixClient, Room } from "matrix-js-sdk/src/matrix";
+import { SyncState } from "matrix-js-sdk/src/sync";
+
+import { hasRoomLiveVoiceBroadcast, VoiceBroadcastInfoEventType, VoiceBroadcastRecordingsStore } from "..";
+import InfoDialog from "../../components/views/dialogs/InfoDialog";
+import { _t } from "../../languageHandler";
+import Modal from "../../Modal";
+// … lines 25-118 elided by DevLoops (extracted as separate symbols: showAlreadyRecordingDialog [function] @26, showInsufficientPermissionsDialog [function] @41, showOthersAlreadyRecordingDialog [function] @56, showNoConnectionDialog [function] @71, checkVoiceBroadcastPreConditions [function] @81) …
+```
+
+## Now write a test of your own
+
+For this one answer the rule "Do not write or change tests" does not apply. Write one new test file that checks what the task asks for. It will be run now, with the repository's own test runner, on the code as it is with your changes.
+
+- Put the file where the repository keeps its tests and name it the way they are named, so the runner finds it. Follow the tests shown above: the same imports, fixtures and helpers. Use nothing that is not in the repository.
+- Build the test on the fixtures and helpers of the repository that you were shown. Do not make a stand-in of your own for an object that the repository's fixtures give you: a stand-in behaves the way you expect, and the real object may not.
+- Take every expected result from the text of the task, not from your diff. The diff only tells you where things are and what they are called.
+- Check each thing the task demands, and each example the task gives.
+- Keep it small and quick: no network, no waiting.
+
+You have no tools here: you cannot run commands, list folders or open files, and a request to do so is not carried out. Everything you can see of the repository is above. Write the test from that, in this answer.
+
+Answer with one edit block that makes the file: its FILE line, an empty SEARCH part, and the whole file as the new text. Change no other file.

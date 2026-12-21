@@ -1,0 +1,1908 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# Title `gather_facts` does not consistently apply module-specific defaults
+
+## Description
+
+The `gather_facts` action plugin may omit `module_defaults` configured for the facts module it executes, particularly when that module is resolved through a short name, fully qualified collection name, or `ansible.legacy.*` alias.
+
+In smart mode, resolving the facts module for the current network OS may also alter the configured `FACTS_MODULES` value. This can affect later configuration lookups and cause facts gathering to use incomplete or unexpected arguments.
+
+## Requirements
+- `gather_facts` must apply `module_defaults` defined for the facts module it ultimately executes.
+
+- Module defaults must resolve correctly when the facts module is referenced by its short name or by its fully qualified collection name.
+
+- Defaults must be resolved using the redirection information associated with the target facts module rather than the redirect context of the `gather_facts` action.
+
+- In smart mode, `gather_facts` must select the appropriate facts module for the current network OS.
+
+- Resolving a smart facts module must not modify the configured `FACTS_MODULES` value or add state to `task_vars` that changes subsequent configuration lookups.
+
+- Each facts module resolved in smart mode must be processed exactly once using the original task variables.
+
+## New Interfaces
+No new interfaces are introduced
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/plugins/action/gather_facts.py — run (starts at line 58)
+```
+def run(self, tmp=None, task_vars=None):
+
+        self._supports_check_mode = True
+
+        result = super(ActionModule, self).run(tmp, task_vars)
+        result['ansible_facts'] = {}
+
+        modules = C.config.get_config_value('FACTS_MODULES', variables=task_vars)
+        parallel = task_vars.pop('ansible_facts_parallel', self._task.args.pop('parallel', None))
+        if 'smart' in modules:
+            connection_map = C.config.get_config_value('CONNECTION_FACTS_MODULES', variables=task_vars)
+            network_os = self._task.args.get('network_os', task_vars.get('ansible_network_os', task_vars.get('ansible_facts', {}).get('network_os')))
+            modules.extend([connection_map.get(network_os or self._connection._load_name, 'ansible.legacy.setup')])
+            modules.pop(modules.index('smart'))
+
+        failed = {}
+        skipped = {}
+
+        if parallel is None and len(modules) >= 1:
+            parallel = True
+        else:
+            parallel = boolean(parallel)
+
+        if parallel:
+            # serially execute each module
+            for fact_module in modules:
+                # just one module, no need for fancy async
+                mod_args = self._get_module_args(fact_module, task_vars)
+                res = self._execute_module(module_name=fact_module, module_args=mod_args, task_vars=task_vars, wrap_async=False)
+                if res.get('failed', False):
+                    failed[fact_module] = res
+                elif res.get('skipped', False):
+                    skipped[fact_module] = res
+                else:
+                    result = self._combine_task_result(result, res)
+
+            self._remove_tmp_path(self._connection._shell.tmpdir)
+        else:
+            # do it async
+            jobs = {}
+            for fact_module in modules:
+                mod_args = self._get_module_args(fact_module, task_vars)
+                self._display.vvvv("Running %s" % fact_module)
+                jobs[fact_module] = (self._execute_module(module_name=fact_module, module_args=mod_args, task_vars=task_vars, wrap_async=True))
+
+            while jobs:
+                for module in jobs:
+                    poll_args = {'jid': jobs[module]['ansible_job_id'], '_async_dir': os.path.dirname(jobs[module]['results_file'])}
+                    res = self._execute_module(module_name='ansible.legacy.async_status', module_args=poll_args, task_vars=task_vars, wrap_async=False)
+                    if res.get('finished', 0) == 1:
+                        if res.get('failed', False):
+                            failed[module] = res
+                        elif res.get('skipped', False):
+                            skipped[module] = res
+                        else:
+                            result = self._combine_task_result(result, res)
+                        del jobs[module]
+                        break
+                    else:
+                        time.sleep(0.1)
+                else:
+                    time.sleep(0.5)
+
+        if skipped:
+            result['msg'] = "The following modules were skipped: %s\n" % (', '.join(skipped.keys()))
+            result['skipped_modules'] = skipped
+            if len(skipped) == len(modules):
+                result['skipped'] = True
+
+        if failed:
+            result['failed'] = True
+            result['msg'] = "The following modules failed to execute: %s\n" % (', '.join(failed.keys()))
+            result['failed_modules'] = failed
+
+        # tell executor facts were gathered
+        result['ansible_facts']['_ansible_facts_gathered'] = True
+
+        # hack to keep --verbose from showing all the setup module result
+        result['_ansible_verbose_override'] = True
+
+        return result
+```
+
+### lib/ansible/plugins/action/gather_facts.py — _get_module_args (starts at line 19)
+```
+def _get_module_args(self, fact_module, task_vars):
+
+        mod_args = self._task.args.copy()
+
+        # deal with 'setup specific arguments'
+        if fact_module not in C._ACTION_SETUP:
+            # network facts modules must support gather_subset
+            if self._connection._load_name not in ('network_cli', 'httpapi', 'netconf'):
+                subset = mod_args.pop('gather_subset', None)
+                if subset not in ('all', ['all']):
+                    self._display.warning('Ignoring subset(%s) for %s' % (subset, fact_module))
+
+            timeout = mod_args.pop('gather_timeout', None)
+            if timeout is not None:
+                self._display.warning('Ignoring timeout(%s) for %s' % (timeout, fact_module))
+
+            fact_filter = mod_args.pop('filter', None)
+            if fact_filter is not None:
+                self._display.warning('Ignoring filter(%s) for %s' % (fact_filter, fact_module))
+
+        # Strip out keys with ``None`` values, effectively mimicking ``omit`` behavior
+        # This ensures we don't pass a ``None`` value as an argument expecting a specific type
+        mod_args = dict((k, v) for k, v in mod_args.items() if v is not None)
+
+        # handle module defaults
+        mod_args = get_action_args_with_defaults(fact_module, mod_args, self._task.module_defaults, self._templar, self._task._ansible_internal_redirect_list)
+
+        return mod_args
+```
+
+### test/units/plugins/action/test_gather_facts.py — test_network_gather_facts_fqcn (starts at line 69)
+```
+def test_network_gather_facts_fqcn(self, mock_collection_metadata):
+        self.fqcn_task_vars = {'ansible_network_os': 'cisco.ios.ios'}
+        self.task.action = 'gather_facts'
+        self.task._ansible_internal_redirect_list = ['cisco.ios.ios_facts']
+        self.task.async_val = False
+        self.task.args = {'gather_subset': 'min'}
+        self.task.module_defaults = [{'cisco.ios.ios_facts': {'gather_subset': 'min'}}]
+
+        plugin = ActionModule(self.task, self.connection, self.play_context, loader=None, templar=self.templar, shared_loader_obj=None)
+        plugin._execute_module = MagicMock()
+
+        res = plugin.run(task_vars=self.fqcn_task_vars)
+        self.assertEqual(res['ansible_facts']['_ansible_facts_gathered'], True)
+
+        mod_args = plugin._get_module_args('cisco.ios.ios_facts', task_vars=self.fqcn_task_vars)
+        self.assertEqual(mod_args['gather_subset'], 'min')
+
+        facts_modules = C.config.get_config_value('FACTS_MODULES', variables=self.fqcn_task_vars)
+        self.assertEqual(facts_modules, ['cisco.ios.ios_facts'])
+```
+
+### test/units/plugins/action/test_gather_facts.py — test_network_gather_facts (starts at line 48)
+```
+def test_network_gather_facts(self):
+        self.task_vars = {'ansible_network_os': 'ios'}
+        self.task.action = 'gather_facts'
+        self.task.async_val = False
+        self.task._ansible_internal_redirect_list = []
+        self.task.args = {'gather_subset': 'min'}
+        self.task.module_defaults = [{'ios_facts': {'gather_subset': 'min'}}]
+
+        plugin = ActionModule(self.task, self.connection, self.play_context, loader=None, templar=self.templar, shared_loader_obj=None)
+        plugin._execute_module = MagicMock()
+
+        res = plugin.run(task_vars=self.task_vars)
+        self.assertEqual(res['ansible_facts']['_ansible_facts_gathered'], True)
+
+        mod_args = plugin._get_module_args('ios_facts', task_vars=self.task_vars)
+        self.assertEqual(mod_args['gather_subset'], 'min')
+
+        facts_modules = C.config.get_config_value('FACTS_MODULES', variables=self.task_vars)
+        self.assertEqual(facts_modules, ['ansible.legacy.ios_facts'])
+```
+
+### test/units/plugins/action/test_gather_facts.py — TestNetworkFacts (starts at line 33)
+```
+class TestNetworkFacts(unittest.TestCase):
+    task = MagicMock(Task)
+    play_context = MagicMock()
+    play_context.check_mode = False
+    connection = MagicMock()
+    fake_loader = DictDataLoader({
+    })
+    templar = Templar(loader=fake_loader)
+
+    def setUp(self):
+        pass
+
+    def tearDown(self):
+        pass
+
+    def test_network_gather_facts(self):
+        self.task_vars = {'ansible_network_os': 'ios'}
+        self.task.action = 'gather_facts'
+        self.task.async_val = False
+        self.task._ansible_internal_redirect_list = []
+        self.task.args = {'gather_subset': 'min'}
+        self.task.module_defaults = [{'ios_facts': {'gather_subset': 'min'}}]
+
+        plugin = ActionModule(self.task, self.connection, self.play_context, loader=None, templar=self.templar, shared_loader_obj=None)
+        plugin._execute_module = MagicMock()
+
+        res = plugin.run(task_vars=self.task_vars)
+        self.assertEqual(res['ansible_facts']['_ansible_facts_gathered'], True)
+
+        mod_args = plugin._get_module_args('ios_facts', task_vars=self.task_vars)
+        self.assertEqual(mod_args['gather_subset'], 'min')
+
+        facts_modules = C.config.get_config_value('FACTS_MODULES', variables=self.task_vars)
+        self.assertEqual(facts_modules, ['ansible.legacy.ios_facts'])
+
+    @patch.object(module_common, '_get_collection_metadata', return_value={})
+    def test_network_gather_facts_fqcn(self, mock_collection_metadata):
+        self.fqcn_task_vars = {'ansible_network_os': 'cisco.ios.ios'}
+        self.task.action = 'gather_facts'
+        self.task._ansible_internal_redirect_list = ['cisco.ios.ios_facts']
+        self.task.async_val = False
+        self.task.args = {'gather_subset': 'min'}
+        self.task.module_defaults = [{'cisco.ios.ios_facts': {'gather_subset': 'min'}}]
+
+        plugin = ActionModule(self.task, self.connection, self.play_context, loader=None, templar=self.templar, shared_loader_obj=None)
+        plugin._execute_module = MagicMock()
+
+        res = plugin.run(task_vars=self.fqcn_task_vars)
+        self.assertEqual(res['ansible_facts']['_ansible_facts_gathered'], True)
+
+        mod_args = plugin._get_module_args('cisco.ios.ios_facts', task_vars=self.fqcn_task_vars)
+        self.assertEqual(mod_args['gather_subset'], 'min')
+
+        facts_modules = C.config.get_config_value('FACTS_MODULES', variables=self.fqcn_task_vars)
+        self.assertEqual(facts_modules, ['cisco.ios.ios_facts'])
+```
+
+### lib/ansible/parsing/mod_args.py — <module>
+```
+# (c) 2014 Michael DeHaan, <michael@ansible.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 20-21 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @20) …
+import ansible.constants as C
+from ansible.errors import AnsibleParserError, AnsibleError, AnsibleAssertionError
+from ansible.module_utils.six import iteritems, string_types
+from ansible.module_utils._text import to_text
+from ansible.parsing.splitter import parse_kv, split_args
+from ansible.plugins.loader import module_loader, action_loader
+from ansible.template import Templar
+from ansible.utils.fqcn import add_internal_fqcns
+from ansible.utils.sentinel import Sentinel
+# … lines 31-347 elided by DevLoops (extracted as separate symbols: FREEFORM_ACTIONS [constant] @33, RAW_PARAM_MODULES [constant] @36, BUILTIN_TASKS [constant] @49, ModuleArgsParser [ClassDef] @59, __init__ [FunctionDef] @106, _split_module_string [FunctionDef] @125, _normalize_parameters [FunctionDef] @139, _normalize_new_style_args [FunctionDef] @194, +2 more) …
+```
+
+### test/units/plugins/action/test_gather_facts.py — <module>
+```
+# (c) 2016, Saran Ahluwalia <ahlusar.ahluwalia@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 19-20 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @19) …
+from units.compat import unittest
+from units.compat.mock import MagicMock, patch
+
+from ansible import constants as C
+from ansible.plugins.action.gather_facts import ActionModule
+from ansible.playbook.task import Task
+from ansible.template import Templar
+import ansible.executor.module_common as module_common
+
+from units.mock.loader import DictDataLoader
+# … lines 31-87 elided by DevLoops (extracted as separate symbols: TestNetworkFacts [ClassDef] @33, task [variable] @34, play_context [variable] @35, play_context.check_mode [variable] @36, connection [variable] @37, fake_loader [variable] @38, templar [variable] @40, setUp [FunctionDef] @42, +3 more) …
+```
+
+### lib/ansible/plugins/action/gather_facts.py — ActionModule
+```
+class ActionModule(ActionBase):
+    def _get_module_args(self, fact_module, task_vars):
+        ...
+    def _combine_task_result(self, result, task_result):
+        ...
+    def run(self, tmp=None, task_vars=None):
+        ...
+```
+
+### lib/ansible/executor/module_common.py — get_action_args_with_defaults
+```
+def get_action_args_with_defaults(action, args, defaults, templar, redirected_names=None):
+    group_collection_map = {
+        'acme': ['community.crypto'],
+        'aws': ['amazon.aws', 'community.aws'],
+        'azure': ['azure.azcollection'],
+        'cpm': ['wti.remote'],
+        'docker': ['community.general', 'community.docker'],
+        'gcp': ['google.cloud'],
+        'k8s': ['community.kubernetes', 'community.general', 'community.kubevirt', 'community.okd', 'kubernetes.core'],
+        'os': ['openstack.cloud'],
+        'ovirt': ['ovirt.ovirt', 'community.general'],
+        'vmware': ['community.vmware'],
+        'testgroup': ['testns.testcoll', 'testns.othercoll', 'testns.boguscoll']
+    }
+
+    if not redirected_names:
+        redirected_names = [action]
+
+    tmp_args = {}
+    module_defaults = {}
+
+    # Merge latest defaults into dict, since they are a list of dicts
+    if isinstance(defaults, list):
+        for default in defaults:
+            module_defaults.update(default)
+
+    # if I actually have defaults, template and merge
+    if module_defaults:
+        module_defaults = templar.template(module_defaults)
+
+        # deal with configured group defaults first
+        for default in module_defaults:
+            if not default.startswith('group/'):
+                continue
+
+            group_name = default.split('group/')[-1]
+
+            for collection_name in group_collection_map.get(group_name, []):
+                try:
+                    action_group = _get_collection_metadata(collection_name).get('action_groups', {})
+                except ValueError:
+                    # The collection may not be installed
+                    continue
+
+                if any(name for name in redirected_names if name in action_group):
+                    tmp_args.update((module_defaults.get('group/%s' % group_name) or {}).copy())
+
+        # handle specific action defaults
+        for action in redirected_names:
+            if action in module_defaults:
+                tmp_args.update(module_defaults[action].copy())
+
+    # direct args override all
+    tmp_args.update(args)
+
+    return tmp_args
+```
+
+### lib/ansible/plugins/action/__init__.py — _execute_module
+```
+def _execute_module(self, module_name=None, module_args=None, tmp=None, task_vars=None, persist_files=False, delete_remote_tmp=None, wrap_async=False):
+        '''
+        Transfer and run a module along with its arguments.
+        '''
+        if tmp is not None:
+            display.warning('_execute_module no longer honors the tmp parameter. Action plugins'
+                            ' should set self._connection._shell.tmpdir to share the tmpdir')
+        del tmp  # No longer used
+        if delete_remote_tmp is not None:
+            display.warning('_execute_module no longer honors the delete_remote_tmp parameter.'
+                            ' Action plugins should check self._connection._shell.tmpdir to'
+                            ' see if a tmpdir existed before they were called to determine'
+                            ' if they are responsible for removing it.')
+        del delete_remote_tmp  # No longer used
+
+        tmpdir = self._connection._shell.tmpdir
+
+        # We set the module_style to new here so the remote_tmp is created
+        # before the module args are built if remote_tmp is needed (async).
+        # If the module_style turns out to not be new and we didn't create the
+        # remote tmp here, it will still be created. This must be done before
+        # calling self._update_module_args() so the module wrapper has the
+        # correct remote_tmp value set
+        if not self._is_pipelining_enabled("new", wrap_async) and tmpdir is None:
+            self._make_tmp_path()
+            tmpdir = self._connection._shell.tmpdir
+
+        if task_vars is None:
+            task_vars = dict()
+
+        # if a module name was not specified for this execution, use the action from the task
+        if module_name is None:
+            module_name = self._task.action
+        if module_args is None:
+            module_args = self._task.args
+
+        self._update_module_args(module_name, module_args, task_vars)
+
+        # FIXME: convert async_wrapper.py to not rely on environment variables
+        # make sure we get the right async_dir variable, backwards compatibility
+        # means we need to lookup the env value ANSIBLE_ASYNC_DIR first
+        remove_async_dir = None
+        if wrap_async or self._task.async_val:
+            env_async_dir = [e for e in self._task.environment if
+                             "ANSIBLE_ASYNC_DIR" in e]
+            if len(env_async_dir) > 0:
+                msg = "Setting the async dir from the environment keyword " \
+                      "ANSIBLE_ASYNC_DIR is deprecated. Set the async_dir " \
+                      "shell option instead"
+                self._display.deprecated(msg, "2.12", collection_name='ansible.builtin')
+            else:
+                # ANSIBLE_ASYNC_DIR is not set on the task, we get the value
+                # from the shell option and temporarily add to the environment
+                # list for async_wrapper to pick up
+                async_dir = self.get_shell_option('async_dir', default="~/.ansible_async")
+                remove_async_dir = len(self._task.environment)
+                self._task.environment.append({"ANSIBLE_ASYNC_DIR": async_dir})
+
+        # FUTURE: refactor this along with module build process to better encapsulate "smart wrapper" functionality
+        (module_style, shebang, module_data, module_path) = self._configure_module(module_name=module_name, module_args=module_args, task_vars=task_vars)
+        display.vvv("Using module file %s" % module_path)
+        if not shebang and module_style != 'binary':
+            raise AnsibleError("module (%s) is missing interpreter line" % module_name)
+
+        self._used_interpreter = shebang
+        remote_module_path = None
+
+        if not self._is_pipelining_enabled(module_style, wrap_async):
+            # we might need remote tmp dir
+            if tmpdir is None:
+                self._make_tmp_path()
+                tmpdir = self._connection._shell.tmpdir
+
+            remote_module_filename = self._connection._shell.get_remote_filename(module_path)
+            remote_module_path = self._connection._shell.join_path(tmpdir, 'AnsiballZ_%s' % remote_module_filename)
+
+        args_file_path = None
+        if module_style in ('old', 'non_native_want_json', 'binary'):
+            # we'll also need a tmp file to hold our module arguments
+            args_file_path = self._connection._shell.join_path(tmpdir, 'args')
+
+        if remote_module_path or module_style != 'new':
+            display.debug("transferring module to remote %s" % remote_module_path)
+            if module_style == 'binary':
+                self._transfer_file(module_path, remote_module_path)
+            else:
+                self._transfer_data(remote_module_path, module_data)
+            if module_style == 'old':
+                # we need to dump the module args to a k=v string in a file on
+                # the remote system, which can be read and parsed by the module
+                args_data = ""
+                for k, v in iteritems(module_args):
+                    args_data += '%s=%s ' % (k, shlex_quote(text_type(v)))
+                self._transfer_data(args_file_path, args_data)
+            elif module_style in ('non_native_want_json', 'binary'):
+                self._transfer_data(args_file_path, json.dumps(module_args))
+            display.debug("done transferring module to remote")
+
+        environment_string = self._compute_environment_string()
+
+        # remove the ANSIBLE_ASYNC_DIR env entry if we added a temporary one for
+        # the async_wrapper task - this is so the async_status plugin doesn't
+        # fire a deprecation warning when it runs after this task
+        if remove_async_dir is not None:
+            del self._task.environment[remove_async_dir]
+
+        remote_files = []
+        if tmpdir and remote_module_path:
+            remote_files = [tmpdir, remote_module_path]
+
+        if args_file_path:
+            remote_files.append(args_file_path)
+
+        sudoable = True
+        in_data = None
+        cmd = ""
+
+        if wrap_async and not self._connection.always_pipeline_modules:
+            # configure, upload, and chmod the async_wrapper module
+            (async_module_style, shebang, async_module_data, async_module_path) = self._configure_module(
+                module_name='ansible.legacy.async_wrapper', module_args=dict(), task_vars=task_vars)
+            async_module_remote_filename = self._connection._shell.get_remote_filename(async_module_path)
+            remote_async_module_path = self._connection._shell.join_path(tmpdir, async_module_remote_filename)
+            self._transfer_data(remote_async_module_path, async_module_data)
+            remote_files.append(remote_async_module_path)
+
+            async_limit = self._task.async_val
+            async_jid = str(random.randint(0, 999999999999))
+
+            # call the interpreter for async_wrapper directly
+            # this permits use of a script for an interpreter on non-Linux platforms
+            # TODO: re-implement async_wrapper as a regular module to avoid this special case
+            interpreter = shebang.replace('#!', '').strip()
+            async_cmd = [interpreter, remote_async_module_path, async_jid, async_limit, remote_module_path]
+
+            if environment_string:
+                async_cmd.insert(0, environment_string)
+
+            if args_file_path:
+                async_cmd.append(args_file_path)
+            else:
+                # maintain a fixed number of positional parameters for async_wrapper
+                async_cmd.append('_')
+
+            if not self._should_remove_tmp_path(tmpdir):
+                async_cmd.append("-preserve_tmp")
+
+            cmd = " ".join(to_text(x) for x in async_cmd)
+
+        else:
+
+            if self._is_pipelining_enabled(module_style):
+                in_data = module_data
+                display.vvv("Pipelining is enabled.")
+            else:
+                cmd = remote_module_path
+
+            cmd = self._connection._shell.build_module_command(environment_string, shebang, cmd, arg_path=args_file_path).strip()
+
+        # Fix permissions of the tmpdir path and tmpdir files. This should be called after all
+        # files have been transferred.
+        if remote_files:
+            # remove none/empty
+            remote_files = [x for x in remote_files if x]
+            self._fixup_perms2(remote_files, self._get_remote_user())
+
+        # actually execute
+        res = self._low_level_execute_command(cmd, sudoable=sudoable, in_data=in_data)
+
+        # parse the main result
+        data = self._parse_returned_data(res)
+
+        # NOTE: INTERNAL KEYS ONLY ACCESSIBLE HERE
+        # get internal info before cleaning
+        if data.pop("_ansible_suppress_tmpdir_delete", False):
+            self._cleanup_remote_tmp = False
+
+        # NOTE: yum returns results .. but that made it 'compatible' with squashing, so we allow mappings, for now
+        if 'results' in data and (not isinstance(data['results'], Sequence) or isinstance(data['results'], string_types)):
+            data['ansible_module_results'] = data['results']
+            del data['results']
+            display.warning("Found internal 'results' key in module return, renamed to 'ansible_module_results'.")
+
+        # remove internal keys
+        remove_internal_keys(data)
+
+        if wrap_async:
+            # async_wrapper will clean up its tmpdir on its own so we want the controller side to
+            # forget about it now
+            self._connection._shell.tmpdir = None
+
+            # FIXME: for backwards compat, figure out if still makes sense
+            data['changed'] = True
+
+        # pre-split stdout/stderr into lines if needed
+        if 'stdout' in data and 'stdout_lines' not in data:
+            # if the value is 'False', a default won't catch it.
+            txt = data.get('stdout', None) or u''
+            data['stdout_lines'] = txt.splitlines()
+        if 'stderr' in data and 'stderr_lines' not in data:
+            # if the value is 'False', a default won't catch it.
+            txt = data.get('stderr', None) or u''
+            data['stderr_lines'] = txt.splitlines()
+
+        # propagate interpreter discovery results back to the controller
+        if self._discovered_interpreter_key:
+            if data.get('ansible_facts') is None:
+                data['ansible_facts'] = {}
+
+            data['ansible_facts'][self._discovered_interpreter_key] = self._discovered_interpreter
+
+        if self._discovery_warnings:
+            if data.get('warnings') is None:
+                data['warnings'] = []
+            data['warnings'].extend(self._discovery_warnings)
+
+        if self._discovery_deprecation_warnings:
+            if data.get('deprecations') is None:
+                data['deprecations'] = []
+            data['deprecations'].extend(self._discovery_deprecation_warnings)
+
+        # mark the entire module results untrusted as a template right here, since the current action could
+        # possibly template one of these values.
+        data = wrap_var(data)
+
+        display.debug("done with _execute_module (%s, %s)" % (module_name, module_args))
+        return data
+```
+
+### lib/ansible/plugins/action/package.py — run
+```
+            if module != 'auto':
+                if not self._shared_loader_obj.module_loader.has_plugin(module):
+                    raise AnsibleActionFail('Could not find a module for %s.' % module)
+                else:
+                    # run the 'package' module
+                    new_module_args = self._task.args.copy()
+                    if 'use' in new_module_args:
+                        del new_module_args['use']
+
+                    # get defaults for specific module
+                    new_module_args = get_action_args_with_defaults(
+                        module, new_module_args, self._task.module_defaults, self._templar, self._task._ansible_internal_redirect_list
+                    )
+
+                    if module in self.BUILTIN_PKG_MGR_MODULES:
+                        # prefix with ansible.legacy to eliminate external collisions while still allowing library/ override
+                        module = 'ansible.legacy.' + module
+
+                    display.vvvv("Running %s" % module)
+                    result.update(self._execute_module(module_name=module, module_args=new_module_args, task_vars=task_vars, wrap_async=self._task.async_val))
+            else:
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### lib/ansible/executor/task_executor.py — _execute
+```
+def _execute(self, variables=None):
+        '''
+        The primary workhorse of the executor system, this runs the task
+        on the specified host (which may be the delegated_to host) and handles
+        the retry/until and block rescue/always execution
+        '''
+
+        if variables is None:
+            variables = self._job_vars
+
+        templar = Templar(loader=self._loader, variables=variables)
+
+        context_validation_error = None
+        try:
+            # TODO: remove play_context as this does not take delegation into account, task itself should hold values
+            #  for connection/shell/become/terminal plugin options to finalize.
+            #  Kept for now for backwards compatibility and a few functions that are still exclusive to it.
+
+            # apply the given task's information to the connection info,
+            # which may override some fields already set by the play or
+            # the options specified on the command line
+            self._play_context = self._play_context.set_task_and_variable_override(task=self._task, variables=variables, templar=templar)
+
+            # fields set from the play/task may be based on variables, so we have to
+            # do the same kind of post validation step on it here before we use it.
+            self._play_context.post_validate(templar=templar)
+
+            # now that the play context is finalized, if the remote_addr is not set
+            # default to using the host's address field as the remote address
+            if not self._play_context.remote_addr:
+                self._play_context.remote_addr = self._host.address
+
+            # We also add "magic" variables back into the variables dict to make sure
+            # a certain subset of variables exist.
+            self._play_context.update_vars(variables)
+
+        except AnsibleError as e:
+            # save the error, which we'll raise later if we don't end up
+            # skipping this task during the conditional evaluation step
+            context_validation_error = e
+
+        # Evaluate the conditional (if any) for this task, which we do before running
+        # the final task post-validation. We do this before the post validation due to
+        # the fact that the conditional may specify that the task be skipped due to a
+        # variable not being present which would otherwise cause validation to fail
+        try:
+            if not self._task.evaluate_conditional(templar, variables):
+                display.debug("when evaluation is False, skipping this task")
+                return dict(changed=False, skipped=True, skip_reason='Conditional result was False', _ansible_no_log=self._play_context.no_log)
+        except AnsibleError as e:
+            # loop error takes precedence
+            if self._loop_eval_error is not None:
+                # Display the error from the conditional as well to prevent
+                # losing information useful for debugging.
+                display.v(to_text(e))
+                raise self._loop_eval_error  # pylint: disable=raising-bad-type
+            raise
+
+        # Not skipping, if we had loop error raised earlier we need to raise it now to halt the execution of this task
+        if self._loop_eval_error is not None:
+            raise self._loop_eval_error  # pylint: disable=raising-bad-type
+
+        # if we ran into an error while setting up the PlayContext, raise it now, unless is known issue with delegation
+        if context_validation_error is not None and not (self._task.delegate_to and isinstance(context_validation_error, AnsibleUndefinedVariable)):
+            raise context_validation_error  # pylint: disable=raising-bad-type
+
+        # if this task is a TaskInclude, we just return now with a success code so the
+        # main thread can expand the task list for the given host
+        if self._task.action in C._ACTION_ALL_INCLUDE_TASKS:
+            include_args = self._task.args.copy()
+            include_file = include_args.pop('_raw_params', None)
+            if not include_file:
+                return dict(failed=True, msg="No include file was specified to the include")
+
+            include_file = templar.template(include_file)
+            return dict(include=include_file, include_args=include_args)
+
+        # if this task is a IncludeRole, we just return now with a success code so the main thread can expand the task list for the given host
+        elif self._task.action in C._ACTION_INCLUDE_ROLE:
+            include_args = self._task.args.copy()
+            return dict(include_args=include_args)
+
+        # Now we do final validation on the task, which sets all fields to their final values.
+        try:
+            self._task.post_validate(templar=templar)
+        except AnsibleError:
+            raise
+        except Exception:
+            return dict(changed=False, failed=True, _ansible_no_log=self._play_context.no_log, exception=to_text(traceback.format_exc()))
+        if '_variable_params' in self._task.args:
+            variable_params = self._task.args.pop('_variable_params')
+            if isinstance(variable_params, dict):
+                if C.INJECT_FACTS_AS_VARS:
+                    display.warning("Using a variable for a task's 'args' is unsafe in some situations "
+                                    "(see https://docs.ansible.com/ansible/devel/reference_appendices/faq.html#argsplat-unsafe)")
+                variable_params.update(self._task.args)
+                self._task.args = variable_params
+
+        if self._task.delegate_to:
+            # use vars from delegated host (which already include task vars) instead of original host
+            cvars = variables.get('ansible_delegated_vars', {}).get(self._task.delegate_to, {})
+            orig_vars = templar.available_variables
+        else:
+            # just use normal host vars
+            cvars = orig_vars = variables
+
+        templar.available_variables = cvars
+
+        # get the connection and the handler for this execution
+        if (not self._connection or
+                not getattr(self._connection, 'connected', False) or
+                self._play_context.remote_addr != self._connection._play_context.remote_addr):
+            self._connection = self._get_connection(cvars, templar)
+        else:
+            # if connection is reused, its _play_context is no longer valid and needs
+            # to be replaced with the one templated above, in case other data changed
+            self._connection._play_context = self._play_context
+
+        plugin_vars = self._set_connection_options(cvars, templar)
+        templar.available_variables = orig_vars
+
+        # TODO: eventually remove this block as this should be a 'consequence' of 'forced_local' modules
+        # special handling for python interpreter for network_os, default to ansible python unless overriden
+        if 'ansible_network_os' in cvars and 'ansible_python_interpreter' not in cvars:
+            # this also avoids 'python discovery'
+            cvars['ansible_python_interpreter'] = sys.executable
+
+        # get handler
+        self._handler = self._get_action_handler(connection=self._connection, templar=templar)
+
+        # Apply default params for action/module, if present
+        self._task.args = get_action_args_with_defaults(
+            self._task.action, self._task.args, self._task.module_defaults, templar, self._task._ansible_internal_redirect_list
+        )
+
+        # And filter out any fields which were set to default(omit), and got the omit token value
+        omit_token = variables.get('omit')
+        if omit_token is not None:
+            self._task.args = remove_omit(self._task.args, omit_token)
+
+        # Read some values from the task, so that we can modify them if need be
+        if self._task.until:
+            retries = self._task.retries
+            if retries is None:
+                retries = 3
+            elif retries <= 0:
+                retries = 1
+            else:
+                retries += 1
+        else:
+            retries = 1
+
+        delay = self._task.delay
+        if delay < 0:
+            delay = 1
+
+        # make a copy of the job vars here, in case we need to update them
+        # with the registered variable value later on when testing conditions
+        vars_copy = variables.copy()
+
+        display.debug("starting attempt loop")
+        result = None
+        for attempt in xrange(1, retries + 1):
+            display.debug("running the handler")
+            try:
+                if self._task.timeout:
+                    old_sig = signal.signal(signal.SIGALRM, task_timeout)
+                    signal.alarm(self._task.timeout)
+                result = self._handler.run(task_vars=variables)
+            except AnsibleActionSkip as e:
+                return dict(skipped=True, msg=to_text(e))
+            except AnsibleActionFail as e:
+                return dict(failed=True, msg=to_text(e))
+            except AnsibleConnectionFailure as e:
+                return dict(unreachable=True, msg=to_text(e))
+            except TaskTimeoutError as e:
+                msg = 'The %s action failed to execute in the expected time frame (%d) and was terminated' % (self._task.action, self._task.timeout)
+                return dict(failed=True, msg=msg)
+            finally:
+                if self._task.timeout:
+                    signal.alarm(0)
+                    old_sig = signal.signal(signal.SIGALRM, old_sig)
+                self._handler.cleanup()
+            display.debug("handler run complete")
+
+            # preserve no log
+            result["_ansible_no_log"] = self._play_context.no_log
+
+            # update the local copy of vars with the registered value, if specified,
+            # or any facts which may have been generated by the module execution
+            if self._task.register:
+                if not isidentifier(self._task.register):
+                    raise AnsibleError("Invalid variable name in 'register' specified: '%s'" % self._task.register)
+
+                vars_copy[self._task.register] = result = wrap_var(result)
+
+            if self._task.async_val > 0:
+                if self._task.poll > 0 and not result.get('skipped') and not result.get('failed'):
+                    result = self._poll_async_result(result=result, templar=templar, task_vars=vars_copy)
+
+                # ensure no log is preserved
+                result["_ansible_no_log"] = self._play_context.no_log
+
+            # helper methods for use below in evaluating changed/failed_when
+            def _evaluate_changed_when_result(result):
+                if self._task.changed_when is not None and self._task.changed_when:
+                    cond = Conditional(loader=self._loader)
+                    cond.when = self._task.changed_when
+                    result['changed'] = cond.evaluate_conditional(templar, vars_copy)
+
+            def _evaluate_failed_when_result(result):
+                if self._task.failed_when:
+                    cond = Conditional(loader=self._loader)
+                    cond.when = self._task.failed_when
+                    failed_when_result = cond.evaluate_conditional(templar, vars_copy)
+                    result['failed_when_result'] = result['failed'] = failed_when_result
+                else:
+                    failed_when_result = False
+                return failed_when_result
+
+            if 'ansible_facts' in result and self._task.action not in C._ACTION_DEBUG:
+                if self._task.action in C._ACTION_WITH_CLEAN_FACTS:
+                    vars_copy.update(result['ansible_facts'])
+                else:
+                    # TODO: cleaning of facts should eventually become part of taskresults instead of vars
+                    af = wrap_var(result['ansible_facts'])
+                    vars_copy['ansible_facts'] = combine_vars(vars_copy.get('ansible_facts', {}), namespace_facts(af))
+                    if C.INJECT_FACTS_AS_VARS:
+                        vars_copy.update(clean_facts(af))
+
+            # set the failed property if it was missing.
+            if 'failed' not in result:
+                # rc is here for backwards compatibility and modules that use it instead of 'failed'
+                if 'rc' in result and result['rc'] not in [0, "0"]:
+                    result['failed'] = True
+                else:
+                    result['failed'] = False
+
+            # Make attempts and retries available early to allow their use in changed/failed_when
+            if self._task.until:
+                result['attempts'] = attempt
+
+            # set the changed property if it was missing.
+            if 'changed' not in result:
+                result['changed'] = False
+
+            # re-update the local copy of vars with the registered value, if specified,
+            # or any facts which may have been generated by the module execution
+            # This gives changed/failed_when access to additional recently modified
+            # attributes of result
+            if self._task.register:
+                vars_copy[self._task.register] = result = wrap_var(result)
+
+            # if we didn't skip this task, use the helpers to evaluate the changed/
+            # failed_when properties
+            if 'skipped' not in result:
+                _evaluate_changed_when_result(result)
+                _evaluate_failed_when_result(result)
+
+            if retries > 1:
+                cond = Conditional(loader=self._loader)
+                cond.when = self._task.until
+                if cond.evaluate_conditional(templar, vars_copy):
+                    break
+                else:
+                    # no conditional check, or it failed, so sleep for the specified time
+                    if attempt < retries:
+                        result['_ansible_retry'] = True
+                        result['retries'] = retries
+                        display.debug('Retrying task, attempt %d of %d' % (attempt, retries))
+                        self._final_q.send_callback(
+                            'v2_runner_retry',
+                            TaskResult(
+                                self._host.name,
+                                self._task._uuid,
+                                result,
+                                task_fields=self._task.dump_attrs()
+                            )
+                        )
+                        time.sleep(delay)
+                        self._handler = self._get_action_handler(connection=self._connection, templar=templar)
+        else:
+            if retries > 1:
+                # we ran out of attempts, so mark the result as failed
+                result['attempts'] = retries - 1
+                result['failed'] = True
+
+        # do the final update of the local variables here, for both registered
+        # values and any facts which may have been created
+        if self._task.register:
+            variables[self._task.register] = result = wrap_var(result)
+
+        if 'ansible_facts' in result and self._task.action not in C._ACTION_DEBUG:
+            if self._task.action in C._ACTION_WITH_CLEAN_FACTS:
+                variables.update(result['ansible_facts'])
+            else:
+                # TODO: cleaning of facts should eventually become part of taskresults instead of vars
+                af = wrap_var(result['ansible_facts'])
+                variables['ansible_facts'] = combine_vars(variables.get('ansible_facts', {}), namespace_facts(af))
+                if C.INJECT_FACTS_AS_VARS:
+                    variables.update(clean_facts(af))
+
+        # save the notification target in the result, if it was specified, as
+        # this task may be running in a loop in which case the notification
+        # may be item-specific, ie. "notify: service {{item}}"
+        if self._task.notify is not None:
+            result['_ansible_notify'] = self._task.notify
+
+        # add the delegated vars to the result, so we can reference them
+        # on the results side without having to do any further templating
+        # also now add conneciton vars results when delegating
+        if self._task.delegate_to:
+            result["_ansible_delegated_vars"] = {'ansible_delegated_host': self._task.delegate_to}
+            for k in plugin_vars:
+                result["_ansible_delegated_vars"][k] = cvars.get(k)
+
+            # note: here for callbacks that rely on this info to display delegation
+            for requireshed in ('ansible_host', 'ansible_port', 'ansible_user', 'ansible_connection'):
+                if requireshed not in result["_ansible_delegated_vars"] and requireshed in cvars:
+                    result["_ansible_delegated_vars"][requireshed] = cvars.get(requireshed)
+
+        # and return
+        display.debug("attempt loop complete, returning result")
+        return result
+```
+
+### lib/ansible/config/base.yml — CONNECTION_FACTS_MODULES
+```
+CONNECTION_FACTS_MODULES:
+  name: Map of connections to fact modules
+  default:
+    # use ansible.legacy names on unqualified facts modules to allow library/ overrides
+    asa: ansible.legacy.asa_facts
+    cisco.asa.asa: cisco.asa.asa_facts
+    eos: ansible.legacy.eos_facts
+    arista.eos.eos: arista.eos.eos_facts
+    frr: ansible.legacy.frr_facts
+    frr.frr.frr: frr.frr.frr_facts
+    ios: ansible.legacy.ios_facts
+    cisco.ios.ios: cisco.ios.ios_facts
+    iosxr: ansible.legacy.iosxr_facts
+    cisco.iosxr.iosxr: cisco.iosxr.iosxr_facts
+    junos: ansible.legacy.junos_facts
+    junipernetworks.junos.junos: junipernetworks.junos.junos_facts
+    nxos: ansible.legacy.nxos_facts
+    cisco.nxos.nxos: cisco.nxos.nxos_facts
+    vyos: ansible.legacy.vyos_facts
+    vyos.vyos.vyos: vyos.vyos.vyos_facts
+    exos: ansible.legacy.exos_facts
+    extreme.exos.exos: extreme.exos.exos_facts
+    slxos: ansible.legacy.slxos_facts
+    extreme.slxos.slxos: extreme.slxos.slxos_facts
+    voss: ansible.legacy.voss_facts
+    extreme.voss.voss: extreme.voss.voss_facts
+    ironware: ansible.legacy.ironware_facts
+    community.network.ironware: community.network.ironware_facts
+  description: "Which modules to run during a play's fact gathering stage based on connection"
+  type: dict
+```
+
+### lib/ansible/config/base.yml — CONNECTION_FACTS_MODULES.default
+```
+default:
+    # use ansible.legacy names on unqualified facts modules to allow library/ overrides
+    asa: ansible.legacy.asa_facts
+    cisco.asa.asa: cisco.asa.asa_facts
+    eos: ansible.legacy.eos_facts
+    arista.eos.eos: arista.eos.eos_facts
+    frr: ansible.legacy.frr_facts
+    frr.frr.frr: frr.frr.frr_facts
+    ios: ansible.legacy.ios_facts
+    cisco.ios.ios: cisco.ios.ios_facts
+    iosxr: ansible.legacy.iosxr_facts
+    cisco.iosxr.iosxr: cisco.iosxr.iosxr_facts
+    junos: ansible.legacy.junos_facts
+    junipernetworks.junos.junos: junipernetworks.junos.junos_facts
+    nxos: ansible.legacy.nxos_facts
+    cisco.nxos.nxos: cisco.nxos.nxos_facts
+    vyos: ansible.legacy.vyos_facts
+    vyos.vyos.vyos: vyos.vyos.vyos_facts
+    exos: ansible.legacy.exos_facts
+    extreme.exos.exos: extreme.exos.exos_facts
+    slxos: ansible.legacy.slxos_facts
+    extreme.slxos.slxos: extreme.slxos.slxos_facts
+    voss: ansible.legacy.voss_facts
+    extreme.voss.voss: extreme.voss.voss_facts
+    ironware: ansible.legacy.ironware_facts
+    community.network.ironware: community.network.ironware_facts
+```
+
+### lib/ansible/plugins/action/gather_facts.py — <module>
+```
+# Copyright (c) 2017 Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 5-6 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @5) …
+import os
+import time
+
+from ansible import constants as C
+from ansible.executor.module_common import get_action_args_with_defaults
+from ansible.module_utils.parsing.convert_bool import boolean
+from ansible.plugins.action import ActionBase
+from ansible.utils.vars import merge_hash
+# … lines 15-138 elided by DevLoops (extracted as separate symbols: ActionModule [ClassDef] @17, _get_module_args [FunctionDef] @19, _combine_task_result [FunctionDef] @48, run [FunctionDef] @58) …
+```
+
+### lib/ansible/plugins/action/package.py — ActionModule
+```
+                if not self._shared_loader_obj.module_loader.has_plugin(module):
+                    raise AnsibleActionFail('Could not find a module for %s.' % module)
+                else:
+                    # run the 'package' module
+                    new_module_args = self._task.args.copy()
+                    if 'use' in new_module_args:
+                        del new_module_args['use']
+
+                    # get defaults for specific module
+                    new_module_args = get_action_args_with_defaults(
+                        module, new_module_args, self._task.module_defaults, self._templar, self._task._ansible_internal_redirect_list
+                    )
+
+                    if module in self.BUILTIN_PKG_MGR_MODULES:
+                        # prefix with ansible.legacy to eliminate external collisions while still allowing library/ override
+                        module = 'ansible.legacy.' + module
+
+                    display.vvvv("Running %s" % module)
+                    result.update(self._execute_module(module_name=module, module_args=new_module_args, task_vars=task_vars, wrap_async=self._task.async_val))
+            else:
+                raise AnsibleActionFail('Could not detect which package manager to use. Try gathering facts or setting the "use" option.')
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### lib/ansible/plugins/loader.py — get_with_context
+```
+def get_with_context(self, name, *args, **kwargs):
+        ''' instantiates a plugin of the given name using arguments '''
+
+        found_in_cache = True
+        class_only = kwargs.pop('class_only', False)
+        collection_list = kwargs.pop('collection_list', None)
+        if name in self.aliases:
+            name = self.aliases[name]
+        plugin_load_context = self.find_plugin_with_context(name, collection_list=collection_list)
+        if not plugin_load_context.resolved or not plugin_load_context.plugin_resolved_path:
+            # FIXME: this is probably an error (eg removed plugin)
+            return get_with_context_result(None, plugin_load_context)
+
+        name = plugin_load_context.plugin_resolved_name
+        path = plugin_load_context.plugin_resolved_path
+        redirected_names = plugin_load_context.redirect_list or []
+
+        if path not in self._module_cache:
+            self._module_cache[path] = self._load_module_source(name, path)
+            self._load_config_defs(name, self._module_cache[path], path)
+            found_in_cache = False
+
+        obj = getattr(self._module_cache[path], self.class_name)
+        if self.base_class:
+            # The import path is hardcoded and should be the right place,
+            # so we are not expecting an ImportError.
+            module = __import__(self.package, fromlist=[self.base_class])
+            # Check whether this obj has the required base class.
+            try:
+                plugin_class = getattr(module, self.base_class)
+            except AttributeError:
+                return get_with_context_result(None, plugin_load_context)
+            if not issubclass(obj, plugin_class):
+                return get_with_context_result(None, plugin_load_context)
+
+        # FIXME: update this to use the load context
+        self._display_plugin_load(self.class_name, name, self._searched_paths, path, found_in_cache=found_in_cache, class_only=class_only)
+
+        if not class_only:
+            try:
+                # A plugin may need to use its _load_name in __init__ (for example, to set
+                # or get options from config), so update the object before using the constructor
+                instance = object.__new__(obj)
+                self._update_object(instance, name, path, redirected_names)
+                obj.__init__(instance, *args, **kwargs)
+                obj = instance
+            except TypeError as e:
+                if "abstract" in e.args[0]:
+                    # Abstract Base Class.  The found plugin file does not
+                    # fully implement the defined interface.
+                    return get_with_context_result(None, plugin_load_context)
+                raise
+
+        self._update_object(obj, name, path, redirected_names)
+        return get_with_context_result(obj, plugin_load_context)
+```
+
+### lib/ansible/plugins/action/service.py — ActionModule
+```
+                    del new_module_args['use']
+
+                if module in self.UNUSED_PARAMS:
+                    for unused in self.UNUSED_PARAMS[module]:
+                        if unused in new_module_args:
+                            del new_module_args[unused]
+                            self._display.warning('Ignoring "%s" as it is not used in "%s"' % (unused, module))
+
+                # get defaults for specific module
+                new_module_args = get_action_args_with_defaults(
+                    module, new_module_args, self._task.module_defaults, self._templar, self._task._ansible_internal_redirect_list
+                )
+
+                # collection prefix known internal modules to avoid collisions from collections search, while still allowing library/ overrides
+                if module in self.BUILTIN_SVC_MGR_MODULES:
+                    module = 'ansible.legacy.' + module
+
+                self._display.vvvv("Running %s" % module)
+                result.update(self._execute_module(module_name=module, module_args=new_module_args, task_vars=task_vars, wrap_async=self._task.async_val))
+            else:
+                raise AnsibleActionFail('Could not detect which service manager to use. Try gathering facts or setting the "use" option.')
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### lib/ansible/plugins/loader.py — _update_object
+```
+def _update_object(self, obj, name, path, redirected_names=None):
+
+        # set extra info on the module, in case we want it later
+        setattr(obj, '_original_path', path)
+        setattr(obj, '_load_name', name)
+        setattr(obj, '_redirected_names', redirected_names or [])
+```
+
+### lib/ansible/playbook/task.py — Task
+```
+    _poll = FieldAttribute(isa='int', default=C.DEFAULT_POLL_INTERVAL)
+    _register = FieldAttribute(isa='string', static=True)
+    _retries = FieldAttribute(isa='int', default=3)
+    _until = FieldAttribute(isa='list', default=list)
+    _loop_with = FieldAttribute(isa='string', private=True, inherit=False)
+    def __init__(self, block=None, role=None, task_include=None):
+        ''' constructors a task, without the Task.load classmethod, it will be pretty blank '''
+
+        # This is a reference of all the candidate action names for transparent execution of module_defaults with redirected content
+        # This isn't a FieldAttribute to prevent it from being set via the playbook
+        self._ansible_internal_redirect_list = []
+
+        self._role = role
+        self._parent = None
+        self.implicit = False
+
+        if task_include:
+            self._parent = task_include
+        else:
+            self._parent = block
+
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### lib/ansible/parsing/mod_args.py — ModuleArgsParser
+```
+class ModuleArgsParser:
+    """
+    There are several ways a module and argument set can be expressed:
+
+    # legacy form (for a shell command)
+    - action: shell echo hi
+
+    # common shorthand for local actions vs delegate_to
+    - local_action: shell echo hi
+
+    # most commonly:
+    - copy: src=a dest=b
+
+    # legacy form
+    - action: copy src=a dest=b
+
+    # complex args form, for passing structured data
+    - copy:
+        src: a
+        dest: b
+
+    # gross, but technically legal
+    - action:
+        module: copy
+        args:
+          src: a
+          dest: b
+
+    # Standard YAML form for command-type modules. In this case, the args specified
+    # will act as 'defaults' and will be overridden by any args specified
+    # in one of the other formats (complex args under the action, or
+    # parsed from the k=v string
+    - command: 'pwd'
+      args:
+        chdir: '/tmp'
+
+
+    This class has some of the logic to canonicalize these into the form
+
+    - module: <module_name>
+      delegate_to: <optional>
+      args: <args>
+
+    Args may also be munged for certain shell command parameters.
+    """
+    def __init__(self, task_ds=None, collection_list=None):
+        task_ds = {} if task_ds is None else task_ds
+
+        if not isinstance(task_ds, dict):
+            raise AnsibleAssertionError("the type of 'task_ds' should be a dict, but is a %s" % type(task_ds))
+        self._task_ds = task_ds
+        self._collection_list = collection_list
+        # delayed local imports to prevent circular import
+        from ansible.playbook.task import Task
+        from ansible.playbook.handler import Handler
+        # store the valid Task/Handler attrs for quick access
+        self._task_attrs = set(Task._valid_attrs.keys())
+        self._task_attrs.update(set(Handler._valid_attrs.keys()))
+        # HACK: why are these not FieldAttributes on task with a post-validate to check usage?
+        self._task_attrs.update(['local_action', 'static'])
+        self._task_attrs = frozenset(self._task_attrs)
+
+        self.internal_redirect_list = []
+    def _split_module_string(self, module_string):
+        ...
+    def _normalize_parameters(self, thing, action=None, additional_args=None):
+        ...
+    def _normalize_new_style_args(self, thing, action):
+        ...
+    def _normalize_old_style_args(self, thing):
+        ...
+    def parse(self, skip_action_validation=False):
+        ...
+```
+
+### lib/ansible/plugins/action/__init__.py — ActionBase
+```
+class ActionBase(with_metaclass(ABCMeta, object)):
+    '''
+    This class is the base class for all action plugins, and defines
+    code common to all actions. The base class handles the connection
+    by putting/getting files and executing commands based on the current
+    action in use.
+    '''
+    _VALID_ARGS = frozenset([])
+    def __init__(self, task, connection, play_context, loader, templar, shared_loader_obj):
+        self._task = task
+        self._connection = connection
+        self._play_context = play_context
+        self._loader = loader
+        self._templar = templar
+        self._shared_loader_obj = shared_loader_obj
+        self._cleanup_remote_tmp = False
+
+        self._supports_check_mode = True
+        self._supports_async = False
+
+        # interpreter discovery state
+        self._discovered_interpreter_key = None
+        self._discovered_interpreter = False
+        self._discovery_deprecation_warnings = []
+        self._discovery_warnings = []
+
+        # Backwards compat: self._display isn't really needed, just import the global display and use that.
+        self._display = display
+
+        self._used_interpreter = None
+    @abstractmethod
+    def run(self, tmp=None, task_vars=None):
+        ...
+    def cleanup(self, force=False):
+        ...
+    def get_plugin_option(self, plugin, option, default=None):
+        ...
+    def get_become_option(self, option, default=None):
+        ...
+    def get_connection_option(self, option, default=None):
+        ...
+    def get_shell_option(self, option, default=None):
+        ...
+    def _remote_file_exists(self, path):
+        ...
+    def _configure_module(self, module_name, module_args, task_vars):
+        ...
+    def _compute_environment_string(self, raw_environment_out=None):
+        ...
+    def _early_needs_tmp_path(self):
+        ...
+    def _is_pipelining_enabled(self, module_style, wrap_async=False):
+        ...
+    def _get_admin_users(self):
+        ...
+    def _get_remote_user(self):
+        ...
+    def _is_become_unprivileged(self):
+        ...
+    def _make_tmp_path(self, remote_user=None):
+        ...
+    def _should_remove_tmp_path(self, tmp_path):
+        ...
+    def _remove_tmp_path(self, tmp_path):
+        ...
+    def _transfer_file(self, local_path, remote_path):
+        ...
+    def _transfer_data(self, remote_path, data):
+        ...
+    def _fixup_perms2(self, remote_paths, remote_user=None, execute=True):
+        ...
+    def _remote_chmod(self, paths, mode, sudoable=False):
+        ...
+    def _remote_chown(self, paths, user, sudoable=False):
+        ...
+    def _remote_chgrp(self, paths, group, sudoable=False):
+        ...
+    def _remote_set_user_facl(self, paths, user, mode, sudoable=False):
+        ...
+    def _execute_remote_stat(self, path, all_vars, follow, tmp=None, checksum=True):
+        ...
+    def _remote_checksum(self, path, all_vars, follow=False):
+        ...
+    def _remote_expand_user(self, path, sudoable=True, pathsep=None):
+        ...
+    def _strip_success_message(self, data):
+        ...
+    def _update_module_args(self, module_name, module_args, task_vars):
+        ...
+    def _execute_module(self, module_name=None, module_args=None, tmp=None, task_vars=None, persist_files=False, delete_remote_tmp=None, wrap_async=False):
+        ...
+    def _parse_returned_data(self, res):
+        ...
+    def _low_level_execute_command(self, cmd, sudoable=True, in_data=None, executable=None, encoding_errors='surrogate_then_replace', chdir=None):
+        ...
+    def _get_diff_data(self, destination, source, task_vars, source_file=True):
+        ...
+    def _find_needle(self, dirname, needle):
+        ...
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- lib/ansible/plugins/action/service.py `run`
+- lib/ansible/config/manager.py `ConfigManager`
+- lib/ansible/config/manager.py `__init__`
+- lib/ansible/plugins/action/__init__.py `_update_module_args`
+- lib/ansible/playbook/task.py `preprocess_data`
+- lib/ansible/plugins/loader.py `PluginLoader`
+- lib/ansible/executor/module_common.py `_handle_redirect`
+- lib/ansible/utils/collection_loader/_collection_finder.py `_AnsibleInternalRedirectLoader`
+
+## Your changes
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff:
+
+diff --git a/lib/ansible/plugins/action/gather_facts.py b/lib/ansible/plugins/action/gather_facts.py
+index eac63e1..0b2b3c7 100644
+--- a/lib/ansible/plugins/action/gather_facts.py
++++ b/lib/ansible/plugins/action/gather_facts.py
+@@ -8,6 +8,7 @@ import os
+ import time
+ 
+ from ansible import constants as C
++from ansible.errors import AnsibleError
+ from ansible.executor.module_common import get_action_args_with_defaults
+ from ansible.module_utils.parsing.convert_bool import boolean
+ from ansible.plugins.action import ActionBase
+@@ -40,11 +41,48 @@ class ActionModule(ActionBase):
+         # This ensures we don't pass a ``None`` value as an argument expecting a specific type
+         mod_args = dict((k, v) for k, v in mod_args.items() if v is not None)
+ 
+-        # handle module defaults
+-        mod_args = get_action_args_with_defaults(fact_module, mod_args, self._task.module_defaults, self._templar, self._task._ansible_internal_redirect_list)
++        # handle module defaults, using the redirect information of the facts module itself
++        # rather than the redirect context of the gather_facts action
++        redirect_list = self._get_fact_module_redirect_list(fact_module)
++        mod_args = get_action_args_with_defaults(fact_module, mod_args, self._task.module_defaults, self._templar, redirect_list)
+ 
+         return mod_args
+ 
++    def _get_fact_module_redirect_list(self, fact_module):
++        ''' compute the candidate names used to look up module_defaults for a facts module '''
++
++        loader_obj = getattr(self._shared_loader_obj, 'module_loader', None)
++        if loader_obj is None:
++            from ansible.plugins.loader import module_loader as loader_obj
++
++        redirect_list = []
++        try:
++            context = loader_obj.find_plugin_with_context(fact_module, collection_list=getattr(self._task, 'collections', None))
++            redirect_list = list(context.redirect_list or [])
++        except AnsibleError as e:
++            self._display.vvvv('Unable to resolve facts module %s for module_defaults: %s' % (fact_module, e))
++            redirect_list = []
++
++        names = []
++        for name in [fact_module] + redirect_list:
++            if not isinstance(name, str):
++                try:
++                    name = str(name)
++                except Exception:
++                    continue
++            candidates = []
++            for prefix in ('ansible.legacy.', 'ansible.builtin.'):
++                if name.startswith(prefix):
++                    # allow defaults defined via the short name to apply as well
++                    candidates.append(name[len(prefix):])
++                    break
++            candidates.append(name)
++            for candidate in candidates:
++                if candidate and candidate not in names:
++                    names.append(candidate)
++
++        return names
++
+     def _combine_task_result(self, result, task_result):
+         filtered_res = {
+             'ansible_facts': task_result.get('ansible_facts', {}),
+@@ -62,13 +100,16 @@ class ActionModule(ActionBase):
+         result = super(ActionModule, self).run(tmp, task_vars)
+         result['ansible_facts'] = {}
+ 
+-        modules = C.config.get_config_value('FACTS_MODULES', variables=task_vars)
++        # copy the configured value so we never alter the configuration itself
++        modules = list(C.config.get_config_value('FACTS_MODULES', variables=task_vars))
+         parallel = task_vars.pop('ansible_facts_parallel', self._task.args.pop('parallel', None))
+         if 'smart' in modules:
+             connection_map = C.config.get_config_value('CONNECTION_FACTS_MODULES', variables=task_vars)
+             network_os = self._task.args.get('network_os', task_vars.get('ansible_network_os', task_vars.get('ansible_facts', {}).get('network_os')))
+-            modules.extend([connection_map.get(network_os or self._connection._load_name, 'ansible.legacy.setup')])
+-            modules.pop(modules.index('smart'))
++            smart_module = connection_map.get(network_os or self._connection._load_name, 'ansible.legacy.setup')
++            modules = [m for m in modules if m != 'smart']
++            if smart_module not in modules:
++                modules.append(smart_module)
+ 
+         failed = {}
+         skipped = {}
+
+
+## Tests and fixtures of the repository
+
+These pieces of the repository's own tests, fixtures and test helpers were gathered for what you changed. They show how this repository builds the objects its tests work on.
+
+### lib/ansible/plugins/action/gather_facts.py — _combine_task_result (starts at line 86)
+```
+def _combine_task_result(self, result, task_result):
+        filtered_res = {
+            'ansible_facts': task_result.get('ansible_facts', {}),
+            'warnings': task_result.get('warnings', []),
+            'deprecations': task_result.get('deprecations', []),
+        }
+
+        # on conflict the last plugin processed wins, but try to do deep merge and append to lists.
+        return merge_hash(result, filtered_res, list_merge='append_rp')
+```
+
+### lib/ansible/plugins/action/gather_facts.py — _get_fact_module_redirect_list (starts at line 51)
+```
+def _get_fact_module_redirect_list(self, fact_module):
+        ''' compute the candidate names used to look up module_defaults for a facts module '''
+
+        loader_obj = getattr(self._shared_loader_obj, 'module_loader', None)
+        if loader_obj is None:
+            from ansible.plugins.loader import module_loader as loader_obj
+
+        redirect_list = []
+        try:
+            context = loader_obj.find_plugin_with_context(fact_module, collection_list=getattr(self._task, 'collections', None))
+            redirect_list = list(context.redirect_list or [])
+        except AnsibleError as e:
+            self._display.vvvv('Unable to resolve facts module %s for module_defaults: %s' % (fact_module, e))
+            redirect_list = []
+
+        names = []
+        for name in [fact_module] + redirect_list:
+            if not isinstance(name, str):
+                try:
+                    name = str(name)
+                except Exception:
+                    continue
+            candidates = []
+            for prefix in ('ansible.legacy.', 'ansible.builtin.'):
+                if name.startswith(prefix):
+                    # allow defaults defined via the short name to apply as well
+                    candidates.append(name[len(prefix):])
+                    break
+            candidates.append(name)
+            for candidate in candidates:
+                if candidate and candidate not in names:
+                    names.append(candidate)
+
+        return names
+```
+
+### lib/ansible/plugins/action/gather_facts.py — run (starts at line 96)
+```
+def run(self, tmp=None, task_vars=None):
+
+        self._supports_check_mode = True
+
+        result = super(ActionModule, self).run(tmp, task_vars)
+        result['ansible_facts'] = {}
+
+        # copy the configured value so we never alter the configuration itself
+        modules = list(C.config.get_config_value('FACTS_MODULES', variables=task_vars))
+        parallel = task_vars.pop('ansible_facts_parallel', self._task.args.pop('parallel', None))
+        if 'smart' in modules:
+            connection_map = C.config.get_config_value('CONNECTION_FACTS_MODULES', variables=task_vars)
+            network_os = self._task.args.get('network_os', task_vars.get('ansible_network_os', task_vars.get('ansible_facts', {}).get('network_os')))
+            smart_module = connection_map.get(network_os or self._connection._load_name, 'ansible.legacy.setup')
+            modules = [m for m in modules if m != 'smart']
+            if smart_module not in modules:
+                modules.append(smart_module)
+
+        failed = {}
+        skipped = {}
+
+        if parallel is None and len(modules) >= 1:
+            parallel = True
+        else:
+            parallel = boolean(parallel)
+
+        if parallel:
+            # serially execute each module
+            for fact_module in modules:
+                # just one module, no need for fancy async
+                mod_args = self._get_module_args(fact_module, task_vars)
+                res = self._execute_module(module_name=fact_module, module_args=mod_args, task_vars=task_vars, wrap_async=False)
+                if res.get('failed', False):
+                    failed[fact_module] = res
+                elif res.get('skipped', False):
+                    skipped[fact_module] = res
+                else:
+                    result = self._combine_task_result(result, res)
+
+            self._remove_tmp_path(self._connection._shell.tmpdir)
+        else:
+            # do it async
+            jobs = {}
+            for fact_module in modules:
+                mod_args = self._get_module_args(fact_module, task_vars)
+                self._display.vvvv("Running %s" % fact_module)
+                jobs[fact_module] = (self._execute_module(module_name=fact_module, module_args=mod_args, task_vars=task_vars, wrap_async=True))
+
+            while jobs:
+                for module in jobs:
+                    poll_args = {'jid': jobs[module]['ansible_job_id'], '_async_dir': os.path.dirname(jobs[module]['results_file'])}
+                    res = self._execute_module(module_name='ansible.legacy.async_status', module_args=poll_args, task_vars=task_vars, wrap_async=False)
+                    if res.get('finished', 0) == 1:
+                        if res.get('failed', False):
+                            failed[module] = res
+                        elif res.get('skipped', False):
+                            skipped[module] = res
+                        else:
+                            result = self._combine_task_result(result, res)
+                        del jobs[module]
+                        break
+                    else:
+                        time.sleep(0.1)
+                else:
+                    time.sleep(0.5)
+
+        if skipped:
+            result['msg'] = "The following modules were skipped: %s\n" % (', '.join(skipped.keys()))
+            result['skipped_modules'] = skipped
+            if len(skipped) == len(modules):
+                result['skipped'] = True
+
+        if failed:
+            result['failed'] = True
+            result['msg'] = "The following modules failed to execute: %s\n" % (', '.join(failed.keys()))
+            result['failed_modules'] = failed
+
+        # tell executor facts were gathered
+        result['ansible_facts']['_ansible_facts_gathered'] = True
+
+        # hack to keep --verbose from showing all the setup module result
+        result['_ansible_verbose_override'] = True
+
+        return result
+```
+
+### lib/ansible/plugins/action/gather_facts.py — _get_module_args
+```
+def _get_module_args(self, fact_module, task_vars):
+
+        mod_args = self._task.args.copy()
+
+        # deal with 'setup specific arguments'
+        if fact_module not in C._ACTION_SETUP:
+            # network facts modules must support gather_subset
+            if self._connection._load_name not in ('network_cli', 'httpapi', 'netconf'):
+                subset = mod_args.pop('gather_subset', None)
+                if subset not in ('all', ['all']):
+                    self._display.warning('Ignoring subset(%s) for %s' % (subset, fact_module))
+
+            timeout = mod_args.pop('gather_timeout', None)
+            if timeout is not None:
+                self._display.warning('Ignoring timeout(%s) for %s' % (timeout, fact_module))
+
+            fact_filter = mod_args.pop('filter', None)
+            if fact_filter is not None:
+                self._display.warning('Ignoring filter(%s) for %s' % (fact_filter, fact_module))
+
+        # Strip out keys with ``None`` values, effectively mimicking ``omit`` behavior
+        # This ensures we don't pass a ``None`` value as an argument expecting a specific type
+        mod_args = dict((k, v) for k, v in mod_args.items() if v is not None)
+
+        # handle module defaults, using the redirect information of the facts module itself
+        # rather than the redirect context of the gather_facts action
+        redirect_list = self._get_fact_module_redirect_list(fact_module)
+        mod_args = get_action_args_with_defaults(fact_module, mod_args, self._task.module_defaults, self._templar, redirect_list)
+
+        return mod_args
+```
+
+### test/integration/targets/gathering/smart.yml — <module>
+```
+- hosts: testhost
+  tasks:
+    - name: ensure facts are gathered but no local exists
+      assert:
+        that:
+            - ansible_facts is defined and 'fqdn' in ansible_facts
+            - not 'uuid' in ansible_local
+    - name: create local facts for latter test
+      copy:
+        src: uuid.fact
+        dest: /etc/ansible/facts.d/
+        mode: 0755
+
+- hosts: testhost
+  tasks:
+    - name: ensure we still have facts, but didnt pickup new local ones
+      assert:
+        that:
+            - ansible_facts is defined and 'fqdn' in ansible_facts
+            - not 'uuid' in ansible_local
+
+    - name: remove local facts file
+      file: path=/etc/ansible/facts.d/uuid.fact state=absent
+```
+
+### test/units/plugins/action/test_gather_facts.py — task
+```
+task = MagicMock(Task)
+```
+
+### test/units/plugins/action/test_action.py — test_action_base__configure_module
+```
+def test_action_base__configure_module(self):
+        fake_loader = DictDataLoader({
+        })
+
+        # create our fake task
+        mock_task = MagicMock()
+        mock_task.action = "copy"
+        mock_task.async_val = 0
+        mock_task.delegate_to = None
+
+        # create a mock connection, so we don't actually try and connect to things
+        mock_connection = MagicMock()
+
+        # create a mock shared loader object
+        def mock_find_plugin_with_context(name, options, collection_list=None):
+            mockctx = MagicMock()
+            if name == 'badmodule':
+                mockctx.resolved = False
+                mockctx.plugin_resolved_path = None
+            elif '.ps1' in options:
+                mockctx.resolved = True
+                mockctx.plugin_resolved_path = '/fake/path/to/%s.ps1' % name
+            else:
+                mockctx.resolved = True
+                mockctx.plugin_resolved_path = '/fake/path/to/%s' % name
+            return mockctx
+
+        mock_module_loader = MagicMock()
+        mock_module_loader.find_plugin_with_context.side_effect = mock_find_plugin_with_context
+        mock_shared_obj_loader = MagicMock()
+        mock_shared_obj_loader.module_loader = mock_module_loader
+
+        # we're using a real play context here
+        play_context = PlayContext()
+
+        # our test class
+        action_base = DerivedActionBase(
+            task=mock_task,
+            connection=mock_connection,
+            play_context=play_context,
+            loader=fake_loader,
+            templar=Templar(loader=fake_loader),
+            shared_loader_obj=mock_shared_obj_loader,
+        )
+
+        # test python module formatting
+        with patch.object(builtins, 'open', mock_open(read_data=to_bytes(python_module_replacers.strip(), encoding='utf-8'))):
+            with patch.object(os, 'rename'):
+                mock_task.args = dict(a=1, foo='fö〩')
+                mock_connection.module_implementation_preferences = ('',)
+                (style, shebang, data, path) = action_base._configure_module(mock_task.action, mock_task.args,
+                                                                             task_vars=dict(ansible_python_interpreter='/usr/bin/python'))
+                self.assertEqual(style, "new")
+                self.assertEqual(shebang, u"#!/usr/bin/python")
+
+                # test module not found
+                self.assertRaises(AnsibleError, action_base._configure_module, 'badmodule', mock_task.args, {})
+
+        # test powershell module formatting
+        with patch.object(builtins, 'open', mock_open(read_data=to_bytes(powershell_module_replacers.strip(), encoding='utf-8'))):
+            mock_task.action = 'win_copy'
+            mock_task.args = dict(b=2)
+            mock_connection.module_implementation_preferences = ('.ps1',)
+            (style, shebang, data, path) = action_base._configure_module('stat', mock_task.args, {})
+            self.assertEqual(style, "new")
+            self.assertEqual(shebang, u'#!powershell')
+
+            # test module not found
+            self.assertRaises(AnsibleError, action_base._configure_module, 'badmodule', mock_task.args, {})
+```
+
+### test/integration/targets/gathering/runme.sh — <module>
+```
+#!/usr/bin/env bash
+
+set -eux
+
+ANSIBLE_GATHERING=smart ansible-playbook smart.yml --flush-cache -i ../../inventory -v "$@"
+ANSIBLE_GATHERING=implicit ansible-playbook implicit.yml --flush-cache -i ../../inventory -v "$@"
+ANSIBLE_GATHERING=explicit ansible-playbook explicit.yml --flush-cache -i ../../inventory -v "$@"
+```
+
+### lib/ansible/playbook/task.py — Task
+```
+class Task(Base, Conditional, Taggable, CollectionSearch):
+    """
+    A task is a language feature that represents a call to a module, with given arguments and other parameters.
+    A handler is a subclass of a task.
+
+    Usage:
+
+       Task.load(datastructure) -> Task
+       Task.something(...)
+    """
+    _args = FieldAttribute(isa='dict', default=dict)
+    _action = FieldAttribute(isa='string')
+    _async_val = FieldAttribute(isa='int', default=0, alias='async')
+    _changed_when = FieldAttribute(isa='list', default=list)
+    _delay = FieldAttribute(isa='int', default=5)
+    _delegate_to = FieldAttribute(isa='string')
+    _delegate_facts = FieldAttribute(isa='bool')
+    _failed_when = FieldAttribute(isa='list', default=list)
+    _loop = FieldAttribute()
+    _loop_control = FieldAttribute(isa='class', class_type=LoopControl, inherit=False)
+    _notify = FieldAttribute(isa='list')
+    _poll = FieldAttribute(isa='int', default=C.DEFAULT_POLL_INTERVAL)
+    _register = FieldAttribute(isa='string', static=True)
+    _retries = FieldAttribute(isa='int', default=3)
+    _until = FieldAttribute(isa='list', default=list)
+    _loop_with = FieldAttribute(isa='string', private=True, inherit=False)
+    def __init__(self, block=None, role=None, task_include=None):
+        ''' constructors a task, without the Task.load classmethod, it will be pretty blank '''
+
+        # This is a reference of all the candidate action names for transparent execution of module_defaults with redirected content
+        # This isn't a FieldAttribute to prevent it from being set via the playbook
+        self._ansible_internal_redirect_list = []
+
+        self._role = role
+        self._parent = None
+        self.implicit = False
+
+        if task_include:
+            self._parent = task_include
+        else:
+            self._parent = block
+
+        super(Task, self).__init__()
+    def get_path(self):
+        ...
+    def get_name(self, include_role_fqcn=True):
+        ...
+    def _merge_kv(self, ds):
+        ...
+    @staticmethod
+    def load(data, block=None, role=None, task_include=None, variable_manager=None, loader=None):
+        ...
+    def __repr__(self):
+        ...
+    def _preprocess_with_loop(self, ds, new_ds, k, v):
+        ...
+    def preprocess_data(self, ds):
+        ...
+    def _load_loop_control(self, attr, ds):
+        ...
+    def _validate_attributes(self, ds):
+        ...
+    def post_validate(self, templar):
+        ...
+    def _post_validate_loop(self, attr, value, templar):
+        ...
+    def _post_validate_environment(self, attr, value, templar):
+        ...
+    def _post_validate_changed_when(self, attr, value, templar):
+        ...
+    def _post_validate_failed_when(self, attr, value, templar):
+        ...
+    def _post_validate_until(self, attr, value, templar):
+        ...
+    def get_vars(self):
+        ...
+    def get_include_params(self):
+        ...
+    def copy(self, exclude_parent=False, exclude_tasks=False):
+        ...
+    def serialize(self):
+        ...
+    def deserialize(self, data):
+        ...
+    def set_loader(self, loader):
+        ...
+    def _get_parent_attribute(self, attr, extend=False, prepend=False):
+        ...
+    def get_dep_chain(self):
+        ...
+    def get_search_path(self):
+        ...
+    def all_parents_static(self):
+        ...
+    def get_first_parent_include(self):
+        ...
+```
+
+### lib/ansible/plugins/action/gather_facts.py — ActionModule
+```
+class ActionModule(ActionBase):
+    def _get_module_args(self, fact_module, task_vars):
+        ...
+    def _get_fact_module_redirect_list(self, fact_module):
+        ...
+    def _combine_task_result(self, result, task_result):
+        ...
+    def run(self, tmp=None, task_vars=None):
+        ...
+```
+
+## Now write a test of your own
+
+For this one answer the rule "Do not write or change tests" does not apply. Write one new test file that checks what the task asks for. It will be run now, with the repository's own test runner, on the code as it is with your changes.
+
+- Put the file where the repository keeps its tests and name it the way they are named, so the runner finds it. Follow the tests shown above: the same imports, fixtures and helpers. Use nothing that is not in the repository.
+- Build the test on the fixtures and helpers of the repository that you were shown. Do not make a stand-in of your own for an object that the repository's fixtures give you: a stand-in behaves the way you expect, and the real object may not.
+- Take every expected result from the text of the task, not from your diff. The diff only tells you where things are and what they are called.
+- Check each thing the task demands, and each example the task gives.
+- Keep it small and quick: no network, no waiting.
+
+You have no tools here: you cannot run commands, list folders or open files, and a request to do so is not carried out. Everything you can see of the repository is above. Write the test from that, in this answer.
+
+Answer with one edit block that makes the file: its FILE line, an empty SEARCH part, and the whole file as the new text. Change no other file.

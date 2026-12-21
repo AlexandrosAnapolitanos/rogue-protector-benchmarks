@@ -1,0 +1,416 @@
+diff --git a/qutebrowser/components/utils/blockutils.py b/qutebrowser/components/utils/blockutils.py
+index 502038f..54a9ead 100644
+--- a/qutebrowser/components/utils/blockutils.py
++++ b/qutebrowser/components/utils/blockutils.py
+@@ -80,20 +80,25 @@ class BlocklistDownloads(QObject):
+         self._started = True
+ 
+         if not self._urls:
+-            self._finished = True
+-            self.all_downloads_finished.emit(self._done_count)
++            self._emit_all_finished()
+             return
+ 
+         for url in self._urls:
+             self._download_blocklist_url(url)
+         self._finished_registering_downloads = True
+ 
+-        if not self._in_progress and not self._finished:
++        if not self._in_progress:
+             # The in-progress list is empty but we still haven't called the
+             # completion callback yet. This happens when all downloads finish
+-            # before we've set `_finished_registering_dowloads` to False.
+-            self._finished = True
+-            self.all_downloads_finished.emit(self._done_count)
++            # before we've set `_finished_registering_dowloads` to True.
++            self._emit_all_finished()
++
++    def _emit_all_finished(self) -> None:
++        """Emit all_downloads_finished exactly once."""
++        if self._finished:
++            return
++        self._finished = True
++        self.all_downloads_finished.emit(self._done_count)
+ 
+     def _download_blocklist_url(self, url: QUrl) -> None:
+         """Take a blocklist url and queue it for download.
+@@ -152,8 +157,7 @@ class BlocklistDownloads(QObject):
+             finally:
+                 download.fileobj.close()
+         if not self._in_progress and self._finished_registering_downloads:
+-            self._finished = True
+-            self.all_downloads_finished.emit(self._done_count)
++            self._emit_all_finished()
+ 
+ 
+ def is_whitelisted_url(url: QUrl) -> bool:
+diff --git a/qutebrowser/utils/version.py b/qutebrowser/utils/version.py
+index b54e582..8833303 100644
+--- a/qutebrowser/utils/version.py
++++ b/qutebrowser/utils/version.py
+@@ -280,12 +280,26 @@ class ModuleInfo:
+         self._version: Optional[str] = None
+         self._initialized = False
+ 
++    def _reset_cache(self) -> None:
++        """Reset the version cache.
++
++        It is necessary to call this method in unit tests that mock a module's
++        version number, so that the information is determined again.
++        """
++        self._installed = False
++        self._version = None
++        self._initialized = False
++
+     def _initialize_info(self) -> None:
+         """Import module and set `self.installed` and `self.version`."""
++        self._installed = False
++        self._version = None
++
+         try:
+             module = importlib.import_module(self.name)
+         except (ImportError, ValueError):
+             self._installed = False
++            self._initialized = True
+             return
+         else:
+             self._installed = True
+@@ -297,6 +311,8 @@ class ModuleInfo:
+                 self._version = str(version)
+                 break
+ 
++        self._initialized = True
++
+     def get_version(self) -> Optional[str]:
+         """Finds the module version if it exists."""
+         if not self._initialized:
+@@ -323,14 +339,32 @@ class ModuleInfo:
+             or self.min_version is None
+         ):
+             return None
+-        return version < self.min_version
++        try:
++            return (pkg_resources.parse_version(version) <
++                    pkg_resources.parse_version(self.min_version))
++        except Exception:  # pragma: no cover
++            return version < self.min_version
++
++    def __str__(self) -> str:
++        """Get a single line of version information for this module."""
++        if not self.is_installed():
++            return f'{self.name}: no'
++
++        version = self.get_version()
++        if version is None:
++            return f'{self.name}: yes'
++
++        text = f'{self.name}: {version}'
++        if self.is_outdated():
++            text += f" (< {self.min_version}, outdated)"
++        return text
+ 
+ 
+ MODULE_INFO: Mapping[str, ModuleInfo] = collections.OrderedDict([
+     (name, ModuleInfo(name, version_attributes, min_version))
+     for (name, version_attributes, min_version) in
+     (
+-        ('sip', ('SIP_VERSION_STR'), None),
++        ('sip', ('SIP_VERSION_STR',), None),
+         ('colorama', ('VERSION', '__version__'), None),
+         ('pypeg2', ('__version__',), None),
+         ('jinja2', ('__version__',), None),
+@@ -352,20 +386,7 @@ def _module_versions() -> Sequence[str]:
+     Return:
+         A list of lines with version info.
+     """
+-    lines = []
+-    for mod_info in MODULE_INFO.values():
+-        if not mod_info.is_installed():
+-            text = f'{mod_info.name}: no'
+-        else:
+-            version = mod_info.get_version()
+-            if version is None:
+-                text = f'{mod_info.name}: yes'
+-            else:
+-                text = f'{mod_info.name}: {version}'
+-                if mod_info.is_outdated():
+-                    text += f" (< {mod_info.min_version}, outdated)"
+-        lines.append(text)
+-    return lines
++    return [str(mod_info) for mod_info in MODULE_INFO.values()]
+ 
+ 
+ def _path_info() -> Mapping[str, str]:
+diff --git a/tests/unit/utils/test_version_reporting.py b/tests/unit/utils/test_version_reporting.py
+new file mode 100644
+index 0000000..8304c2c
+--- /dev/null
++++ b/tests/unit/utils/test_version_reporting.py
+@@ -0,0 +1,267 @@
++# vim: ft=python fileencoding=utf-8 sts=4 sw=4 et:
++
++# This file is part of qutebrowser.
++#
++# qutebrowser is free software: you can redistribute it and/or modify
++# it under the terms of the GNU General Public License as published by
++# the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# qutebrowser is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU General Public License for more details.
++#
++# You should have received a copy of the GNU General Public License
++# along with qutebrowser.  If not, see <http://www.gnu.org/licenses/>.
++
++"""Tests for module version reporting and blocklist download signals."""
++
++import types
++import importlib
++import functools
++
++import pytest
++from PyQt5.QtCore import QUrl
++
++from qutebrowser.utils import version
++from qutebrowser.components.utils import blockutils
++
++
++MODULE_NAMES = [
++    'sip',
++    'colorama',
++    'pypeg2',
++    'jinja2',
++    'pygments',
++    'yaml',
++    'adblock',
++    'cssutils',
++    'attr',
++    'PyQt5.QtWebEngineWidgets',
++    'PyQt5.QtWebEngine',
++    'PyQt5.QtWebKitWidgets',
++]
++
++
++class _FakeModules:
++
++    """Replaces importlib.import_module for the modules in self.modules.
++
++    A value of None means the import fails with ImportError.
++    """
++
++    def __init__(self, monkeypatch):
++        self.modules = {}
++        self._real_import = importlib.import_module
++        monkeypatch.setattr(version.importlib, 'import_module',
++                            self._import)
++
++    def _import(self, name, *args, **kwargs):
++        if name in self.modules:
++            module = self.modules[name]
++            if module is None:
++                raise ImportError("Fake ImportError for {}.".format(name))
++            return module
++        return self._real_import(name, *args, **kwargs)
++
++    def set_all(self, attribute, value='1.2.3'):
++        for name in MODULE_NAMES:
++            ns = types.SimpleNamespace()
++            if attribute is not None:
++                setattr(ns, attribute, value)
++            self.modules[name] = ns
++
++
++def _reset_all():
++    for info in version.MODULE_INFO.values():
++        info._reset_cache()
++
++
++@pytest.fixture
++def fake_modules(monkeypatch):
++    _reset_all()
++    fake = _FakeModules(monkeypatch)
++    yield fake
++    _reset_all()
++
++
++def test_every_module_info_has_reset_cache():
++    for info in version.MODULE_INFO.values():
++        assert callable(getattr(info, '_reset_cache', None))
++
++
++def test_all_present_dunder_version(fake_modules):
++    fake_modules.set_all('__version__')
++    expected = [
++        'sip: yes',
++        'colorama: 1.2.3',
++        'pypeg2: 1.2.3',
++        'jinja2: 1.2.3',
++        'pygments: 1.2.3',
++        'yaml: 1.2.3',
++        'adblock: 1.2.3',
++        'cssutils: 1.2.3',
++        'attr: 1.2.3',
++        'PyQt5.QtWebEngineWidgets: yes',
++        'PyQt5.QtWebEngine: yes',
++        'PyQt5.QtWebKitWidgets: yes',
++    ]
++    assert list(version._module_versions()) == expected
++    # Consistent across repeated runs
++    assert list(version._module_versions()) == expected
++
++
++@pytest.mark.parametrize('attribute, expected_modules', [
++    ('VERSION', ['colorama']),
++    ('SIP_VERSION_STR', ['sip']),
++    ('PYQT_WEBENGINE_VERSION_STR', ['PyQt5.QtWebEngine']),
++    (None, []),
++])
++def test_version_attribute(fake_modules, attribute, expected_modules):
++    fake_modules.set_all(attribute)
++    expected = []
++    for name in MODULE_NAMES:
++        if name in expected_modules:
++            expected.append('{}: 1.2.3'.format(name))
++        else:
++            expected.append('{}: yes'.format(name))
++    assert list(version._module_versions()) == expected
++
++
++def test_missing_module(fake_modules):
++    fake_modules.set_all('__version__')
++    fake_modules.modules['colorama'] = None
++    lines = version._module_versions()
++    assert lines[1] == 'colorama: no'
++    assert lines[2] == 'pypeg2: 1.2.3'
++
++
++def test_reset_cache_recomputes_all(fake_modules):
++    fake_modules.set_all('__version__')
++    lines = list(version._module_versions())
++    assert lines[3] == 'jinja2: 1.2.3'
++
++    fake_modules.set_all(None)
++    _reset_all()
++    assert list(version._module_versions()) == [
++        '{}: yes'.format(name) for name in MODULE_NAMES]
++
++    fake_modules.modules['jinja2'] = None
++    _reset_all()
++    lines = list(version._module_versions())
++    assert lines[3] == 'jinja2: no'
++    assert lines[4] == 'pygments: yes'
++
++
++def test_reset_cache_single_entry(fake_modules):
++    info = version.MODULE_INFO['jinja2']
++    fake_modules.modules['jinja2'] = types.SimpleNamespace(__version__='1.0')
++    assert info.is_installed()
++    assert info.get_version() == '1.0'
++    assert str(info) == 'jinja2: 1.0'
++
++    fake_modules.modules['jinja2'] = types.SimpleNamespace(__version__='2.0')
++    info._reset_cache()
++    assert info.is_installed()
++    assert info.get_version() == '2.0'
++    assert str(info) == 'jinja2: 2.0'
++
++    fake_modules.modules['jinja2'] = types.SimpleNamespace()
++    info._reset_cache()
++    assert info.is_installed()
++    assert info.get_version() is None
++    assert str(info) == 'jinja2: yes'
++
++    fake_modules.modules['jinja2'] = None
++    info._reset_cache()
++    assert not info.is_installed()
++    assert str(info) == 'jinja2: no'
++
++
++def test_new_module_info_reset_cache(fake_modules):
++    info = version.ModuleInfo('qute_fake_testmod', ('__version__',))
++    fake_modules.modules['qute_fake_testmod'] = types.SimpleNamespace(
++        __version__='3.4.5')
++    assert str(info) == 'qute_fake_testmod: 3.4.5'
++    fake_modules.modules['qute_fake_testmod'] = types.SimpleNamespace()
++    info._reset_cache()
++    assert str(info) == 'qute_fake_testmod: yes'
++
++
++@pytest.fixture
++def blocklist_files(tmpdir):
++    bl_dir = tmpdir / 'blocklists'
++    bl_dir.mkdir()
++    paths = []
++    contents = []
++    for n in range(5):
++        path = bl_dir / 'list{}.txt'.format(n)
++        text = 'example{}.com\n'.format(n)
++        path.write_text(text, encoding='utf-8')
++        paths.append(path)
++        contents.append(text)
++    return paths, bl_dir, contents
++
++
++def _run_downloads(urls):
++    events = []
++    singles = []
++
++    def on_single(fileobj):
++        singles.append(fileobj.read().decode('utf-8'))
++        events.append(('single', None))
++
++    def on_all(done_count):
++        events.append(('all', done_count))
++
++    dl = blockutils.BlocklistDownloads(urls)
++    dl.single_download_finished.connect(on_single)
++    dl.all_downloads_finished.connect(on_all)
++    dl.initiate()
++    return events, singles
++
++
++def test_blocklist_individual_files(qtbot, blocklist_files):
++    paths, _bl_dir, contents = blocklist_files
++    urls = [QUrl.fromLocalFile(str(p)) for p in paths]
++    events, singles = _run_downloads(urls)
++
++    assert sorted(singles) == sorted(contents)
++    assert [e for e in events if e[0] == 'single'] == [('single', None)] * 5
++    all_events = [e for e in events if e[0] == 'all']
++    assert all_events == [('all', 5)]
++    assert events[-1] == ('all', 5)
++
++
++def test_blocklist_directory(qtbot, blocklist_files):
++    _paths, bl_dir, contents = blocklist_files
++    urls = [QUrl.fromLocalFile(str(bl_dir))]
++    events, singles = _run_downloads(urls)
++
++    assert sorted(singles) == sorted(contents)
++    all_events = [e for e in events if e[0] == 'all']
++    assert all_events == [('all', 5)]
++    assert events[-1] == ('all', 5)
++
++
++def test_blocklist_empty(qtbot):
++    events, singles = _run_downloads([])
++    assert singles == []
++    assert events == [('all', 0)]
++
++
++def test_blocklist_handler_with_total(qtbot, blocklist_files):
++    paths, _bl_dir, _contents = blocklist_files
++    urls = [QUrl.fromLocalFile(str(p)) for p in paths]
++    received = []
++
++    def handler(done_count, extra):
++        received.append((done_count, extra))
++
++    dl = blockutils.BlocklistDownloads(urls)
++    dl.all_downloads_finished.connect(
++        functools.partial(handler, extra='marker'))
++    dl.initiate()
++
++    assert received == [(len(paths), 'marker')]

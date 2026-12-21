@@ -1,0 +1,623 @@
+diff --git a/lib/ansible/modules/network/icx/icx_linkagg.py b/lib/ansible/modules/network/icx/icx_linkagg.py
+new file mode 100644
+index 00000000..0d9c9ce6
+--- /dev/null
++++ b/lib/ansible/modules/network/icx/icx_linkagg.py
+@@ -0,0 +1,411 @@
++#!/usr/bin/python
++# -*- coding: utf-8 -*-
++# Copyright: Ansible Project
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++from __future__ import absolute_import, division, print_function
++__metaclass__ = type
++
++
++ANSIBLE_METADATA = {'metadata_version': '1.1',
++                    'status': ['preview'],
++                    'supported_by': 'community'}
++
++
++DOCUMENTATION = """
++---
++module: icx_linkagg
++version_added: "2.9"
++author: "Ruckus Wireless (@Commscope)"
++short_description: Manage link aggregation groups on Ruckus ICX 7000 series switches
++description:
++  - This module provides declarative management of link aggregation groups
++    on Ruckus ICX network devices.
++notes:
++  - Tested against ICX 10.1.
++  - For information on using ICX platform, see L(the ICX OS Platform Options guide,../network/user_guide/platform_icx.html).
++options:
++  group:
++    description:
++      - Channel-group number (LAG id) for the link aggregation group.
++    type: int
++  mode:
++    description:
++      - Mode of the link aggregation group.
++    type: str
++    choices: ['dynamic', 'static']
++  members:
++    description:
++      - List of port members or ranges of the link aggregation group.
++        For example C(ethernet 1/1/4) or C(ethernet 1/1/4 to 1/1/7).
++    type: list
++  state:
++    description:
++      - State of the link aggregation group.
++    type: str
++    default: present
++    choices: ['present', 'absent']
++  name:
++    description:
++      - Name of the link aggregation group.
++    type: str
++  check_running_config:
++    description:
++      - Check running configuration. This can be set as environment variable.
++        Module will use environment variable value(default:True), unless it is overridden,
++        by specifying it as module parameter.
++    type: bool
++    default: yes
++  aggregate:
++    description:
++      - List of link aggregation definitions.
++    type: list
++    suboptions:
++      group:
++        description:
++          - Channel-group number (LAG id) for the link aggregation group.
++        type: int
++        required: true
++      mode:
++        description:
++          - Mode of the link aggregation group.
++        type: str
++        choices: ['dynamic', 'static']
++      members:
++        description:
++          - List of port members or ranges of the link aggregation group.
++        type: list
++      state:
++        description:
++          - State of the link aggregation group.
++        type: str
++        choices: ['present', 'absent']
++      name:
++        description:
++          - Name of the link aggregation group.
++        type: str
++  purge:
++    description:
++      - Purge links not defined in the I(aggregate) parameter.
++    type: bool
++    default: no
++"""
++
++EXAMPLES = """
++- name: create static link aggregation group
++  icx_linkagg:
++    group: 10
++    name: LAG3
++    mode: static
++    members:
++      - ethernet 1/1/4 to ethernet 1/1/7
++
++- name: create dynamic link aggregation group
++  icx_linkagg:
++    group: 100
++    name: LAG1
++    mode: dynamic
++    members:
++      - ethernet 1/1/3
++      - ethernet 1/1/5 to 1/1/8
++
++- name: delete link aggregation group
++  icx_linkagg:
++    group: 100
++    name: LAG1
++    mode: dynamic
++    state: absent
++
++- name: Create link aggregation groups with multiple members
++  icx_linkagg:
++    aggregate:
++      - { group: 3, name: LAG3, mode: dynamic, members: [ethernet 1/1/2, ethernet 1/1/3] }
++      - { group: 4, name: LAG4, mode: static, members: [ethernet 1/1/4 to 1/1/6] }
++
++- name: remove link aggregation groups not defined in the aggregate
++  icx_linkagg:
++    aggregate:
++      - { group: 3, name: LAG3, mode: dynamic }
++    purge: true
++"""
++
++RETURN = """
++commands:
++  description: The list of configuration mode commands to send to the device
++  returned: always, except for the platforms that use Netconf transport to manage the device.
++  type: list
++  sample:
++    - lag LAG1 dynamic id 11
++    - ports ethernet 1/1/1 to 1/1/6
++    - no ports ethernet 1/1/10
++    - no lag LAG1 dynamic id 12
++"""
++
++import re
++from copy import deepcopy
++
++from ansible.module_utils.basic import AnsibleModule, env_fallback
++from ansible.module_utils.connection import exec_command
++from ansible.module_utils.network.icx.icx import get_config, load_config
++from ansible.module_utils.network.common.utils import remove_default_spec
++
++
++PORT_RE = re.compile(
++    r'(?:ethe\w*\s+)?(\d+(?:/\d+)+)'
++    r'(?:\s+to\s+(?:ethe\w*\s+)?(\d+(?:/\d+)+))?'
++)
++
++LAG_RE = re.compile(r'^lag\s+(\S+)\s+(\S+)\s+id\s+(\S+)')
++
++
++def range_to_members(ranges, prefix=""):
++    """Convert port / port-range expressions into normalized member names."""
++    members = list()
++    if not ranges:
++        return members
++
++    for start, end in PORT_RE.findall(str(ranges)):
++        if not end:
++            members.append('{0}ethernet {1}'.format(prefix, start))
++            continue
++
++        if '/' in start:
++            start_prefix, start_num = start.rsplit('/', 1)
++            start_prefix = start_prefix + '/'
++        else:
++            start_prefix, start_num = '', start
++        end_num = end.rsplit('/', 1)[-1]
++
++        first = int(start_num)
++        last = int(end_num)
++        if last < first:
++            first, last = last, first
++
++        for num in range(first, last + 1):
++            members.append('{0}ethernet {1}{2}'.format(prefix, start_prefix, num))
++
++    return members
++
++
++def map_config_to_obj(module):
++    objs = dict()
++    compare = module.params.get('check_running_config')
++    if not compare:
++        return objs
++
++    config = get_config(module) or ''
++
++    obj = None
++    for line in config.split('\n'):
++        stripped = line.strip()
++        if not stripped:
++            continue
++
++        match = LAG_RE.match(stripped)
++        if match:
++            obj = {
++                'name': match.group(1),
++                'mode': match.group(2),
++                'group': match.group(3),
++                'state': 'present',
++                'members': list(),
++            }
++            objs[obj['group']] = obj
++            continue
++
++        if stripped == '!' or (line and not line[0].isspace()):
++            obj = None
++            continue
++
++        if obj is not None and re.match(r'^ports\s+', stripped):
++            for m in range_to_members(stripped):
++                if m not in obj['members']:
++                    obj['members'].append(m)
++
++    return objs
++
++
++def map_params_to_obj(module):
++    obj = []
++
++    aggregate = module.params.get('aggregate')
++    if aggregate:
++        for item in aggregate:
++            d = dict(item)
++            for key in ('group', 'name', 'mode', 'members', 'state'):
++                if d.get(key) is None:
++                    d[key] = module.params.get(key)
++            if d.get('group') is not None:
++                d['group'] = str(d['group'])
++            if d.get('state') is None:
++                d['state'] = 'present'
++            obj.append(d)
++    else:
++        group = module.params.get('group')
++        obj.append({
++            'group': str(group) if group is not None else None,
++            'name': module.params.get('name'),
++            'mode': module.params.get('mode'),
++            'members': module.params.get('members'),
++            'state': module.params.get('state') or 'present',
++        })
++
++    return obj
++
++
++def search_obj_in_list(group, lst):
++    if lst is None:
++        return None
++    if isinstance(lst, dict):
++        lst = list(lst.values())
++    for o in lst:
++        if str(o.get('group')) == str(group):
++            return o
++    return None
++
++
++def is_member(member, lst):
++    if not lst:
++        return False
++    targets = range_to_members(member)
++    expanded = list()
++    for entry in lst:
++        expanded.extend(range_to_members(entry))
++    if not targets:
++        return member in lst
++    for t in targets:
++        if t not in expanded:
++            return False
++    return True
++
++
++def map_obj_to_commands(updates, module):
++    commands = list()
++    want, have = updates
++    purge = module.params.get('purge')
++
++    if isinstance(have, dict):
++        have_list = list(have.values())
++    else:
++        have_list = list(have or [])
++
++    for w in want:
++        group = w.get('group')
++        state = w.get('state') or 'present'
++        members = w.get('members')
++
++        if group is None:
++            module.fail_json(msg='group is a required option')
++
++        obj_in_have = search_obj_in_list(group, have_list)
++
++        name = w.get('name')
++        mode = w.get('mode')
++        if obj_in_have:
++            if not name:
++                name = obj_in_have.get('name')
++            if not mode:
++                mode = obj_in_have.get('mode')
++
++        if not name:
++            module.fail_json(msg='name is required for link aggregation group {0}'.format(group))
++        if not mode:
++            module.fail_json(msg='mode is required for link aggregation group {0}'.format(group))
++
++        lag_cmd = 'lag {0} {1} id {2}'.format(name, mode, group)
++
++        if state == 'absent':
++            commands.append('no {0}'.format(lag_cmd))
++            continue
++
++        commands.append(lag_cmd)
++
++        if members is not None:
++            if obj_in_have is None:
++                for m in members:
++                    commands.append('ports {0}'.format(m))
++            else:
++                have_members = obj_in_have.get('members') or []
++                want_members = list()
++                for m in members:
++                    expanded = range_to_members(m)
++                    if not expanded:
++                        expanded = [m]
++                    for p in expanded:
++                        if p not in want_members:
++                            want_members.append(p)
++
++                for hm in have_members:
++                    if hm not in want_members:
++                        commands.append('no ports {0}'.format(hm))
++
++                for wm in want_members:
++                    if not is_member(wm, have_members):
++                        commands.append('ports {0}'.format(wm))
++
++        commands.append('exit')
++
++    if purge:
++        for h in have_list:
++            obj_in_want = search_obj_in_list(h['group'], want)
++            if not obj_in_want:
++                commands.append('no lag {0} {1} id {2}'.format(h['name'], h['mode'], h['group']))
++
++    return commands
++
++
++def main():
++    element_spec = dict(
++        group=dict(type='int'),
++        name=dict(type='str'),
++        mode=dict(type='str', choices=['dynamic', 'static']),
++        members=dict(type='list'),
++        state=dict(type='str', default='present', choices=['present', 'absent']),
++    )
++
++    aggregate_spec = deepcopy(element_spec)
++    aggregate_spec['group'] = dict(required=True, type='int')
++
++    remove_default_spec(aggregate_spec)
++
++    argument_spec = dict(
++        aggregate=dict(type='list', elements='dict', options=aggregate_spec),
++        purge=dict(default=False, type='bool'),
++        check_running_config=dict(default=True, type='bool',
++                                  fallback=(env_fallback, ['ANSIBLE_CHECK_ICX_RUNNING_CONFIG'])),
++    )
++
++    argument_spec.update(element_spec)
++
++    required_one_of = [['group', 'aggregate']]
++    mutually_exclusive = [['group', 'aggregate']]
++
++    module = AnsibleModule(argument_spec=argument_spec,
++                           required_one_of=required_one_of,
++                           mutually_exclusive=mutually_exclusive,
++                           supports_check_mode=True)
++
++    warnings = list()
++    result = {'changed': False}
++
++    exec_command(module, 'skip')
++
++    if warnings:
++        result['warnings'] = warnings
++
++    want = map_params_to_obj(module)
++    have = map_config_to_obj(module)
++    commands = map_obj_to_commands((want, have), module)
++
++    result['commands'] = commands
++
++    if commands:
++        if not module.check_mode:
++            load_config(module, commands)
++        result['changed'] = True
++
++    module.exit_json(**result)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/test/units/modules/network/icx/test_icx_linkagg.py b/test/units/modules/network/icx/test_icx_linkagg.py
+new file mode 100644
+index 00000000..5d3e009e
+--- /dev/null
++++ b/test/units/modules/network/icx/test_icx_linkagg.py
+@@ -0,0 +1,200 @@
++# -*- coding: utf-8 -*-
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++from __future__ import (absolute_import, division, print_function)
++__metaclass__ = type
++
++import os
++
++from units.compat.mock import patch
++from units.modules.utils import AnsibleExitJson, ModuleTestCase, set_module_args
++from ansible.modules.network.icx import icx_linkagg
++
++
++RUNNING_CONFIG = """lag LAG1 dynamic id 100
++ ports ethe 1/1/3 ethe 1/1/5 to 1/1/8
++ disable ethe 1/1/3 ethe 1/1/5 to 1/1/8
++!
++lag LAG2 dynamic id 200
++ ports ethe 1/1/11 ethe 1/1/13 ethe 1/1/15
++ disable ethe 1/1/12
++!
++"""
++
++
++def _get_config(*args, **kwargs):
++    module = args[0] if args else kwargs.get('module')
++    if module is not None and module.params.get('check_running_config') is False:
++        return ''
++    return RUNNING_CONFIG
++
++
++class TestICXLinkaggModule(ModuleTestCase):
++
++    def setUp(self):
++        super(TestICXLinkaggModule, self).setUp()
++
++        self.mock_env = patch.dict(os.environ)
++        self.mock_env.start()
++        os.environ.pop('ANSIBLE_CHECK_ICX_RUNNING_CONFIG', None)
++        self.addCleanup(self.mock_env.stop)
++
++        self.mock_get_config = patch('ansible.modules.network.icx.icx_linkagg.get_config')
++        self.get_config = self.mock_get_config.start()
++        self.addCleanup(self.mock_get_config.stop)
++        self.get_config.side_effect = _get_config
++
++        self.mock_load_config = patch('ansible.modules.network.icx.icx_linkagg.load_config')
++        self.load_config = self.mock_load_config.start()
++        self.addCleanup(self.mock_load_config.stop)
++        self.load_config.return_value = None
++
++        self.mock_exec_command = patch('ansible.modules.network.icx.icx_linkagg.exec_command')
++        self.exec_command = self.mock_exec_command.start()
++        self.addCleanup(self.mock_exec_command.stop)
++        self.exec_command.return_value = (0, '', '')
++
++    def run_module(self, args):
++        set_module_args(args)
++        with self.assertRaises(AnsibleExitJson) as exc:
++            icx_linkagg.main()
++        return exc.exception.args[0]
++
++    def assert_lag_commands(self, commands, opener, middle):
++        self.assertEqual(commands[0], opener)
++        self.assertEqual(commands[-1], 'exit')
++        self.assertEqual(sorted(commands[1:-1]), sorted(middle))
++
++    # ---- helper functions ----
++
++    def test_range_to_members_single_and_range(self):
++        self.assertEqual(icx_linkagg.range_to_members('ethernet 1/1/4'), ['ethernet 1/1/4'])
++        self.assertEqual(icx_linkagg.range_to_members('ethernet 1/1/4 to 1/1/7'),
++                         ['ethernet 1/1/4', 'ethernet 1/1/5', 'ethernet 1/1/6', 'ethernet 1/1/7'])
++        self.assertEqual(icx_linkagg.range_to_members('ethernet 1/1/4 to ethernet 1/1/7'),
++                         ['ethernet 1/1/4', 'ethernet 1/1/5', 'ethernet 1/1/6', 'ethernet 1/1/7'])
++
++    def test_range_to_members_abbreviated_multiple(self):
++        self.assertEqual(sorted(icx_linkagg.range_to_members('ethe 1/1/3 ethe 1/1/5 to 1/1/8')),
++                         sorted(['ethernet 1/1/3', 'ethernet 1/1/5', 'ethernet 1/1/6',
++                                 'ethernet 1/1/7', 'ethernet 1/1/8']))
++
++    def test_range_to_members_preserves_prefix(self):
++        self.assertEqual(icx_linkagg.range_to_members('ethe 2/3/9 to 2/3/11'),
++                         ['ethernet 2/3/9', 'ethernet 2/3/10', 'ethernet 2/3/11'])
++
++    def test_is_member(self):
++        lst = ['ethernet 1/1/3', 'ethernet 1/1/4 to 1/1/7']
++        self.assertTrue(icx_linkagg.is_member('ethernet 1/1/3', lst))
++        self.assertTrue(icx_linkagg.is_member('ethernet 1/1/5', lst))
++        self.assertTrue(icx_linkagg.is_member('ethernet 1/1/7', lst))
++        self.assertFalse(icx_linkagg.is_member('ethernet 1/1/8', lst))
++        self.assertFalse(icx_linkagg.is_member('ethernet 1/1/2', lst))
++
++    def test_search_obj_in_list(self):
++        lst = [{'group': '100', 'name': 'LAG1'}, {'group': '200', 'name': 'LAG2'}]
++        self.assertEqual(icx_linkagg.search_obj_in_list('200', lst)['name'], 'LAG2')
++        self.assertIsNone(icx_linkagg.search_obj_in_list('300', lst))
++
++    def test_map_config_to_obj_with_real_module(self):
++        self.run_module(dict(group=100, name='LAG1', mode='dynamic'))
++        module = self.exec_command.call_args[0][0]
++        objs = icx_linkagg.map_config_to_obj(module)
++        lag1 = objs.get('100') or objs.get(100)
++        lag2 = objs.get('200') or objs.get(200)
++        self.assertIsNotNone(lag1)
++        self.assertIsNotNone(lag2)
++        self.assertEqual(sorted(lag1['members']),
++                         sorted(['ethernet 1/1/3', 'ethernet 1/1/5', 'ethernet 1/1/6',
++                                 'ethernet 1/1/7', 'ethernet 1/1/8']))
++        self.assertEqual(sorted(lag2['members']),
++                         sorted(['ethernet 1/1/11', 'ethernet 1/1/13', 'ethernet 1/1/15']))
++
++    # ---- module behaviour ----
++
++    def test_exec_command_called_with_skip(self):
++        self.run_module(dict(group=100, name='LAG1', mode='dynamic'))
++        self.assertTrue(self.exec_command.called)
++        self.assertEqual(self.exec_command.call_args[0][1], 'skip')
++
++    def test_create_new_lag_preserves_range(self):
++        result = self.run_module(dict(group=10, name='LAG3', mode='static',
++                                      members=['ethernet 1/1/4 to ethernet 1/1/7']))
++        self.assertTrue(result['changed'])
++        self.assertEqual(result['commands'],
++                         ['lag LAG3 static id 10', 'ports ethernet 1/1/4 to ethernet 1/1/7', 'exit'])
++        self.assertEqual(self.load_config.call_args[0][1], result['commands'])
++
++    def test_create_new_lag_multiple_members(self):
++        result = self.run_module(dict(group=50, name='LAG5', mode='dynamic',
++                                      members=['ethernet 1/1/20', 'ethernet 1/1/22 to 1/1/24']))
++        self.assert_lag_commands(result['commands'], 'lag LAG5 dynamic id 50',
++                                 ['ports ethernet 1/1/20', 'ports ethernet 1/1/22 to 1/1/24'])
++        self.assertEqual(len(result['commands']), 4)
++
++    def test_modify_existing_lag(self):
++        result = self.run_module(dict(group=100, name='LAG1', mode='dynamic',
++                                      members=['ethernet 1/1/4 to 1/1/7']))
++        self.assertTrue(result['changed'])
++        self.assert_lag_commands(result['commands'], 'lag LAG1 dynamic id 100',
++                                 ['no ports ethernet 1/1/3',
++                                  'no ports ethernet 1/1/8',
++                                  'ports ethernet 1/1/4'])
++
++    def test_existing_lag_no_member_changes(self):
++        result = self.run_module(dict(group=100, name='LAG1', mode='dynamic',
++                                      members=['ethernet 1/1/3', 'ethernet 1/1/5 to 1/1/8']))
++        self.assertEqual(result['commands'], ['lag LAG1 dynamic id 100', 'exit'])
++
++    def test_omitted_members_preserve_membership(self):
++        result = self.run_module(dict(group=100, name='LAG1', mode='dynamic'))
++        self.assertEqual(result['commands'], ['lag LAG1 dynamic id 100', 'exit'])
++
++    def test_disable_lines_do_not_contribute_members(self):
++        result = self.run_module(dict(group=200, name='LAG2', mode='dynamic',
++                                      members=['ethernet 1/1/11', 'ethernet 1/1/13', 'ethernet 1/1/15']))
++        self.assertEqual(result['commands'], ['lag LAG2 dynamic id 200', 'exit'])
++
++    def test_delete_lag(self):
++        result = self.run_module(dict(group=100, name='LAG1', mode='dynamic', state='absent'))
++        self.assertTrue(result['changed'])
++        self.assertEqual(result['commands'], ['no lag LAG1 dynamic id 100'])
++
++    def test_aggregate(self):
++        result = self.run_module(dict(aggregate=[
++            dict(group=10, name='LAG3', mode='static', members=['ethernet 1/1/4 to ethernet 1/1/7']),
++            dict(group=200, name='LAG2', mode='dynamic',
++                 members=['ethernet 1/1/11', 'ethernet 1/1/13', 'ethernet 1/1/15']),
++        ]))
++        self.assertEqual(result['commands'],
++                         ['lag LAG3 static id 10', 'ports ethernet 1/1/4 to ethernet 1/1/7', 'exit',
++                          'lag LAG2 dynamic id 200', 'exit'])
++
++    def test_aggregate_absent(self):
++        result = self.run_module(dict(aggregate=[
++            dict(group=100, name='LAG1', mode='dynamic', state='absent'),
++            dict(group=200, name='LAG2', mode='dynamic', state='absent'),
++        ]))
++        self.assertEqual(result['commands'],
++                         ['no lag LAG1 dynamic id 100', 'no lag LAG2 dynamic id 200'])
++
++    def test_purge(self):
++        result = self.run_module(dict(aggregate=[dict(group=100, name='LAG1', mode='dynamic')],
++                                      purge=True))
++        self.assertTrue(result['changed'])
++        self.assertEqual(result['commands'],
++                         ['lag LAG1 dynamic id 100', 'exit', 'no lag LAG2 dynamic id 200'])
++
++    def test_check_running_config_false(self):
++        result = self.run_module(dict(group=100, name='LAG1', mode='dynamic',
++                                      members=['ethernet 1/1/4 to 1/1/7'],
++                                      check_running_config=False))
++        self.assertEqual(result['commands'],
++                         ['lag LAG1 dynamic id 100', 'ports ethernet 1/1/4 to 1/1/7', 'exit'])
++
++    def test_check_running_config_env_default(self):
++        os.environ['ANSIBLE_CHECK_ICX_RUNNING_CONFIG'] = 'False'
++        result = self.run_module(dict(group=100, name='LAG1', mode='dynamic',
++                                      members=['ethernet 1/1/4 to 1/1/7']))
++        self.assertEqual(result['commands'],
++                         ['lag LAG1 dynamic id 100', 'ports ethernet 1/1/4 to 1/1/7', 'exit'])

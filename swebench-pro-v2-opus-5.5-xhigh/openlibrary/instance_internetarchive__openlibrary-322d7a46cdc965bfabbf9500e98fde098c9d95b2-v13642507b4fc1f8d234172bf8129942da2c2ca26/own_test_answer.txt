@@ -1,0 +1,473 @@
+FILE: openlibrary/tests/solr/test_solr_update_state.py
+<<<<<<< SEARCH
+=======
+import inspect
+import json
+from collections import Counter
+from unittest.mock import MagicMock
+
+import httpx
+import pytest
+from httpx import ConnectError, Response
+
+from openlibrary.solr import update_work
+from openlibrary.solr.update_work import (
+    AuthorSolrUpdater,
+    SolrUpdateState,
+    WorkSolrUpdater,
+    solr_update,
+)
+from openlibrary.tests.solr.test_update_work import (
+    FakeDataProvider,
+    MockResponse,
+    make_author,
+    make_edition,
+    make_work,
+)
+
+SOLR_URL = "http://localhost:8983/solr/foobar"
+
+
+def mock_author_solr_search(monkeypatch):
+    empty_solr_resp = MockResponse(
+        {
+            "facet_counts": {
+                "facet_fields": {
+                    "place_facet": [],
+                    "person_facet": [],
+                    "subject_facet": [],
+                    "time_facet": [],
+                }
+            },
+            "response": {"numFound": 0},
+        }
+    )
+
+    class MockAsyncClient:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            pass
+
+        async def get(self, url, params):
+            return empty_solr_resp
+
+    monkeypatch.setattr(httpx, 'AsyncClient', MockAsyncClient)
+
+
+def forbid_solr_select_work(monkeypatch):
+    mock = MagicMock(side_effect=AssertionError("No solr search expected"))
+    monkeypatch.setattr(update_work, 'solr_select_work', mock)
+    return mock
+
+
+class TestSolrUpdateStateBasics:
+    def test_defaults_are_empty_and_unshared(self):
+        a = SolrUpdateState()
+        b = SolrUpdateState()
+        assert a.keys == []
+        assert a.adds == []
+        assert a.deletes == []
+        assert a.commit is False
+
+        a.keys.append('/works/OL1W')
+        a.adds.append({'key': '/works/OL1W', 'type': 'work'})
+        a.deletes.append('/works/OL2W')
+        assert b.keys == []
+        assert b.adds == []
+        assert b.deletes == []
+
+    def test_partial_construction(self):
+        state = SolrUpdateState(commit=True)
+        assert state.commit is True
+        assert state.keys == []
+        assert state.adds == []
+        assert state.deletes == []
+
+    def test_add_combines_states(self):
+        doc = {'key': '/works/OL1W', 'type': 'work'}
+        a = SolrUpdateState(keys=['/works/OL1W'], adds=[doc], deletes=['/works/OL2W'])
+        b = SolrUpdateState(
+            keys=['/authors/OL1A'], deletes=['/authors/OL2A'], commit=True
+        )
+        c = a + b
+        assert isinstance(c, SolrUpdateState)
+        assert c.keys == ['/works/OL1W', '/authors/OL1A']
+        assert c.adds == [doc]
+        assert c.deletes == ['/works/OL2W', '/authors/OL2A']
+        assert c.commit is True
+        # originals untouched
+        assert a.deletes == ['/works/OL2W']
+        assert b.deletes == ['/authors/OL2A']
+
+        d = SolrUpdateState() + SolrUpdateState()
+        assert d.commit is False
+
+    def test_has_changes(self):
+        assert SolrUpdateState().has_changes() is False
+        assert SolrUpdateState(commit=True).has_changes() is False
+        assert SolrUpdateState(keys=['/works/OL1W']).has_changes() is False
+        assert SolrUpdateState(deletes=['/works/OL1W']).has_changes() is True
+        assert (
+            SolrUpdateState(adds=[{'key': '/works/OL1W', 'type': 'work'}]).has_changes()
+            is True
+        )
+
+    def test_clear_requests(self):
+        state = SolrUpdateState(
+            keys=['/works/OL1W'],
+            adds=[{'key': '/works/OL1W', 'type': 'work'}],
+            deletes=['/works/OL2W'],
+            commit=True,
+        )
+        state.clear_requests()
+        assert state.adds == []
+        assert state.deletes == []
+        assert state.keys == ['/works/OL1W']
+        assert state.commit is True
+        assert state.has_changes() is False
+
+    def test_to_solr_requests_json_single(self):
+        doc = {'key': '/works/OL1W', 'type': 'work'}
+        state = SolrUpdateState(adds=[doc], deletes=['/works/OL2W'], commit=True)
+        parsed = json.loads(state.to_solr_requests_json())
+        assert parsed == {
+            'delete': ['/works/OL2W'],
+            'add': {'doc': doc},
+            'commit': {},
+        }
+
+    def test_to_solr_requests_json_multiple_adds(self):
+        doc1 = {'key': '/works/OL1W', 'type': 'work'}
+        doc2 = {'key': '/works/OL3W', 'type': 'work'}
+        state = SolrUpdateState(
+            adds=[doc1, doc2], deletes=['/works/OL2W', '/works/OL4W'], commit=True
+        )
+        for kwargs in ({}, {'indent': '  ', 'sep': ',\n'}):
+            pairs = json.loads(
+                state.to_solr_requests_json(**kwargs), object_pairs_hook=list
+            )
+            counts = Counter(k for k, _ in pairs)
+            assert counts == Counter({'add': 2, 'delete': 1, 'commit': 1})
+            deletes = [v for k, v in pairs if k == 'delete'][0]
+            assert deletes == ['/works/OL2W', '/works/OL4W']
+
+    def test_to_solr_requests_json_empty(self):
+        assert json.loads(SolrUpdateState().to_solr_requests_json()) == {}
+
+
+class TestSolrUpdateWithState:
+    def ok_response(self):
+        return Response(
+            200,
+            request=MagicMock(),
+            content=json.dumps(
+                {
+                    "responseHeader": {
+                        "errors": [],
+                        "maxErrors": -1,
+                        "status": 0,
+                        "QTime": 183,
+                    }
+                }
+            ),
+        )
+
+    def test_sends_serialized_state(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(return_value=self.ok_response())
+        monkeypatch.setattr(httpx, "post", mock_post)
+
+        doc = {'key': '/works/OL1W', 'type': 'work'}
+        solr_update(
+            SolrUpdateState(adds=[doc], deletes=['/works/OL2W'], commit=True),
+            solr_base_url=SOLR_URL,
+        )
+
+        assert mock_post.call_count == 1
+        call = mock_post.call_args
+        assert SOLR_URL in str(call)
+        assert json.loads(call.kwargs['content']) == {
+            'delete': ['/works/OL2W'],
+            'add': {'doc': doc},
+            'commit': {},
+        }
+
+    def test_successful_response(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(return_value=self.ok_response())
+        monkeypatch.setattr(httpx, "post", mock_post)
+        solr_update(SolrUpdateState(commit=True), solr_base_url=SOLR_URL)
+        assert mock_post.call_count == 1
+
+    def test_non_json_solr_503(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(
+            return_value=Response(
+                503,
+                request=MagicMock(),
+                content=b"<html><body><h1>503 Service Unavailable</h1>",
+            )
+        )
+        monkeypatch.setattr(httpx, "post", mock_post)
+        solr_update(SolrUpdateState(commit=True), solr_base_url=SOLR_URL)
+        assert mock_post.call_count > 1
+
+    def test_solr_offline(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(side_effect=ConnectError('', request=None))
+        monkeypatch.setattr(httpx, "post", mock_post)
+        solr_update(SolrUpdateState(commit=True), solr_base_url=SOLR_URL)
+        assert mock_post.call_count > 1
+
+    def test_invalid_solr_request(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(
+            return_value=Response(
+                400,
+                request=MagicMock(),
+                content=json.dumps(
+                    {
+                        'responseHeader': {
+                            'errors': [],
+                            'maxErrors': -1,
+                            'status': 400,
+                            'QTime': 76,
+                        },
+                        'error': {
+                            'msg': "Unknown key 'key' at [14]",
+                            'code': 400,
+                        },
+                    }
+                ),
+            )
+        )
+        monkeypatch.setattr(httpx, "post", mock_post)
+        solr_update(SolrUpdateState(commit=True), solr_base_url=SOLR_URL)
+        assert mock_post.call_count == 1
+
+    def test_bad_apple_in_solr_request(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(
+            return_value=Response(
+                400,
+                request=MagicMock(),
+                content=json.dumps(
+                    {
+                        'responseHeader': {
+                            'errors': [
+                                {
+                                    'type': 'ADD',
+                                    'id': '/books/OL1M',
+                                    'message': '[doc=/books/OL1M] missing required field: type',
+                                }
+                            ],
+                            'maxErrors': -1,
+                            'status': 0,
+                            'QTime': 10,
+                        }
+                    }
+                ),
+            )
+        )
+        monkeypatch.setattr(httpx, "post", mock_post)
+        solr_update(SolrUpdateState(commit=True), solr_base_url=SOLR_URL)
+        assert mock_post.call_count == 1
+
+    def test_other_non_ok_status(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(
+            return_value=Response(500, request=MagicMock(), content="{}")
+        )
+        monkeypatch.setattr(httpx, "post", mock_post)
+        solr_update(SolrUpdateState(commit=True), solr_base_url=SOLR_URL)
+        assert mock_post.call_count > 1
+
+    def test_non_json_400_does_not_escape(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(
+            return_value=Response(
+                400, request=MagicMock(), content=b"<html>Bad request</html>"
+            )
+        )
+        monkeypatch.setattr(httpx, "post", mock_post)
+        # Must not raise a parsing error
+        solr_update(SolrUpdateState(commit=True), solr_base_url=SOLR_URL)
+        assert mock_post.call_count >= 1
+
+
+class TestRecordUpdaters:
+    @pytest.mark.asyncio()
+    async def test_work_updater_orphan_edition(self):
+        update_work.data_provider = FakeDataProvider()
+        state = await WorkSolrUpdater().update_key(
+            {
+                'key': '/books/OL1M',
+                'type': {'key': '/type/edition'},
+                'title': 'Orphan Title',
+            }
+        )
+        assert isinstance(state, SolrUpdateState)
+        assert state.deletes == []
+        assert len(state.adds) == 1
+        assert state.adds[0]['title'] == 'Orphan Title'
+        assert state.adds[0]['key'] == '/works/OL1M'
+
+    @pytest.mark.asyncio()
+    async def test_work_updater_no_title(self):
+        update_work.data_provider = FakeDataProvider()
+        state = await WorkSolrUpdater().update_key(
+            {'key': '/books/OL1M', 'type': {'key': '/type/edition'}}
+        )
+        assert state.deletes == []
+        assert len(state.adds) == 1
+        assert state.adds[0]['title'] == "__None__"
+
+        state = await WorkSolrUpdater().update_key(
+            {'key': '/works/OL23W', 'type': {'key': '/type/work'}}
+        )
+        assert state.deletes == []
+        assert len(state.adds) == 1
+        assert state.adds[0]['title'] == "__None__"
+
+    @pytest.mark.asyncio()
+    async def test_work_updater_title_from_edition(self):
+        work = {'key': '/works/OL23W', 'type': {'key': '/type/work'}}
+        ed = make_edition(work)
+        ed['title'] = 'Some Title!'
+        update_work.data_provider = FakeDataProvider([work, ed])
+        state = await WorkSolrUpdater().update_key(work)
+        assert state.deletes == []
+        assert len(state.adds) == 1
+        assert state.adds[0]['title'] == "Some Title!"
+
+    @pytest.mark.asyncio()
+    async def test_author_updater(self, monkeypatch):
+        update_work.data_provider = FakeDataProvider(
+            [make_author(key='/authors/OL25A', name='Somebody')]
+        )
+        mock_author_solr_search(monkeypatch)
+        result = AuthorSolrUpdater().update_key(
+            make_author(key='/authors/OL25A', name='Somebody')
+        )
+        assert inspect.isawaitable(result)
+        state = await result
+        assert isinstance(state, SolrUpdateState)
+        assert state.deletes == []
+        assert len(state.adds) == 1
+        assert state.adds[0]['key'] == '/authors/OL25A'
+
+
+class TestUpdateKeys:
+    @pytest.mark.asyncio()
+    async def test_delete_all_types(self, monkeypatch):
+        select_mock = forbid_solr_select_work(monkeypatch)
+        update_work.data_provider = FakeDataProvider(
+            [
+                {'key': '/works/OL23W', 'type': {'key': '/type/delete'}},
+                make_author(key='/authors/OL23A', type={'key': '/type/delete'}),
+                {'key': '/books/OL23M', 'type': {'key': '/type/delete'}},
+            ]
+        )
+        state = await update_work.update_keys(
+            ['/works/OL23W', '/authors/OL23A', '/books/OL23M'],
+            update='quiet',
+        )
+        assert isinstance(state, SolrUpdateState)
+        assert set(state.deletes) == {
+            '/works/OL23W',
+            '/authors/OL23A',
+            '/books/OL23M',
+        }
+        assert state.adds == []
+        assert select_mock.call_count == 0
+
+    @pytest.mark.asyncio()
+    async def test_books_redirect_to_deleted(self, monkeypatch):
+        select_mock = forbid_solr_select_work(monkeypatch)
+        update_work.data_provider = FakeDataProvider(
+            [
+                {
+                    'key': '/books/OL23M',
+                    'type': {'key': '/type/redirect'},
+                    'location': '/books/OL24M',
+                },
+                {'key': '/books/OL24M', 'type': {'key': '/type/delete'}},
+            ]
+        )
+        state = await update_work.update_keys(['/books/OL23M'], update='quiet')
+        assert state.deletes == ['/books/OL23M', '/books/OL24M']
+        assert state.adds == []
+        assert select_mock.call_count == 0
+
+    @pytest.mark.asyncio()
+    async def test_books_redirect_to_orphan_edition(self, monkeypatch):
+        select_mock = forbid_solr_select_work(monkeypatch)
+        update_work.data_provider = FakeDataProvider(
+            [
+                {
+                    'key': '/books/OL700M',
+                    'type': {'key': '/type/redirect'},
+                    'location': '/books/OL701M',
+                },
+                {
+                    'key': '/books/OL701M',
+                    'type': {'key': '/type/edition'},
+                    'title': 'Target',
+                },
+            ]
+        )
+        state = await update_work.update_keys(['/books/OL700M'], update='quiet')
+        assert '/books/OL700M' in state.deletes
+        assert [d['key'] for d in state.adds] == ['/works/OL701M']
+        assert state.adds[0]['title'] == 'Target'
+        assert select_mock.call_count == 0
+
+    @pytest.mark.asyncio()
+    async def test_orphan_edition_indexed(self, monkeypatch):
+        forbid_solr_select_work(monkeypatch)
+        update_work.data_provider = FakeDataProvider(
+            [
+                {
+                    'key': '/books/OL801M',
+                    'type': {'key': '/type/edition'},
+                    'title': 'Lonely',
+                }
+            ]
+        )
+        state = await update_work.update_keys(['/books/OL801M'], update='quiet')
+        assert len(state.adds) == 1
+        assert state.adds[0]['title'] == 'Lonely'
+        assert '/books/OL801M' not in state.deletes
+
+    @pytest.mark.asyncio()
+    async def test_edition_with_work_updates_work(self, monkeypatch):
+        forbid_solr_select_work(monkeypatch)
+        work = make_work(title='The Work')
+        ed = make_edition(work)
+        update_work.data_provider = FakeDataProvider([work, ed])
+        state = await update_work.update_keys([ed['key']], update='quiet')
+        assert [d['key'] for d in state.adds] == [work['key']]
+        assert state.adds[0]['title'] == 'The Work'
+
+    @pytest.mark.asyncio()
+    async def test_work_and_author(self, monkeypatch):
+        mock_author_solr_search(monkeypatch)
+        work = make_work(title='Some Work')
+        author = make_author(key='/authors/OL26A', name='Somebody')
+        update_work.data_provider = FakeDataProvider([work, author])
+        state = await update_work.update_keys(
+            [work['key'], '/authors/OL26A'], update='quiet'
+        )
+        assert sorted(d['key'] for d in state.adds) == sorted(
+            [work['key'], '/authors/OL26A']
+        )
+        assert state.commit is True
+
+    @pytest.mark.asyncio()
+    async def test_commit_flag(self):
+        update_work.data_provider = FakeDataProvider(
+            [{'key': '/works/OL900W', 'type': {'key': '/type/delete'}}]
+        )
+        state = await update_work.update_keys(['/works/OL900W'], update='quiet')
+        assert state.commit is True
+
+        state = await update_work.update_keys(
+            ['/works/OL900W'], commit=False, update='quiet'
+        )
+        assert state.commit is False
+        assert state.deletes == ['/works/OL900W']
+>>>>>>> REPLACE

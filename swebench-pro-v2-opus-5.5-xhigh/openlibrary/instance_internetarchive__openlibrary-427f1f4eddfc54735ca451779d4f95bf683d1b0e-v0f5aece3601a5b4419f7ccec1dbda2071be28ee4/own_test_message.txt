@@ -1,0 +1,3304 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+## Title: Work search produces malformed edition key filters and does not expose query strings as named parameters
+
+### Description
+Work searches that include edition key filters produce over-escaped quote characters in the generated filter values. The original work query and the derived edition-level query are not exposed as named parameters, preventing direct reference to those values.
+
+## Requirements
+
+- `q_to_solr_params` must include a parameter named `userWorkQuery` whose value is exactly the user's original query string.
+
+- `q_to_solr_params` must include a parameter named `userEdQuery` whose value is exactly the string returned by `convert_work_query_to_edition_query` for the given work query.
+
+- Parsing of `edition_key` must accept bare IDs, quoted IDs, full paths, a single parenthesized ID, or a parenthesized OR list, and normalize them to a canonical filter that targets the `key` field using the `/books/{id}` path format, uses standard double quotes with no backslash-escaped quotes, and preserves grouping and OR semantics.
+
+## New Interfaces
+
+No new interfaces are introduced
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### openlibrary/plugins/worksearch/schemes/works.py — q_to_solr_params (starts at line 280)
+```
+def q_to_solr_params(  # noqa: C901, PLR0915
+        self,
+        q: str,
+        solr_fields: set[str],
+        cur_solr_params: list[tuple[str, str]],
+    ) -> list[tuple[str, str]]:
+        new_params: list[tuple[str, str]] = []
+
+        # We need to parse the tree so that it gets transformed using the
+        # special OL query parsing rules (different from default solr!)
+        # See luqum_parser for details.
+        work_q_tree = luqum_parser(q)
+
+        # Removes the work prefix from fields; used as the callable argument for 'luqum_replace_field'
+        def remove_work_prefix(field: str) -> str:
+            return field.partition('.')[2] if field.startswith('work.') else field
+
+        # Removes the indicator prefix from queries with the 'work field' before appending them to parameters.
+        final_work_query = deepcopy(work_q_tree)
+        luqum_replace_field(final_work_query, remove_work_prefix)
+        try:
+            luqum_remove_field(final_work_query, lambda f: f.startswith('edition.'))
+        except EmptyTreeError:
+            # If the whole tree is removed, we should just search for everything
+            final_work_query = luqum_parser('*:*')
+
+        new_params.append(('workQuery', str(final_work_query)))
+
+        # This full work query uses solr-specific syntax to add extra parameters
+        # to the way the search is processed. We are using the edismax parser.
+        # See https://solr.apache.org/guide/8_11/the-extended-dismax-query-parser.html
+        # This is somewhat synonymous to setting defType=edismax in the
+        # query, but much more flexible. We wouldn't be able to do our
+        # complicated parent/child queries with defType!
+
+        full_work_query = '({{!edismax q.op="AND" qf="{qf}" pf="{pf}" bf="{bf}" v={v}}})'.format(
+            # qf: the fields to query un-prefixed parts of the query.
+            # e.g. 'harry potter' becomes
+            # 'text:(harry potter) OR alternative_title:(harry potter)^20 OR ...'
+            qf='text alternative_title^10 author_name^10',
+            # pf: phrase fields. This increases the score of documents that
+            # match the query terms in close proximity to each other.
+            pf='alternative_title^10 author_name^10',
+            # bf (boost factor): boost results based on the value of this
+            # field. I.e. results with more editions get boosted, upto a
+            # max of 100, after which we don't see it as good signal of
+            # quality.
+            bf='min(100,edition_count) min(100,def(readinglog_count,0))',
+            # v: the query to process with the edismax query parser. Note
+            # we are using a solr variable here; this reads the url parameter
+            # arbitrarily called workQuery.
+            v='$workQuery',
+        )
+        ed_q = None
+        full_ed_query = None
+        editions_fq = []
+        if has_solr_editions_enabled() and 'editions:[subquery]' in solr_fields:
+            WORK_FIELD_TO_ED_FIELD: dict[str, str | Callable[[str], str]] = {
+                # Internals
+                'edition_key': 'key',
+                'text': 'text',
+                # Display data
+                'title': 'title',
+                'title_suggest': 'title_suggest',
+                'subtitle': 'subtitle',
+                'alternative_title': 'alternative_title',
+                'alternative_subtitle': 'subtitle',
+                'cover_i': 'cover_i',
+                # Duplicate author fields
+                # Disabled until the next full reindex
+                # 'author_name': 'author_name',
+                # 'author_key': 'author_key',
+                # 'author_alternative_name': 'author_alternative_name',
+                # 'author_facet': 'author_facet',
+                # Misc useful data
+                'format': 'format',
+                'language': 'language',
+                'publisher': 'publisher',
+                'publisher_facet': 'publisher_facet',
+                'publish_date': 'publish_date',
+                'publish_year': 'publish_year',
+                # Identifiers
+                'isbn': 'isbn',
+                # 'id_*': 'id_*', # Handled manually for now to match any id field
+                'ebook_access': 'ebook_access',
+                # IA
+                'has_fulltext': 'has_fulltext',
+                'ia': 'ia',
+                'ia_collection': 'ia_collection',
+                'ia_box_id': 'ia_box_id',
+                'public_scan_b': 'public_scan_b',
+            }
+
+            def convert_work_field_to_edition_field(
+                field: str,
+            ) -> str | Callable[[str], str] | None:
+                """
+                Convert a SearchField name (eg 'title') to the correct fieldname
+                for use in an edition query.
+
+                If no conversion is possible, return None.
+                """
+                if field in WORK_FIELD_TO_ED_FIELD:
+                    return WORK_FIELD_TO_ED_FIELD[field]
+                elif field.startswith('id_'):
+                    return field
+                elif self.is_search_field(field) or field in self.facet_fields:
+                    return None
+                else:
+                    raise ValueError(f'Unknown field: {field}')
+
+            def convert_work_query_to_edition_query(work_query: str) -> str:
+                """
+                Convert a work query to an edition query. Mainly involves removing
+                invalid fields, or renaming fields as necessary.
+                """
+                q_tree = luqum_parser(work_query)
+                for node, parents in luqum_traverse(q_tree):
+                    if isinstance(node, luqum.tree.SearchField) and node.name != '*':
+                        if node.name.startswith('edition.'):
+                            ed_field = node.name.partition('.')[2]
+                        else:
+                            ed_field = node.name
+
+                        new_name = convert_work_field_to_edition_field(ed_field)
+                        if new_name is None:
+                            try:
+                                luqum_remove_child(node, parents)
+                            except EmptyTreeError:
+                                # Deleted the whole tree! Nothing left
+                                return ''
+                        elif isinstance(new_name, str):
+                            parent = parents[-1] if parents else None
+                            # Prefixing with + makes the field mandatory
+                            if isinstance(
+                                parent,
+                                (
+                                    luqum.tree.Not,
+                                    luqum.tree.Prohibit,
+                                    luqum.tree.OrOperation,
+                                ),
+                            ):
+                                node.name = new_name
+                            else:
+                                node.name = f'+{new_name}'
+                            if new_name == 'key':
+                                # need to convert eg 'edition_key:OL123M' to
+                                # 'key:(/books/OL123M)'. Or
+                                # key:(/books/OL123M OR /books/OL456M)
+                                for n, n_parents in luqum_traverse(node.expr):
+                                    if isinstance(
+                                        n, (luqum.tree.Word, luqum.tree.Phrase)
+                                    ):
+                                        val = (
+                                            n.value
+                                            if isinstance(n, luqum.tree.Word)
+                                            else n.value[1:-1]
+                                        )
+                                        if val.startswith('/books/'):
+                                            val = val[7:]
+                                        n.value = f'"/books/{val}"'
+                        elif callable(new_name):
+                            # Replace this node with a new one
+                            # First process the expr
+                            new_expr = convert_work_query_to_edition_query(
+                                str(node.expr)
+                            )
+                            new_node = luqum.tree.Group(
+                                luqum_parser(new_name(new_expr))
+                            )
+                            if parents:
+                                luqum_replace_child(parents[-1], node, new_node)
+                            else:
+                                return convert_work_query_to_edition_query(
+                                    str(new_node)
+                                )
+                        else:
+                            # Shouldn't happen
+                            raise ValueError(f'Invalid new_name: {new_name}')
+                return str(q_tree)
+
+            # Move over all fq parameters that can be applied to editions.
+            # These are generally used to handle facets.
+            editions_fq = ['type:edition']
+            for param_name, param_value in cur_solr_params:
+                if param_name != 'fq' or param_value.startswith('type:'):
+                    continue
+                field_name, field_val = param_value.split(':', 1)
+                if ed_field := convert_work_field_to_edition_field(field_name):
+                    editions_fq.append(f'{ed_field}:{field_val}')
+            for fq in editions_fq:
+                new_params.append(('editions.fq', fq))
+
+            user_lang = convert_iso_to_marc(web.ctx.lang or 'en') or 'eng'
+
+            ed_q = convert_work_query_to_edition_query(str(work_q_tree))
+            full_ed_query = '({{!edismax bq="{bq}" v="{v}" qf="{qf}"}})'.format(
+                # See qf in work_query
+                qf='text alternative_title^4 author_name^4',
+                # Because we include the edition query inside the v="..." part,
+                # we need to escape quotes. Also note that if there is no
+                # edition query (because no fields in the user's work query apply),
+                # we use the special value *:* to match everything, but still get
+                # boosting.
+                v=ed_q.replace('"', '\\"') or '*:*',
+                # bq (boost query): Boost which edition is promoted to the top
+                bq=' '.join(
+                    (
+                        f'language:{user_lang}^40',
+                        'ebook_access:public^10',
+                        'ebook_access:borrowable^8',
+                        'ebook_access:printdisabled^2',
+                        'cover_i:*^2',
+                    )
+                ),
+            )
+
+        if ed_q or len(editions_fq) > 1:
+            # The elements in _this_ edition query should cause works not to
+            # match _at all_ if matching editions are not found
+            new_params.append(('edQuery', cast(str, full_ed_query) if ed_q else '*:*'))
+            q = (
+                f'+{full_work_query} '
+                # This is using the special parent query syntax to, on top of
+                # the user's `full_work_query`, also only find works which have
+                # editions matching the edition query.
+                # Also include edition-less works (i.e. edition_count:0)
+                '+('
+                '_query_:"{!parent which=type:work v=$edQuery filters=$editions.fq}" '
+                'OR edition_count:0'
+                ')'
+            )
+            new_params.append(('q', q))
+        else:
+            new_params.append(('q', full_work_query))
+
+        if full_ed_query:
+            edition_fields = {
+                f.split('.', 1)[1] for f in solr_fields if f.startswith('editions.')
+            }
+            if not edition_fields:
+                edition_fields = solr_fields - {
+                    # Default to same fields as for the work...
+                    'editions:[subquery]',
+                    # but exclude the author fields since they're primarily work data;
+                    # they only exist on editions to improve search matches.
+                    'author_name',
+                    'author_key',
+                    'author_alternative_name',
+                    'author_facet',
+                }
+            # The elements in _this_ edition query will match but not affect
+            # whether the work appears in search results
+            new_params.append(
+                (
+                    'editions.q',
+                    # Here we use the special terms parser to only filter the
+                    # editions for a given, already matching work '_root_' node.
+                    f'({{!terms f=_root_ v=$row.key}}) AND {full_ed_query}',
+                )
+            )
+            new_params.append(('editions.rows', '1'))
+            new_params.append(('editions.fl', ','.join(edition_fields)))
+        return new_params
+```
+
+### openlibrary/plugins/worksearch/schemes/__init__.py — q_to_solr_params (starts at line 119)
+```
+def q_to_solr_params(
+        self,
+        q: str,
+        solr_fields: set[str],
+        cur_solr_params: list[tuple[str, str]],
+    ) -> list[tuple[str, str]]:
+        return [('q', q)]
+```
+
+### openlibrary/plugins/worksearch/schemes/tests/test_works.py — EDITION_KEY_TESTS (starts at line 121)
+```
+EDITION_KEY_TESTS = {
+    'edition_key:OL123M': '+key:\\"/books/OL123M\\"',
+    'edition_key:"OL123M"': '+key:\\"/books/OL123M\\"',
+    'edition_key:"/books/OL123M"': '+key:\\"/books/OL123M\\"',
+    'edition_key:(OL123M)': '+key:(\\"/books/OL123M\\")',
+    'edition_key:(OL123M OR OL456M)': '+key:(\\"/books/OL123M\\" OR \\"/books/OL456M\\")',
+}
+```
+
+### openlibrary/plugins/worksearch/schemes/tests/test_works.py — test_q_to_solr_params_edition_key (starts at line 131)
+```
+def test_q_to_solr_params_edition_key(query, edQuery):
+    import web
+
+    web.ctx.lang = 'en'
+    s = WorkSearchScheme()
+
+    with patch(
+        'openlibrary.plugins.worksearch.schemes.works.convert_iso_to_marc'
+    ) as mock_fn:
+        mock_fn.return_value = 'eng'
+        params = s.q_to_solr_params(query, {'editions:[subquery]'}, [])
+    params_d = dict(params)
+    assert params_d['workQuery'] == query
+    assert edQuery in params_d['edQuery']
+```
+
+### openlibrary/plugins/worksearch/code.py — run_solr_query (starts at line 150)
+```
+def run_solr_query(  # noqa: PLR0912
+    scheme: SearchScheme,
+    param: dict | None = None,
+    rows=100,
+    page=1,
+    sort: str | None = None,
+    spellcheck_count=None,
+    offset=None,
+    fields: str | list[str] | None = None,
+    facet: bool | Iterable[str] = True,
+    allowed_filter_params: set[str] | None = None,
+    extra_params: list[tuple[str, Any]] | None = None,
+):
+    """
+    :param param: dict of query parameters
+    """
+    param = param or {}
+
+    if not fields:
+        fields = []
+    elif isinstance(fields, str):
+        fields = fields.split(',')
+
+    # use page when offset is not specified
+    if offset is None:
+        offset = rows * (page - 1)
+
+    params = [
+        *(('fq', subquery) for subquery in scheme.universe),
+        ('start', offset),
+        ('rows', rows),
+        ('wt', param.get('wt', 'json')),
+    ] + (extra_params or [])
+
+    if spellcheck_count is None:
+        spellcheck_count = default_spellcheck_count
+
+    if spellcheck_count:
+        params.append(('spellcheck', 'true'))
+        params.append(('spellcheck.count', spellcheck_count))
+
+    facet_fields = scheme.facet_fields if isinstance(facet, bool) else facet
+    if facet and facet_fields:
+        params.append(('facet', 'true'))
+        for facet in facet_fields:  # noqa: PLR1704
+            if isinstance(facet, str):
+                params.append(('facet.field', facet))
+            elif isinstance(facet, dict):
+                params.append(('facet.field', facet['name']))
+                if 'sort' in facet:
+                    params.append((f'f.{facet["name"]}.facet.sort', facet['sort']))
+                if 'limit' in facet:
+                    params.append((f'f.{facet["name"]}.facet.limit', facet['limit']))
+            else:
+                # Should never get here
+                raise ValueError(f'Invalid facet type: {facet}')
+
+    facet_params = (allowed_filter_params or scheme.facet_fields) & set(param)
+    for (field, value), rewrite in scheme.facet_rewrites.items():
+        if param.get(field) == value:
+            if field in facet_params:
+                facet_params.remove(field)
+            params.append(('fq', rewrite() if callable(rewrite) else rewrite))
+
+    for field in facet_params:
+        if field == 'author_facet':
+            field = 'author_key'
+        values = param[field]
+        params += [('fq', f'{field}:"{val}"') for val in values if val]
+
+    # Many fields in solr use the convention of `*_facet` both
+    # as a facet key and as the explicit search query key.
+    # Examples being publisher_facet, subject_facet?
+    # `author_key` & `author_facet` is an example of a mismatch that
+    # breaks this rule. This code makes it so, if e.g. `author_facet` is used where
+    # `author_key` is intended, both will be supported (and vis versa)
+    # This "doubling up" has no real performance implication
+    # but does fix cases where the search query is different than the facet names
+    q = None
+    if param.get('q'):
+        q = scheme.process_user_query(param['q'])
+
+    if params_q := scheme.build_q_from_params(param):
+        q = f'{q} {params_q}' if q else params_q
+
+    if q:
+        solr_fields = (
+            set(fields or scheme.default_fetched_fields) - scheme.non_solr_fields
+        )
+        if 'editions' in solr_fields:
+            solr_fields.remove('editions')
+            solr_fields.add('editions:[subquery]')
+        if ed_sort := param.get('editions.sort'):
+            params.append(
+                ('editions.sort', EditionSearchScheme().process_user_sort(ed_sort))
+            )
+        params.append(('fl', ','.join(solr_fields)))
+        params += scheme.q_to_solr_params(q, solr_fields, params)
+
+    if sort:
+        params.append(('sort', scheme.process_user_sort(sort)))
+
+    url = f'{solr_select_url}?{urlencode(params)}'
+    start_time = time.time()
+    response = execute_solr_query(solr_select_url, params)
+    solr_result = response.json() if response else None
+    end_time = time.time()
+    duration = end_time - start_time
+
+    if solr_result is not None:
+        non_solr_fields = set(fields) & scheme.non_solr_fields
+        if non_solr_fields:
+            scheme.add_non_solr_fields(non_solr_fields, solr_result)
+
+    return SearchResponse.from_solr_result(solr_result, sort, url, time=duration)
+```
+
+### openlibrary/plugins/worksearch/schemes/__init__.py — SearchScheme (starts at line 16)
+```
+class SearchScheme:
+    # Set of queries that define the universe of this scheme
+    universe: list[str]
+    # All actual solr fields that can be in a user query
+    all_fields: set[str]
+    # Fields that can be read, but which aren't stored in solr
+    non_solr_fields: set[str]
+    # These fields are fetched for facets and can also be url params
+    facet_fields: set[str]
+    # Mapping of user-only fields to solr fields
+    field_name_map: dict[str, str]
+    # Mapping of user sort to solr sort
+    sorts: dict[str, str | Callable[[], str]]
+    # Default
+    default_fetched_fields: set[str]
+    # Fields that should be rewritten
+    facet_rewrites: dict[tuple[str, str], str | Callable[[], str]]
+
+    def is_search_field(self, field: str):
+        return field in self.all_fields or field in self.field_name_map
+
+    def process_user_sort(self, user_sort: str) -> str:
+        """
+        Convert a user-provided sort to a solr sort
+
+        >>> from openlibrary.plugins.worksearch.schemes.works import WorkSearchScheme
+        >>> scheme = WorkSearchScheme()
+        >>> scheme.process_user_sort('editions')
+        'edition_count desc'
+        >>> scheme.process_user_sort('editions, new')
+        'edition_count desc,first_publish_year desc'
+        >>> scheme.process_user_sort('random')
+        'random_1 asc'
+        >>> scheme.process_user_sort('random_custom_seed')
+        'random_1_custom_seed asc'
+        >>> scheme.process_user_sort('random_custom_seed desc')
+        'random_1_custom_seed desc'
+        >>> scheme.process_user_sort('random_custom_seed asc')
+        'random_1_custom_seed asc'
+        """
+
+        def process_individual_sort(sort: str) -> str:
+            if sort.startswith(('random_', 'random.hourly_', 'random.daily_')):
+                # Allow custom randoms; so anything random_* is allowed
+                # Also Allow custom time randoms to allow carousels with overlapping
+                # books to have a fresh ordering when on the same collection
+                sort_order: str | None = None
+                if ' ' in sort:
+                    sort, sort_order = sort.split(' ', 1)
+                random_type, random_seed = sort.split('_', 1)
+                solr_sort = self.sorts[random_type]
+                solr_sort_str = solr_sort() if callable(solr_sort) else solr_sort
+                solr_sort_field, solr_sort_order = solr_sort_str.split(' ', 1)
+                sort_order = sort_order or solr_sort_order
+                return f'{solr_sort_field}_{random_seed} {sort_order}'
+            else:
+                solr_sort = self.sorts[sort]
+                return solr_sort() if callable(solr_sort) else solr_sort
+
+        return ','.join(
+            process_individual_sort(s.strip()) for s in user_sort.split(',')
+        )
+
+    def process_user_query(self, q_param: str) -> str:
+        if q_param == '*:*':
+            # This is a special solr syntax; don't process
+            return q_param
+
+        try:
+            q_param = escape_unknown_fields(
+                (
+                    # Solr 4+ has support for regexes (eg `key:/foo.*/`)! But for now,
+                    # let's not expose that and escape all '/'. Otherwise
+                    # `key:/works/OL1W` is interpreted as a regex.
+                    q_param.strip()
+                    .replace('/', '\\/')
+                    # Also escape unexposed lucene features
+                    .replace('?', '\\?')
+                    .replace('~', '\\~')
+                ),
+                self.is_search_field,
+                lower=True,
+            )
+            q_tree = luqum_parser(q_param)
+        except ParseError:
+            # This isn't a syntactically valid lucene query
+            logger.warning("Invalid lucene query", exc_info=True)
+            # Escape everything we can
+            q_tree = luqum_parser(fully_escape_query(q_param))
+
+        q_tree = self.transform_user_query(q_param, q_tree)
+        return str(q_tree)
+
+    def transform_user_query(
+        self,
+        user_query: str,
+        q_tree: luqum.tree.Item,
+    ) -> luqum.tree.Item:
+        return q_tree
+
+    def build_q_from_params(self, params: dict) -> str | None:
+        return None
+
+    def q_to_solr_params(
+        self,
+        q: str,
+        solr_fields: set[str],
+        cur_solr_params: list[tuple[str, str]],
+    ) -> list[tuple[str, str]]:
+        return [('q', q)]
+
+    def add_non_solr_fields(self, solr_fields: set[str], solr_result: dict) -> None:
+        raise NotImplementedError
+```
+
+### openlibrary/plugins/worksearch/schemes/tests/test_works.py — <module>
+```
+from unittest.mock import patch
+
+import pytest
+
+from openlibrary.plugins.worksearch.schemes.works import WorkSearchScheme
+# … lines 6-110 elided by DevLoops (extracted as separate symbols: QUERY_PARSER_TESTS [constant] @7) …
+@pytest.mark.parametrize(
+    ('query', 'parsed_query'),
+    QUERY_PARSER_TESTS.values(),
+    ids=QUERY_PARSER_TESTS.keys(),
+)
+# … lines 116-129 elided by DevLoops (extracted as separate symbols: test_process_user_query [FunctionDef] @116, EDITION_KEY_TESTS [constant] @121) …
+@pytest.mark.parametrize(('query', 'edQuery'), EDITION_KEY_TESTS.items())
+# … lines 131-144 elided by DevLoops (extracted as separate symbols: test_q_to_solr_params_edition_key [FunctionDef] @131) …
+```
+
+### openlibrary/solr/query_utils.py — query_dict_to_str
+```
+def query_dict_to_str(
+    escaped: dict | None = None,
+    unescaped: dict | None = None,
+    op: Literal['AND', 'OR', ''] = '',
+    phrase: bool = False,
+) -> str:
+    """
+    Converts a query dict to a search query.
+
+    >>> query_dict_to_str({'title': 'foo'})
+    'title:(foo)'
+    >>> query_dict_to_str({'title': 'foo bar', 'author': 'bar'})
+    'title:(foo bar)  author:(bar)'
+    >>> query_dict_to_str({'title': 'foo bar', 'author': 'bar'}, op='OR')
+    'title:(foo bar) OR author:(bar)'
+    >>> query_dict_to_str({'title': 'foo ? to escape'})
+    'title:(foo \\\\? to escape)'
+    >>> query_dict_to_str({'title': 'YES AND'})
+    'title:(YES and)'
+    >>> query_dict_to_str({'publisher_facet': 'Running Press'}, phrase=True)
+    'publisher_facet:"Running Press"'
+    """
+    result = ''
+    if escaped:
+        result += f' {op} '.join(
+            (
+                f'{k}:"{fully_escape_query(v)}"'
+                if phrase
+                else f'{k}:({fully_escape_query(v)})'
+            )
+            for k, v in escaped.items()
+        )
+    if unescaped:
+        if result:
+            result += f' {op} '
+        result += f' {op} '.join(f'{k}:{v}' for k, v in unescaped.items())
+    return result
+```
+
+### openlibrary/plugins/worksearch/schemes/subjects.py — q_to_solr_params
+```
+def q_to_solr_params(
+        self,
+        q: str,
+        solr_fields: set[str],
+        cur_solr_params: list[tuple[str, str]],
+    ) -> list[tuple[str, str]]:
+        return [
+            ('q', q),
+            ('q.op', 'AND'),
+            ('defType', 'edismax'),
+        ]
+```
+
+### openlibrary/plugins/worksearch/schemes/works.py — WorkSearchScheme
+```
+class WorkSearchScheme(SearchScheme):
+    universe = ['type:work']
+    all_fields = {
+        "key",
+        "redirects",
+        "title",
+        "subtitle",
+        "alternative_title",
+        "alternative_subtitle",
+        "cover_i",
+        "ebook_access",
+        "edition_count",
+        "edition_key",
+        "format",
+        "by_statement",
+        "publish_date",
+        "lccn",
+        "ia",
+        "oclc",
+        "isbn",
+        "contributor",
+        "publish_place",
+        "publisher",
+        "first_sentence",
+        "author_key",
+        "author_name",
+        "author_alternative_name",
+        "subject",
+        "person",
+        "place",
+        "time",
+        "has_fulltext",
+        "title_suggest",
+        "publish_year",
+        "language",
+        "number_of_pages_median",
+        "ia_count",
+        "publisher_facet",
+        "author_facet",
+        "first_publish_year",
+        "ratings_count",
+        "readinglog_count",
+        "want_to_read_count",
+        "currently_reading_count",
+        "already_read_count",
+        # Subjects
+        "subject_key",
+        "person_key",
+        "place_key",
+        "time_key",
+        # Classifications
+        "lcc",
+        "ddc",
+        "lcc_sort",
+        "ddc_sort",
+        "osp_count",
+    }
+    non_solr_fields = {
+        'description',
+        'providers',
+    }
+    facet_fields = {
+        "has_fulltext",
+        "author_facet",
+        "language",
+        "first_publish_year",
+        "publisher_facet",
+        "subject_facet",
+        "person_facet",
+        "place_facet",
+        "time_facet",
+        "public_scan_b",
+    }
+    field_name_map = {
+        'author': 'author_name',
+        'authors': 'author_name',
+        'by': 'author_name',
+        'number_of_pages': 'number_of_pages_median',
+        'publishers': 'publisher',
+        'subtitle': 'alternative_subtitle',
+        'title': 'alternative_title',
+        'work_subtitle': 'subtitle',
+        'work_title': 'title',
+        # "Private" fields
+        # This is private because we'll change it to a multi-valued field instead of a
+        # plain string at the next opportunity, which will make it much more usable.
+        '_ia_collection': 'ia_collection_s',
+    }
+    sorts = {
+        'editions': 'edition_count desc',
+        'old': 'def(first_publish_year, 9999) asc',
+        'new': 'first_publish_year desc',
+        'rating': 'ratings_sortable desc',
+        'rating asc': 'ratings_sortable asc',
+        'rating desc': 'ratings_sortable desc',
+        'readinglog': 'readinglog_count desc',
+        'want_to_read': 'want_to_read_count desc',
+        'currently_reading': 'currently_reading_count desc',
+        'already_read': 'already_read_count desc',
+        'title': 'title_sort asc',
+        'scans': 'ia_count desc',
+        # Classifications
+        'lcc_sort': 'lcc_sort asc',
+        'lcc_sort asc': 'lcc_sort asc',
+        'lcc_sort desc': 'lcc_sort desc',
+        'ddc_sort': 'ddc_sort asc',
+        'ddc_sort asc': 'ddc_sort asc',
+        'ddc_sort desc': 'ddc_sort desc',
+        # Ebook access
+        'ebook_access': 'ebook_access desc',
+        'ebook_access asc': 'ebook_access asc',
+        'ebook_access desc': 'ebook_access desc',
+        # Open Syllabus Project
+        'osp_count': 'osp_count desc',
+        'osp_count asc': 'osp_count asc',
+        'osp_count desc': 'osp_count desc',
+        # Key
+        'key': 'key asc',
+        'key asc': 'key asc',
+        'key desc': 'key desc',
+        # Random
+        'random': 'random_1 asc',
+        'random asc': 'random_1 asc',
+        'random desc': 'random_1 desc',
+        'random.hourly': lambda: f'random_{datetime.now():%Y%m%dT%H} asc',
+        'random.daily': lambda: f'random_{datetime.now():%Y%m%d} asc',
+    }
+    default_fetched_fields = {
+        'key',
+        'author_name',
+        'author_key',
+        'title',
+        'subtitle',
+        'edition_count',
+        'ia',
+        'has_fulltext',
+        'first_publish_year',
+        'cover_i',
+        'cover_edition_key',
+        'public_scan_b',
+        'lending_edition_s',
+        'lending_identifier_s',
+        'language',
+        'ia_collection_s',
+        # FIXME: These should be fetched from book_providers, but can't cause circular
+        # dep
+        'id_project_gutenberg',
+        'id_project_runeberg',
+        'id_librivox',
+        'id_standard_ebooks',
+        'id_openstax',
+        'id_cita_press',
+        'id_wikisource',
+    }
+    facet_rewrites = {
+        ('public_scan', 'true'): 'ebook_access:public',
+        ('public_scan', 'false'): '-ebook_access:public',
+        ('print_disabled', 'true'): 'ebook_access:printdisabled',
+        ('print_disabled', 'false'): '-ebook_access:printdisabled',
+        (
+            'has_fulltext',
+            'true',
+        ): lambda: f'ebook_access:[{get_fulltext_min()} TO *]',
+        (
+            'has_fulltext',
+            'false',
+        ): lambda: f'ebook_access:[* TO {get_fulltext_min()}}}',
+    }
+    def is_search_field(self, field: str):
+        ...
+    def transform_user_query(
+        ...
+    def build_q_from_params(self, params: dict[str, Any]) -> str:
+        ...
+    def q_to_solr_params(  # noqa: C901, PLR0915
+        ...
+    def add_non_solr_fields(self, non_solr_fields: set[str], solr_result: dict) -> None:
+        ...
+```
+
+### openlibrary/plugins/worksearch/schemes/works.py — build_q_from_params
+```
+def build_q_from_params(self, params: dict[str, Any]) -> str:
+        q_list = []
+        if 'author' in params:
+            v = params['author'].strip()
+            m = re_author_key.search(v)
+            if m:
+                q_list.append(f"author_key:({m.group(1)})")
+            else:
+                v = fully_escape_query(v)
+                q_list.append(f"(author_name:({v}) OR author_alternative_name:({v}))")
+
+        check_params = {
+            'title',
+            'publisher',
+            'oclc',
+            'lccn',
+            'contributor',
+            'subject',
+            'place',
+            'person',
+            'time',
+            'author_key',
+        }
+        # support web.input fields being either a list or string
+        # when default values used
+        q_list += [
+            f'{k}:({fully_escape_query(val)})'
+            for k in (check_params & set(params))
+            for val in (params[k] if isinstance(params[k], list) else [params[k]])
+        ]
+
+        if params.get('isbn'):
+            q_list.append(
+                'isbn:(%s)' % (normalize_isbn(params['isbn']) or params['isbn'])
+            )
+
+        return ' AND '.join(q_list)
+```
+
+### openlibrary/plugins/worksearch/schemes/__init__.py — process_user_query
+```
+def process_user_query(self, q_param: str) -> str:
+        if q_param == '*:*':
+            # This is a special solr syntax; don't process
+            return q_param
+
+        try:
+            q_param = escape_unknown_fields(
+                (
+                    # Solr 4+ has support for regexes (eg `key:/foo.*/`)! But for now,
+                    # let's not expose that and escape all '/'. Otherwise
+                    # `key:/works/OL1W` is interpreted as a regex.
+                    q_param.strip()
+                    .replace('/', '\\/')
+                    # Also escape unexposed lucene features
+                    .replace('?', '\\?')
+                    .replace('~', '\\~')
+                ),
+                self.is_search_field,
+                lower=True,
+            )
+            q_tree = luqum_parser(q_param)
+        except ParseError:
+            # This isn't a syntactically valid lucene query
+            logger.warning("Invalid lucene query", exc_info=True)
+            # Escape everything we can
+            q_tree = luqum_parser(fully_escape_query(q_param))
+
+        q_tree = self.transform_user_query(q_param, q_tree)
+        return str(q_tree)
+```
+
+### openlibrary/plugins/worksearch/schemes/works.py — transform_user_query
+```
+def transform_user_query(
+        self, user_query: str, q_tree: luqum.tree.Item
+    ) -> luqum.tree.Item:
+        has_search_fields = False
+        for node, parents in luqum_traverse(q_tree):
+            if isinstance(node, luqum.tree.SearchField):
+                has_search_fields = True
+                if node.name.lower() in self.field_name_map:
+                    node.name = self.field_name_map[node.name.lower()]
+                if node.name == 'isbn':
+                    isbn_transform(node)
+                if node.name in ('lcc', 'lcc_sort'):
+                    lcc_transform(node)
+                if node.name in ('dcc', 'dcc_sort'):
+                    ddc_transform(node)
+                if node.name == 'ia_collection_s':
+                    ia_collection_s_transform(node)
+
+        if not has_search_fields:
+            # If there are no search fields, maybe we want just an isbn?
+            isbn = normalize_isbn(user_query)
+            if isbn and len(isbn) in (10, 13):
+                q_tree = luqum_parser(f'isbn:({isbn})')
+
+        return q_tree
+```
+
+### openlibrary/plugins/worksearch/schemes/works.py — is_search_field
+```
+def is_search_field(self, field: str):
+        # New variable introduced to prevent rewriting the input.
+        if field.startswith(('work.', 'edition.')):
+            return self.is_search_field(field.partition(".")[2])
+        return super().is_search_field(field) or field.startswith('id_')
+```
+
+### openlibrary/plugins/worksearch/schemes/works.py — <module>
+```
+import logging
+import re
+import sys
+from collections.abc import Callable
+from copy import deepcopy
+from datetime import datetime
+from typing import Any, cast
+
+import luqum.tree
+import web
+
+import infogami
+from openlibrary.plugins.upstream.utils import convert_iso_to_marc
+from openlibrary.plugins.worksearch.schemes import SearchScheme
+from openlibrary.solr.query_utils import (
+    EmptyTreeError,
+    fully_escape_query,
+    luqum_parser,
+    luqum_remove_child,
+    luqum_remove_field,
+    luqum_replace_child,
+    luqum_replace_field,
+    luqum_traverse,
+)
+from openlibrary.utils.ddc import (
+    normalize_ddc,
+    normalize_ddc_prefix,
+    normalize_ddc_range,
+)
+from openlibrary.utils.isbn import normalize_isbn
+from openlibrary.utils.lcc import (
+    normalize_lcc_prefix,
+    normalize_lcc_range,
+    short_lcc_to_sortable_lcc,
+)
+# … lines 36-683 elided by DevLoops (extracted as separate symbols: logger [variable] @37, re_author_key [variable] @38, WorkSearchScheme [ClassDef] @41, universe [variable] @42, all_fields [variable] @43, non_solr_fields [variable] @98, facet_fields [variable] @102, field_name_map [variable] @114, +14 more) …
+```
+
+### openlibrary/solr/query_utils.py — <module>
+```
+import re
+from collections.abc import Callable
+from typing import Literal
+
+from luqum.parser import parser
+from luqum.tree import BaseOperation, Group, Item, SearchField, Unary, Word
+# … lines 7-297 elided by DevLoops (extracted as separate symbols: EmptyTreeError [ClassDef] @9, luqum_remove_child [FunctionDef] @13, luqum_replace_child [FunctionDef] @39, luqum_traverse [FunctionDef] @52, escape_unknown_fields [FunctionDef] @69, fully_escape_query [FunctionDef] @124, luqum_parser [FunctionDef] @149, query_dict_to_str [FunctionDef] @237, +2 more) …
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- openlibrary/plugins/README.md `<module>`
+- openlibrary/plugins/worksearch/schemes/__init__.py `<module>`
+- openlibrary/solr/query_utils.py `fully_escape_query`
+- openlibrary/plugins/worksearch/schemes/__init__.py `build_q_from_params`
+- openlibrary/plugins/worksearch/schemes/tests/test_works.py `test_process_user_query`
+- openlibrary/plugins/worksearch/schemes/subjects.py `SubjectSearchScheme`
+- openlibrary/plugins/worksearch/schemes/authors.py `q_to_solr_params`
+- openlibrary/plugins/worksearch/schemes/authors.py `AuthorSearchScheme`
+- openlibrary/plugins/worksearch/code.py `GET`
+- openlibrary/plugins/worksearch/code.py `search`
+- openlibrary/solr/query_utils.py `escape_unknown_fields`
+- openlibrary/plugins/worksearch/code.py `work_search`
+
+## Your changes
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff:
+
+diff --git a/openlibrary/plugins/worksearch/schemes/works.py b/openlibrary/plugins/worksearch/schemes/works.py
+index 7d3ee97..a848e6d 100644
+--- a/openlibrary/plugins/worksearch/schemes/works.py
++++ b/openlibrary/plugins/worksearch/schemes/works.py
+@@ -303,6 +303,9 @@ class WorkSearchScheme(SearchScheme):
+             # If the whole tree is removed, we should just search for everything
+             final_work_query = luqum_parser('*:*')
+ 
++        # Expose the user's original (unmodified) work query as a named
++        # parameter so that it can be referenced directly.
++        new_params.append(('userWorkQuery', q))
+         new_params.append(('workQuery', str(final_work_query)))
+ 
+         # This full work query uses solr-specific syntax to add extra parameters
+@@ -435,8 +438,11 @@ class WorkSearchScheme(SearchScheme):
+                                             if isinstance(n, luqum.tree.Word)
+                                             else n.value[1:-1]
+                                         )
++                                        # Undo any escaping of '/' that may
++                                        # have been applied to the user query
++                                        val = val.replace('\\/', '/')
+                                         if val.startswith('/books/'):
+-                                            val = val[7:]
++                                            val = val[len('/books/') :]
+                                         n.value = f'"/books/{val}"'
+                         elif callable(new_name):
+                             # Replace this node with a new one
+@@ -473,15 +479,23 @@ class WorkSearchScheme(SearchScheme):
+             user_lang = convert_iso_to_marc(web.ctx.lang or 'en') or 'eng'
+ 
+             ed_q = convert_work_query_to_edition_query(str(work_q_tree))
+-            full_ed_query = '({{!edismax bq="{bq}" v="{v}" qf="{qf}"}})'.format(
++            # Expose the edition query as a named parameter. This lets us
++            # reference it via a solr variable instead of having to escape it
++            # to fit inside another query.
++            new_params.append(('userEdQuery', ed_q))
++            if ed_q:
++                # Subqueries appear to have their own scope for parameters, so
++                # in order for the edition query to be available in the
++                # `editions.q` subquery, we specify it there too.
++                new_params.append(('editions.userEdQuery', ed_q))
++            full_ed_query = '({{!edismax bq="{bq}" v={v} qf="{qf}"}})'.format(
+                 # See qf in work_query
+                 qf='text alternative_title^4 author_name^4',
+-                # Because we include the edition query inside the v="..." part,
+-                # we need to escape quotes. Also note that if there is no
+-                # edition query (because no fields in the user's work query apply),
+-                # we use the special value *:* to match everything, but still get
+-                # boosting.
+-                v=ed_q.replace('"', '\\"') or '*:*',
++                # Read the edition query from the userEdQuery parameter. Note
++                # that if there is no edition query (because no fields in the
++                # user's work query apply), we use the special value *:* to
++                # match everything, but still get boosting.
++                v='$userEdQuery' if ed_q else '"*:*"',
+                 # bq (boost query): Boost which edition is promoted to the top
+                 bq=' '.join(
+                     (
+
+
+## Tests and fixtures of the repository
+
+These pieces of the repository's own tests, fixtures and test helpers were gathered for what you changed. They show how this repository builds the objects its tests work on.
+
+### openlibrary/plugins/worksearch/tests/test_worksearch.py — test_get_doc (starts at line 17)
+```
+def test_get_doc():
+    doc = get_doc(
+        {
+            'author_key': ['OL218224A'],
+            'author_name': ['Alan Freedman'],
+            'cover_edition_key': 'OL1111795M',
+            'edition_count': 14,
+            'first_publish_year': 1981,
+            'has_fulltext': True,
+            'ia': ['computerglossary00free'],
+            'key': '/works/OL1820355W',
+            'lending_edition_s': 'OL1111795M',
+            'public_scan_b': False,
+            'title': 'The computer glossary',
+            'ratings_average': None,
+            'ratings_count': None,
+            'want_to_read_count': None,
+        }
+    )
+    assert doc == web.storage(
+        {
+            'key': '/works/OL1820355W',
+            'title': 'The computer glossary',
+            'url': '/works/OL1820355W/The_computer_glossary',
+            'edition_count': 14,
+            'ia': ['computerglossary00free'],
+            'collections': set(),
+            'has_fulltext': True,
+            'public_scan': False,
+            'lending_edition': 'OL1111795M',
+            'lending_identifier': None,
+            'authors': [
+                web.storage(
+                    {
+                        'key': 'OL218224A',
+                        'name': 'Alan Freedman',
+                        'url': '/authors/OL218224A/Alan_Freedman',
+                        'birth_date': None,
+                        'death_date': None,
+                    }
+                )
+            ],
+            'first_publish_year': 1981,
+            'first_edition': None,
+            'subtitle': None,
+            'cover_edition_key': 'OL1111795M',
+            'languages': [],
+            'id_project_gutenberg': [],
+            'id_project_runeberg': [],
+            'id_librivox': [],
+            'id_standard_ebooks': [],
+            'id_openstax': [],
+            'id_cita_press': [],
+            'id_wikisource': [],
+            'editions': [],
+            'ratings_average': None,
+            'ratings_count': None,
+            'want_to_read_count': None,
+        }
+    )
+```
+
+### openlibrary/plugins/worksearch/schemes/tests/test_works.py — QUERY_PARSER_TESTS (starts at line 7)
+```
+# {'Test name': ('query', fields[])}
+QUERY_PARSER_TESTS = {
+    'No fields': ('query here', 'query here'),
+    'Misc': (
+        'title:(Holidays are Hell) authors:(Kim Harrison) OR authors:(Lynsay Sands)',
+        'alternative_title:(Holidays are Hell) author_name:(Kim Harrison) OR author_name:(Lynsay Sands)',
+    ),
+    'Author field': (
+        'food rules author:pollan',
+        'food rules author_name:pollan',
+    ),
+    'Invalid dashes': (
+        'foo foo bar -',
+        'foo foo bar \\-',
+    ),
+    'Field aliases': (
+        'title:food rules by:pollan',
+        'alternative_title:(food rules) author_name:pollan',
+    ),
+    'Fields are case-insensitive aliases': (
+        'food rules By:pollan',
+        'food rules author_name:pollan',
+    ),
+    'Spaces after fields': (
+        'title: "Harry Potter"',
+        'alternative_title:"Harry Potter"',
+    ),
+    'Quotes': (
+        'title:"food rules" author:pollan',
+        'alternative_title:"food rules" author_name:pollan',
+    ),
+    'Leading text': (
+        'query here title:food rules author:pollan',
+        'query here alternative_title:(food rules) author_name:pollan',
+    ),
+    'Colons in query': (
+        'flatland:a romance of many dimensions',
+        'flatland\\:a romance of many dimensions',
+    ),
+    'Spaced colons in query': (
+        'flatland : a romance of many dimensions',
+        'flatland\\: a romance of many dimensions',
+    ),
+    'Colons in field': (
+        'title:flatland:a romance of many dimensions',
+        'alternative_title:(flatland\\:a romance of many dimensions)',
+    ),
+    'Operators': (
+        'authors:Kim Harrison OR authors:Lynsay Sands',
+        'author_name:(Kim Harrison) OR author_name:(Lynsay Sands)',
+    ),
+    'ISBN-like': (
+        '978-0-06-093546-7',
+        'isbn:(9780060935467)',
+    ),
+    'Normalizes ISBN': (
+        'isbn:978-0-06-093546-7',
+        'isbn:9780060935467',
+    ),
+    'Does not normalize ISBN stars': (
+        'isbn:979*',
+        'isbn:979*',
+    ),
+    # LCCs
+    'LCC: quotes added if space present': (
+        'lcc:NC760 .B2813 2004',
+        'lcc:"NC-0760.00000000.B2813 2004"',
+    ),
+    'LCC: star added if no space': (
+        'lcc:NC760 .B2813',
+        'lcc:NC-0760.00000000.B2813*',
+    ),
+    'LCC: Noise left as is': (
+        'lcc:good evening',
+        'lcc:(good evening)',
+    ),
+    'LCC: range': (
+        'lcc:[NC1 TO NC1000]',
+        'lcc:[NC-0001.00000000 TO NC-1000.00000000]',
+    ),
+    'LCC: prefix': (
+        'lcc:NC76.B2813*',
+        'lcc:NC-0076.00000000.B2813*',
+    ),
+    'LCC: suffix': (
+        'lcc:*B2813',
+        'lcc:*B2813',
+    ),
+    'LCC: multi-star without prefix': (
+        'lcc:*B2813*',
+        'lcc:*B2813*',
+    ),
+    'LCC: multi-star with prefix': (
+        'lcc:NC76*B2813*',
+        'lcc:NC-0076*B2813*',
+    ),
+    'LCC: quotes preserved': (
+        'lcc:"NC760 .B2813"',
+        'lcc:"NC-0760.00000000.B2813"',
+    ),
+    # TODO Add tests for DDC
+}
+```
+
+### openlibrary/mocks/tests/test_mock_infobase.py — test_work_authors (starts at line 79)
+```
+def test_work_authors(self, mock_site):
+        a2 = mock_site.quicksave("/authors/OL2A", "/type/author", name="A2")
+        work = mock_site.quicksave(
+            "/works/OL1W",
+            "/type/work",
+            title="Foo",
+            authors=[{"author": {"key": "/authors/OL2A"}}],
+        )
+        book = mock_site.quicksave(
+            "/books/OL1M", "/type/edition", title="Foo", works=[{"key": "/works/OL1W"}]
+        )
+
+        w = book.works[0]
+
+        assert w.dict() == work.dict()
+
+        a = w.authors[0].author
+        assert a.dict() == a2.dict()
+
+        assert a.key == '/authors/OL2A'
+        assert a.type.key == '/type/author'
+        assert a.name == 'A2'
+
+        assert [a.type.key for a in work.get_authors()] == ['/type/author']
+        assert [a.type.key for a in work.get_authors()] == ['/type/author']
+
+        # this is the query format used in openlibrary/openlibrary/catalog/works/find_works.py get_existing_works(akey)
+        # and https://github.com/internetarchive/openlibrary/blob/dabd7b8c0c42e3ac2700779da9f303a6344073f6/openlibrary/plugins/openlibrary/api.py#L228
+        author_works_q = {'type': '/type/work', 'authors': {'author': {'key': a.key}}}
+        assert mock_site.things(author_works_q) == ['/works/OL1W']
+```
+
+### openlibrary/tests/solr/updater/test_work.py — test_contributor (starts at line 462)
+```
+def test_contributor(self):
+        work = make_work()
+        d = WorkSolrBuilder(
+            work,
+            [make_edition(work, contributors=[{'role': 'Illustrator', 'name': 'Foo'}])],
+            [],
+            FakeDataProvider(),
+            {},
+        )
+
+        # For now it should ignore it and not error
+        assert d.contributor == set()
+```
+
+### openlibrary/tests/solr/updater/test_work.py — test_no_editions (starts at line 477)
+```
+def test_no_editions(self):
+        wsb = WorkSolrBuilder(
+            {"key": "/works/OL1W", "type": {"key": "/type/work"}},
+            [],
+            [],
+            FakeDataProvider(),
+            {},
+        )
+        assert wsb.number_of_pages_median is None
+```
+
+### openlibrary/plugins/worksearch/tests/test_worksearch.py — test_process_facet (starts at line 9)
+```
+def test_process_facet():
+    facets = [('false', 46), ('true', 2)]
+    assert list(process_facet('has_fulltext', facets)) == [
+        ('true', 'yes', 2),
+        ('false', 'no', 46),
+    ]
+```
+
+### openlibrary/records/tests/test_functions.py — test_doc_to_thing_unpack_authors_from_work (starts at line 155)
+```
+def test_doc_to_thing_unpack_authors_from_work(mock_site):
+    "Tests if the 'authors' fields in a work doc are unpacked and converted."
+    doc = {
+        'type': '/type/work',
+        'title': 'This is a test book',
+        'authors': [{'name': 'Test author'}],
+    }
+    things = doc_to_things(doc)
+    expected = [
+        {
+            'authors': [{'author': '/authors/OL1A', 'type': '/type/author_role'}],
+            'key': '/works/OL1W',
+            'title': 'This is a test book',
+            'type': '/type/work',
+        },  # The work
+        {
+            'key': '/authors/OL1A',
+            'name': 'Test author',
+            'type': '/type/author',
+        },  # The author
+    ]
+    assert expected == things
+```
+
+### openlibrary/tests/solr/updater/test_work.py — Test_number_of_pages_median
+```
+class Test_number_of_pages_median:
+    def test_no_editions(self):
+        wsb = WorkSolrBuilder(
+            {"key": "/works/OL1W", "type": {"key": "/type/work"}},
+            [],
+            [],
+            FakeDataProvider(),
+            {},
+        )
+        assert wsb.number_of_pages_median is None
+
+    def test_invalid_type(self):
+        wsb = WorkSolrBuilder(
+            {"key": "/works/OL1W", "type": {"key": "/type/work"}},
+            [make_edition(number_of_pages='spam')],
+            [],
+            FakeDataProvider(),
+            {},
+        )
+        assert wsb.number_of_pages_median is None
+        wsb = WorkSolrBuilder(
+            {"key": "/works/OL1W", "type": {"key": "/type/work"}},
+            [make_edition(number_of_pages=n) for n in [123, 122, 'spam']],
+            [],
+            FakeDataProvider(),
+            {},
+        )
+        assert wsb.number_of_pages_median == 123
+
+    def test_normal_case(self):
+        wsb = WorkSolrBuilder(
+            {"key": "/works/OL1W", "type": {"key": "/type/work"}},
+            [make_edition(number_of_pages=n) for n in [123, 122, 1]],
+            [],
+            FakeDataProvider(),
+            {},
+        )
+        assert wsb.number_of_pages_median == 122
+        wsb = WorkSolrBuilder(
+            {"key": "/works/OL1W", "type": {"key": "/type/work"}},
+            [make_edition(), make_edition()]
+            + [make_edition(number_of_pages=n) for n in [123, 122, 1]],
+            [],
+            FakeDataProvider(),
+            {},
+        )
+        assert wsb.number_of_pages_median == 122
+```
+
+### openlibrary/tests/solr/updater/test_work.py — TestWorkSolrBuilder
+```
+class TestWorkSolrBuilder:
+    def test_simple_work(self):
+        ...
+    def test_edition_count_when_editions_on_work(self):
+        ...
+    def test_edition_key(self):
+        ...
+    def test_publish_year(self):
+        ...
+    def test_isbns(self):
+        ...
+    def test_other_identifiers(self):
+        ...
+    def test_identifiers(self):
+        ...
+    def test_ia_boxid(self):
+        ...
+    def test_with_one_lending_edition(self):
+        ...
+    def test_with_two_lending_editions(self):
+        ...
+    def test_with_one_inlibrary_edition(self):
+        ...
+    def test_with_one_printdisabled_edition(self):
+        ...
+    def test_alternative_title(self):
+        ...
+    def test_with_multiple_editions(self):
+        ...
+    def test_subjects(self):
+        ...
+    def test_author_info(self):
+        ...
+    LCC_TESTS = MappingProxyType(
+        {
+            'Remove dupes': (['A', 'A'], ['A--0000.00000000'], 0),
+            'Ignores garbage': (['$9.99'], None, None),
+            'Handles none': ([], None, None),
+            'Handles empty string': ([''], None, None),
+            'Stores multiple': (
+                ['A123', 'B42'],
+                ['A--0123.00000000', 'B--0042.00000000'],
+                None,
+            ),
+            'Handles full LCC': (
+                ['PT2603.0.E46 Z589 1991'],
+                ['PT-2603.00000000.E46 Z589 1991'],
+                0,
+            ),
+            'Stores longest for sorting': (
+                ['A123.C14', 'B42'],
+                ['A--0123.00000000.C14', 'B--0042.00000000'],
+                0,
+            ),
+            'Ignores ISBNs/DDCs': (
+                ['9781234123411', 'ML410', '123.4'],
+                ['ML-0410.00000000'],
+                0,
+            ),
+        }
+    )
+    @pytest.mark.parametrize(
+    def test_lccs(self, doc_lccs, solr_lccs, sort_lcc_index):
+        ...
+    DDC_TESTS = MappingProxyType(
+        {
+            'Remove dupes': (['123.5', '123.5'], ['123.5'], 0),
+            'Handles none': ([], None, None),
+            'Handles empty string': ([''], None, None),
+            'Stores multiple': (['05', '123.5'], ['005', '123.5'], 1),
+            'Handles full DDC': (
+                ['j132.452939 [B]'],
+                ['132.452939 B', 'j132.452939 B'],
+                0,
+            ),
+            'Handles alternate DDCs': (['132.52 153.6'], ['132.52', '153.6'], 0),
+            'Stores longest for sorting': (
+                ['123.4', '123.41422'],
+                ['123.4', '123.41422'],
+                1,
+            ),
+            'Ignores ISBNs/LCCs': (['9781234123411', 'ML410', '132.3'], ['132.3'], 0),
+            'Ignores superfluous 920s': (['123.5', '920'], ['123.5'], 0),
+            'Ignores superfluous 92s': (['123.5', '92'], ['123.5'], 0),
+            'Ignores superfluous 92s (2)': (['123.5', 'B', '92'], ['123.5'], 0),
+            'Skips 920s': (['920', '123.5'], ['123.5'], 0),
+            'Skips 92s': (['92', '123.5'], ['123.5'], 0),
+            'Skips 092s': (['092', '123.5'], ['123.5'], 0),
+        }
+    )
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+    async def test_ddcs(self, doc_ddcs, solr_ddcs, sort_ddc_index):
+        ...
+    def test_contributor(self):
+        ...
+```
+
+### openlibrary/plugins/worksearch/tests/test_worksearch.py — <module>
+```
+import web
+
+from openlibrary.plugins.worksearch.code import (
+    get_doc,
+    process_facet,
+)
+# … lines 7-76 elided by DevLoops (extracted as separate symbols: test_process_facet [FunctionDef] @9, test_get_doc [FunctionDef] @17) …
+```
+
+### openlibrary/tests/solr/test_update.py — make_edition
+```
+def make_edition(work=None, **kw):
+    """
+    Create a fake edition
+
+    :param dict work: Work dict which this is an edition of
+    :param kw: edition data
+    :rtype: dict
+    """
+    global edition_counter
+    edition_counter += 1
+    kw.setdefault("key", "/books/OL%dM" % edition_counter)
+    kw.setdefault("type", {"key": "/type/edition"})
+    kw.setdefault("title", "Foo")
+    if work:
+        kw.setdefault("works", [{"key": work["key"]}])
+    return kw
+```
+
+### openlibrary/plugins/worksearch/schemes/tests/test_works.py — test_process_user_query
+```
+def test_process_user_query(query, parsed_query):
+    s = WorkSearchScheme()
+    assert s.process_user_query(query) == parsed_query
+```
+
+### openlibrary/tests/solr/test_update.py — make_work
+```
+def make_work(**kw):
+    """
+    Create a fake work
+
+    :param kw:
+    :rtype: dict
+    """
+    global work_counter
+    work_counter += 1
+    kw.setdefault("key", "/works/OL%dW" % work_counter)
+    kw.setdefault("type", {"key": "/type/work"})
+    kw.setdefault("title", "Foo")
+    return kw
+```
+
+### openlibrary/mocks/tests/test_mock_infobase.py — <module>
+```
+import datetime
+
+import web
+# … lines 4-120 elided by DevLoops (extracted as separate symbols: TestMockSite [ClassDef] @6, test_new_key [FunctionDef] @7, test_get [FunctionDef] @23, test_query [FunctionDef] @44, test_work_authors [FunctionDef] @79, test_ilike_compatibility [FunctionDef] @110) …
+```
+
+### openlibrary/plugins/upstream/tests/test_merge_authors.py — test_work_authors
+```
+def test_work_authors(self):
+        a = TEST_AUTHORS.a
+        b = TEST_AUTHORS.b
+        work_b = {
+            "key": "/works/OL1W",
+            "type": {"key": "/type/work"},
+            "authors": [{"type": "/type/author_role", "author": {"key": "/authors/b"}}],
+        }
+        web.ctx.site.add([a, b, work_b])
+
+        q = {
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### openlibrary/mocks/mock_infobase.py — mock_site
+```
+def mock_site(request):
+    """mock_site funcarg.
+
+    Creates a mock site, assigns it to web.ctx.site and returns it.
+    """
+
+    def read_types():
+        for path in glob.glob("openlibrary/plugins/openlibrary/types/*.type"):
+            with open(path) as file:
+                text = file.read()
+            doc = eval(text, {'true': True, 'false': False})
+            if isinstance(doc, list):
+                yield from doc
+            else:
+                yield doc
+
+    def setup_models():
+        from openlibrary.plugins.upstream import models
+
+        models.setup()
+
+    site = MockSite()
+
+    setup_models()
+    for doc in read_types():
+        site.save(doc)
+
+    old_ctx = dict(web.ctx)
+    web.ctx.clear()
+    web.ctx.site = site
+    web.ctx.conn = MockConnection()
+    web.ctx.env = web.ctx.environ = web.storage()
+    web.ctx.headers = []
+
+    yield site
+
+    web.ctx.clear()
+    web.ctx.update(old_ctx)
+```
+
+### openlibrary/records/tests/test_functions.py — test_doc_to_thing_unpack_work_and_authors_from_edition
+```
+def test_doc_to_thing_unpack_work_and_authors_from_edition(mock_site):
+    "Tests if the 'work' and 'author' fields in a an edition doc are unpacked and converted."
+    doc = {
+        'type': '/type/edition',
+        'work': {'title': 'Test title for work'},
+        'authors': [{'name': 'Test author'}],
+    }
+    things = doc_to_things(doc)
+    expected = [
+        {'key': '/books/OL1M', 'type': '/type/edition'},  # The edition
+        {
+            'authors': [{'author': '/authors/OL1A', 'type': '/type/author_role'}],
+            'key': '/works/OL1W',
+            'title': 'Test title for work',
+            'type': '/type/work',
+        },  # The work
+        {
+            'key': '/authors/OL1A',
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### openlibrary/records/tests/test_functions.py — test_doc_to_thing_adds_key_to_work
+```
+def test_doc_to_thing_adds_key_to_work(mock_site):
+    "Test whether doc_to_things adds a key to a work"
+    doc = {'type': '/type/work'}
+    thing = doc_to_things(doc)
+    assert 'key' in thing[0]
+    assert thing[0]['key'] == '/works/OL1W'
+```
+
+### openlibrary/plugins/worksearch/schemes/works.py — q_to_solr_params
+```
+def q_to_solr_params(  # noqa: C901, PLR0915
+        self,
+        q: str,
+        solr_fields: set[str],
+        cur_solr_params: list[tuple[str, str]],
+    ) -> list[tuple[str, str]]:
+        new_params: list[tuple[str, str]] = []
+
+        # We need to parse the tree so that it gets transformed using the
+        # special OL query parsing rules (different from default solr!)
+        # See luqum_parser for details.
+        work_q_tree = luqum_parser(q)
+
+        # Removes the work prefix from fields; used as the callable argument for 'luqum_replace_field'
+        def remove_work_prefix(field: str) -> str:
+            return field.partition('.')[2] if field.startswith('work.') else field
+
+        # Removes the indicator prefix from queries with the 'work field' before appending them to parameters.
+        final_work_query = deepcopy(work_q_tree)
+        luqum_replace_field(final_work_query, remove_work_prefix)
+        try:
+            luqum_remove_field(final_work_query, lambda f: f.startswith('edition.'))
+        except EmptyTreeError:
+            # If the whole tree is removed, we should just search for everything
+            final_work_query = luqum_parser('*:*')
+
+        # Expose the user's original (unmodified) work query as a named
+        # parameter so that it can be referenced directly.
+        new_params.append(('userWorkQuery', q))
+        new_params.append(('workQuery', str(final_work_query)))
+
+        # This full work query uses solr-specific syntax to add extra parameters
+        # to the way the search is processed. We are using the edismax parser.
+        # See https://solr.apache.org/guide/8_11/the-extended-dismax-query-parser.html
+        # This is somewhat synonymous to setting defType=edismax in the
+        # query, but much more flexible. We wouldn't be able to do our
+        # complicated parent/child queries with defType!
+
+        full_work_query = '({{!edismax q.op="AND" qf="{qf}" pf="{pf}" bf="{bf}" v={v}}})'.format(
+            # qf: the fields to query un-prefixed parts of the query.
+            # e.g. 'harry potter' becomes
+            # 'text:(harry potter) OR alternative_title:(harry potter)^20 OR ...'
+            qf='text alternative_title^10 author_name^10',
+            # pf: phrase fields. This increases the score of documents that
+            # match the query terms in close proximity to each other.
+            pf='alternative_title^10 author_name^10',
+            # bf (boost factor): boost results based on the value of this
+            # field. I.e. results with more editions get boosted, upto a
+            # max of 100, after which we don't see it as good signal of
+            # quality.
+            bf='min(100,edition_count) min(100,def(readinglog_count,0))',
+            # v: the query to process with the edismax query parser. Note
+            # we are using a solr variable here; this reads the url parameter
+            # arbitrarily called workQuery.
+            v='$workQuery',
+        )
+        ed_q = None
+        full_ed_query = None
+        editions_fq = []
+        if has_solr_editions_enabled() and 'editions:[subquery]' in solr_fields:
+            WORK_FIELD_TO_ED_FIELD: dict[str, str | Callable[[str], str]] = {
+                # Internals
+                'edition_key': 'key',
+                'text': 'text',
+                # Display data
+                'title': 'title',
+                'title_suggest': 'title_suggest',
+                'subtitle': 'subtitle',
+                'alternative_title': 'alternative_title',
+                'alternative_subtitle': 'subtitle',
+                'cover_i': 'cover_i',
+                # Duplicate author fields
+                # Disabled until the next full reindex
+                # 'author_name': 'author_name',
+                # 'author_key': 'author_key',
+                # 'author_alternative_name': 'author_alternative_name',
+                # 'author_facet': 'author_facet',
+                # Misc useful data
+                'format': 'format',
+                'language': 'language',
+                'publisher': 'publisher',
+                'publisher_facet': 'publisher_facet',
+                'publish_date': 'publish_date',
+                'publish_year': 'publish_year',
+                # Identifiers
+                'isbn': 'isbn',
+                # 'id_*': 'id_*', # Handled manually for now to match any id field
+                'ebook_access': 'ebook_access',
+                # IA
+                'has_fulltext': 'has_fulltext',
+                'ia': 'ia',
+                'ia_collection': 'ia_collection',
+                'ia_box_id': 'ia_box_id',
+                'public_scan_b': 'public_scan_b',
+            }
+
+            def convert_work_field_to_edition_field(
+                field: str,
+            ) -> str | Callable[[str], str] | None:
+                """
+                Convert a SearchField name (eg 'title') to the correct fieldname
+                for use in an edition query.
+
+                If no conversion is possible, return None.
+                """
+                if field in WORK_FIELD_TO_ED_FIELD:
+                    return WORK_FIELD_TO_ED_FIELD[field]
+                elif field.startswith('id_'):
+                    return field
+                elif self.is_search_field(field) or field in self.facet_fields:
+                    return None
+                else:
+                    raise ValueError(f'Unknown field: {field}')
+
+            def convert_work_query_to_edition_query(work_query: str) -> str:
+                """
+                Convert a work query to an edition query. Mainly involves removing
+                invalid fields, or renaming fields as necessary.
+                """
+                q_tree = luqum_parser(work_query)
+                for node, parents in luqum_traverse(q_tree):
+                    if isinstance(node, luqum.tree.SearchField) and node.name != '*':
+                        if node.name.startswith('edition.'):
+                            ed_field = node.name.partition('.')[2]
+                        else:
+                            ed_field = node.name
+
+                        new_name = convert_work_field_to_edition_field(ed_field)
+                        if new_name is None:
+                            try:
+                                luqum_remove_child(node, parents)
+                            except EmptyTreeError:
+                                # Deleted the whole tree! Nothing left
+                                return ''
+                        elif isinstance(new_name, str):
+                            parent = parents[-1] if parents else None
+                            # Prefixing with + makes the field mandatory
+                            if isinstance(
+                                parent,
+                                (
+                                    luqum.tree.Not,
+                                    luqum.tree.Prohibit,
+                                    luqum.tree.OrOperation,
+                                ),
+                            ):
+                                node.name = new_name
+                            else:
+                                node.name = f'+{new_name}'
+                            if new_name == 'key':
+                                # need to convert eg 'edition_key:OL123M' to
+                                # 'key:(/books/OL123M)'. Or
+                                # key:(/books/OL123M OR /books/OL456M)
+                                for n, n_parents in luqum_traverse(node.expr):
+                                    if isinstance(
+                                        n, (luqum.tree.Word, luqum.tree.Phrase)
+                                    ):
+                                        val = (
+                                            n.value
+                                            if isinstance(n, luqum.tree.Word)
+                                            else n.value[1:-1]
+                                        )
+                                        # Undo any escaping of '/' that may
+                                        # have been applied to the user query
+                                        val = val.replace('\\/', '/')
+                                        if val.startswith('/books/'):
+                                            val = val[len('/books/') :]
+                                        n.value = f'"/books/{val}"'
+                        elif callable(new_name):
+                            # Replace this node with a new one
+                            # First process the expr
+                            new_expr = convert_work_query_to_edition_query(
+                                str(node.expr)
+                            )
+                            new_node = luqum.tree.Group(
+                                luqum_parser(new_name(new_expr))
+                            )
+                            if parents:
+                                luqum_replace_child(parents[-1], node, new_node)
+                            else:
+                                return convert_work_query_to_edition_query(
+                                    str(new_node)
+                                )
+                        else:
+                            # Shouldn't happen
+                            raise ValueError(f'Invalid new_name: {new_name}')
+                return str(q_tree)
+
+            # Move over all fq parameters that can be applied to editions.
+            # These are generally used to handle facets.
+            editions_fq = ['type:edition']
+            for param_name, param_value in cur_solr_params:
+                if param_name != 'fq' or param_value.startswith('type:'):
+                    continue
+                field_name, field_val = param_value.split(':', 1)
+                if ed_field := convert_work_field_to_edition_field(field_name):
+                    editions_fq.append(f'{ed_field}:{field_val}')
+            for fq in editions_fq:
+                new_params.append(('editions.fq', fq))
+
+            user_lang = convert_iso_to_marc(web.ctx.lang or 'en') or 'eng'
+
+            ed_q = convert_work_query_to_edition_query(str(work_q_tree))
+            # Expose the edition query as a named parameter. This lets us
+            # reference it via a solr variable instead of having to escape it
+            # to fit inside another query.
+            new_params.append(('userEdQuery', ed_q))
+            if ed_q:
+                # Subqueries appear to have their own scope for parameters, so
+                # in order for the edition query to be available in the
+                # `editions.q` subquery, we specify it there too.
+                new_params.append(('editions.userEdQuery', ed_q))
+            full_ed_query = '({{!edismax bq="{bq}" v={v} qf="{qf}"}})'.format(
+                # See qf in work_query
+                qf='text alternative_title^4 author_name^4',
+                # Read the edition query from the userEdQuery parameter. Note
+                # that if there is no edition query (because no fields in the
+                # user's work query apply), we use the special value *:* to
+                # match everything, but still get boosting.
+                v='$userEdQuery' if ed_q else '"*:*"',
+                # bq (boost query): Boost which edition is promoted to the top
+                bq=' '.join(
+                    (
+                        f'language:{user_lang}^40',
+                        'ebook_access:public^10',
+                        'ebook_access:borrowable^8',
+                        'ebook_access:printdisabled^2',
+                        'cover_i:*^2',
+                    )
+                ),
+            )
+
+        if ed_q or len(editions_fq) > 1:
+            # The elements in _this_ edition query should cause works not to
+            # match _at all_ if matching editions are not found
+            new_params.append(('edQuery', cast(str, full_ed_query) if ed_q else '*:*'))
+            q = (
+                f'+{full_work_query} '
+                # This is using the special parent query syntax to, on top of
+                # the user's `full_work_query`, also only find works which have
+                # editions matching the edition query.
+                # Also include edition-less works (i.e. edition_count:0)
+                '+('
+                '_query_:"{!parent which=type:work v=$edQuery filters=$editions.fq}" '
+                'OR edition_count:0'
+                ')'
+            )
+            new_params.append(('q', q))
+        else:
+            new_params.append(('q', full_work_query))
+
+        if full_ed_query:
+            edition_fields = {
+                f.split('.', 1)[1] for f in solr_fields if f.startswith('editions.')
+            }
+            if not edition_fields:
+                edition_fields = solr_fields - {
+                    # Default to same fields as for the work...
+                    'editions:[subquery]',
+                    # but exclude the author fields since they're primarily work data;
+                    # they only exist on editions to improve search matches.
+                    'author_name',
+                    'author_key',
+                    'author_alternative_name',
+                    'author_facet',
+                }
+            # The elements in _this_ edition query will match but not affect
+            # whether the work appears in search results
+            new_params.append(
+                (
+                    'editions.q',
+                    # Here we use the special terms parser to only filter the
+                    # editions for a given, already matching work '_root_' node.
+                    f'({{!terms f=_root_ v=$row.key}}) AND {full_ed_query}',
+                )
+            )
+            new_params.append(('editions.rows', '1'))
+            new_params.append(('editions.fl', ','.join(edition_fields)))
+        return new_params
+```
+
+### openlibrary/records/functions.py — doc_to_things
+```
+def doc_to_things(doc):
+    """
+    Receives a 'doc' (what the search API returns and receives) and
+    returns a list of dictionaries that can be added into infobase.
+
+    Expects the `type` to figure out type of object.
+
+    Has separate sub functions to convert editions, works and
+    authors. Logic is different for these three.
+
+    This function will call itself for the 'work' and 'authors' fields
+    if present.
+
+    If the doc has a 'key', the thing corresponding to that key will
+    be fetched from the database and the fields of the original doc
+    updated.
+
+    If the doc doesn't have a key, the function will call
+    web.ctx.site.new_key, generate one for it and add that as the key.
+    """
+    retval = []
+    doc = copy.deepcopy(doc)
+    key = doc.get('key')
+    typ = doc['type']
+    # Handle key creation and updation of data
+    if key:
+        db_thing = web.ctx.site.get(key).dict()
+        # Remove extra version related fields
+        for i in ('latest_revision', 'last_modified', 'revision'):
+            if i in db_thing:
+                db_thing.pop(i)
+
+        for i in list(db_thing):
+            if i in doc:
+                db_thing.pop(i)
+        doc.update(db_thing)
+    else:
+        key = web.ctx.site.new_key(typ)
+        doc['key'] = key
+
+    # Type specific processors
+    processors = {
+        '/type/edition': edition_doc_to_things,
+        '/type/work': work_doc_to_things,
+        '/type/author': author_doc_to_things,
+    }
+    extras = processors[typ](doc)
+    retval.append(doc)
+    retval.extend(extras)
+
+    return retval
+```
+
+### openlibrary/records/tests/test_functions.py — test_doc_to_thing_adds_key_to_author
+```
+def test_doc_to_thing_adds_key_to_author(mock_site):
+    "Test whether doc_to_things adds a key to an author"
+    doc = {'type': '/type/author'}
+    thing = doc_to_things(doc)
+    assert 'key' in thing[0]
+    assert thing[0]['key'] == '/authors/OL1A'
+```
+
+### openlibrary/mocks/mock_infobase.py — quicksave
+```
+def quicksave(self, key, type="/type/object", **kw):
+        """Handy utility to save an object with less code and get the saved object as return value.
+
+        foo = mock_site.quicksave("/books/OL1M", "/type/edition", title="Foo")
+        """
+        query = {
+            "key": key,
+            "type": {"key": type},
+        }
+        query.update(kw)
+        self.save(query)
+        return self.get(key)
+```
+
+### openlibrary/records/tests/test_functions.py — test_doc_to_thing_unpack_identifiers
+```
+def test_doc_to_thing_unpack_identifiers(mock_site):
+    "Tests if the identifiers are unpacked from an edition"
+    doc = {
+        'type': '/type/edition',
+        'identifiers': {
+            "oclc_numbers": ['1234'],
+            "isbn_10": ['1234567890'],
+            "isbn_13": ['1234567890123'],
+            "lccn": ['5678'],
+            "ocaid": ['90'],
+        },
+    }
+    things = doc_to_things(doc)
+    for k, v in doc['identifiers'].items():
+        assert things[0][k] == v
+```
+
+### openlibrary/records/tests/test_functions.py — test_doc_to_thing_adds_key_to_edition
+```
+def test_doc_to_thing_adds_key_to_edition(mock_site):
+    "Test whether doc_to_things adds a key to an edition"
+    doc = {'type': '/type/edition'}
+    thing = doc_to_things(doc)
+    assert 'key' in thing[0]
+    assert thing[0]['key'] == '/books/OL1M'
+```
+
+### openlibrary/records/tests/test_functions.py — test_doc_to_thing_updation_of_edition
+```
+def test_doc_to_thing_updation_of_edition(mock_site):
+    "Tests whether edition records are populated with fields from the database"
+    populate_infobase(mock_site)
+    doc = {'type': '/type/edition', 'key': '/books/OL1M'}
+    thing = doc_to_things(doc)
+    expected = {
+        'title': 'test1',
+        'lccn': ['1230'],
+        'isbn_10': ['1234567890'],
+        'key': '/books/OL1M',
+        'ocaid': '123450',
+        'oclc_numbers': ['4560'],
+        'works': [{'key': '/works/OL1W'}],
+        'type': '/type/edition',
+    }
+    assert same_dict(thing[0], expected)
+```
+
+### openlibrary/plugins/worksearch/code.py — get_doc
+```
+def get_doc(doc: SolrDocument):
+    """
+    Coerce a solr document to look more like an Open Library edition/work. Ish.
+
+    called from work_search template
+    """
+    return web.storage(
+        key=doc['key'],
+        title=doc['title'],
+        url=f"{doc['key']}/{urlsafe(doc['title'])}",
+        edition_count=doc['edition_count'],
+        ia=doc.get('ia', []),
+        collections=(
+            set(doc['ia_collection_s'].split(';'))
+            if doc.get('ia_collection_s')
+            else set()
+        ),
+        has_fulltext=doc.get('has_fulltext', False),
+        public_scan=doc.get('public_scan_b', bool(doc.get('ia'))),
+        lending_edition=doc.get('lending_edition_s', None),
+        lending_identifier=doc.get('lending_identifier_s', None),
+        authors=[
+            web.storage(
+                key=key,
+                name=name,
+                url=f"/authors/{key}/{urlsafe(name or 'noname')}",
+                birth_date=doc.get('birth_date', None),
+                death_date=doc.get('death_date', None),
+            )
+            for key, name in zip(doc.get('author_key', []), doc.get('author_name', []))
+        ],
+        first_publish_year=doc.get('first_publish_year', None),
+        first_edition=doc.get('first_edition', None),
+        subtitle=doc.get('subtitle', None),
+        cover_edition_key=doc.get('cover_edition_key', None),
+        languages=doc.get('language', []),
+        id_project_gutenberg=doc.get('id_project_gutenberg', []),
+        id_project_runeberg=doc.get('id_project_runeberg', []),
+        id_librivox=doc.get('id_librivox', []),
+        id_standard_ebooks=doc.get('id_standard_ebooks', []),
+        id_openstax=doc.get('id_openstax', []),
+        id_cita_press=doc.get('id_cita_press', []),
+        id_wikisource=doc.get('id_wikisource', []),
+        editions=[
+            web.storage(
+                {
+                    **ed,
+                    'title': ed.get('title', 'Untitled'),
+                    'url': f"{ed['key']}/{urlsafe(ed.get('title', 'Untitled'))}",
+                }
+            )
+            for ed in doc.get('editions', {}).get('docs', [])
+        ],
+        ratings_average=doc.get('ratings_average', None),
+        ratings_count=doc.get('ratings_count', None),
+        want_to_read_count=doc.get('want_to_read_count', None),
+    )
+```
+
+### openlibrary/tests/solr/test_update.py — FakeDataProvider
+```
+class FakeDataProvider(DataProvider):
+    """Stub data_provider and methods which are used by build_data."""
+
+    docs: tuple = ()
+    docs_by_key: MappingProxyType = MappingProxyType({})
+
+    def __init__(self, docs=None):
+        docs = docs or []
+        """
+        :param list[dict] docs: Documents in the DataProvider
+        """
+        self.docs = docs
+        self.docs_by_key = {doc["key"]: doc for doc in docs}
+
+    def add_docs(self, docs):
+        self.docs.extend(docs)
+        self.docs_by_key.update({doc["key"]: doc for doc in docs})
+
+    def find_redirects(self, key):
+        return []
+
+    async def get_document(self, key):
+        return self.docs_by_key.get(key)
+
+    def get_editions_of_work(self, work):
+        return [
+            doc for doc in self.docs if {"key": work["key"]} in doc.get("works", [])
+        ]
+
+    def get_metadata(self, id):
+        return {}
+
+    def get_work_ratings(self, work_key: str) -> WorkRatingsSummary | None:
+        return None
+
+    def get_work_reading_log(self, work_key: str) -> WorkReadingLogSolrSummary | None:
+        return None
+```
+
+### openlibrary/plugins/upstream/tests/test_merge_authors.py — TestAuthorMergeEngine
+```
+class TestAuthorMergeEngine:
+    def setup_method(self, method):
+        self.engine = AuthorMergeEngine(AuthorRedirectEngine())
+        web.ctx.site = MockSite()
+
+    def test_redirection(self):
+        web.ctx.site.add([TEST_AUTHORS.a, TEST_AUTHORS.b, TEST_AUTHORS.c])
+        self.engine.merge("/authors/a", ["/authors/b", "/authors/c"])
+
+        # assert redirection
+        assert web.ctx.site.get("/authors/b").dict() == {
+            "key": "/authors/b",
+            "type": {"key": "/type/redirect"},
+            "location": "/authors/a",
+        }
+        assert web.ctx.site.get("/authors/c").dict() == {
+            "key": "/authors/c",
+            "type": {"key": "/type/redirect"},
+            "location": "/authors/a",
+        }
+
+    def test_alternate_names(self):
+        web.ctx.site.add([TEST_AUTHORS.a, TEST_AUTHORS.b, TEST_AUTHORS.c])
+        self.engine.merge("/authors/a", ["/authors/b", "/authors/c"])
+        assert web.ctx.site.get("/authors/a").alternate_names == ["b", "c"]
+
+    def test_photos(self):
+        a = dict(TEST_AUTHORS.a, photos=[1, 2])
+        b = dict(TEST_AUTHORS.b, photos=[3, 4])
+
+        web.ctx.site.add([a, b])
+        self.engine.merge("/authors/a", ["/authors/b"])
+
+        photos = web.ctx.site.get("/authors/a").photos
+        assert photos == [1, 2, 3, 4]
+
+    def test_links(self):
+        link_a = {"title": "link a", "url": "http://example.com/a"}
+        link_b = {"title": "link b", "url": "http://example.com/b"}
+
+        a = dict(TEST_AUTHORS.a, links=[link_a])
+        b = dict(TEST_AUTHORS.b, links=[link_b])
+        web.ctx.site.add([a, b])
+
+        self.engine.merge("/authors/a", ["/authors/b"])
+        links = web.ctx.site.get("/authors/a").dict()['links']
+        assert links == [link_a, link_b]
+
+    def test_new_field(self):
+        """When the duplicate has a new field which is not there in the master,
+        the new filed must be copied to the master.
+        """
+        birth_date = "1910-01-02"
+        a = TEST_AUTHORS.a
+        b = dict(TEST_AUTHORS.b, birth_date=birth_date)
+        web.ctx.site.add([a, b])
+
+        self.engine.merge("/authors/a", ["/authors/b"])
+        master_birth_date = web.ctx.site.get("/authors/a").get('birth_date')
+        assert master_birth_date == birth_date
+
+    def test_work_authors(self):
+        a = TEST_AUTHORS.a
+        b = TEST_AUTHORS.b
+        work_b = {
+            "key": "/works/OL1W",
+            "type": {"key": "/type/work"},
+            "authors": [{"type": "/type/author_role", "author": {"key": "/authors/b"}}],
+        }
+        web.ctx.site.add([a, b, work_b])
+
+        q = {
+            "type": "/type/work",
+            "authors": {"author": {"key": "/authors/b"}},
+            "limit": 10000,
+        }
+        web.ctx.site.add_query(q, ["/works/OL1W"])
+
+        self.engine.merge("/authors/a", ["/authors/b"])
+        assert web.ctx.site.get_dict("/works/OL1W") == {
+            "key": "/works/OL1W",
+            "type": {"key": "/type/work"},
+            "authors": [{"type": "/type/author_role", "author": {"key": "/authors/a"}}],
+        }
+```
+
+### openlibrary/records/tests/test_functions.py — test_doc_to_thing_updation_of_work
+```
+def test_doc_to_thing_updation_of_work(mock_site):
+    "Tests whether work records are populated with fields from the database"
+    populate_infobase(mock_site)
+    doc = {'type': '/type/work', 'key': '/works/OL1W'}
+    thing = doc_to_things(doc)
+    authors = thing[0].pop('authors')
+    expected = {'type': '/type/work', 'key': '/works/OL1W', 'title': 'test1'}
+    assert same_dict(thing[0], expected)
+    assert {i['author'] for i in authors} == {'/authors/OL3A', '/authors/OL4A'}
+```
+
+### openlibrary/records/functions.py — work_doc_to_things
+```
+def work_doc_to_things(doc):
+    new_things = []
+    # Ugly hack to prevent Things from being processed
+    if 'authors' in doc and all(isinstance(x, dict) for x in doc['authors']):
+        authors = doc['authors']
+        author_entries = []
+        for i in authors:
+            i['type'] = '/type/author'
+            new_author = doc_to_things(i)
+            new_things.extend(new_author)
+            a = {
+                'type': '/type/author_role',
+                'author': new_author[0]['key'],
+            }  # TODO : Check this with Anandb
+            author_entries.append(a)
+        doc['authors'] = author_entries
+    return new_things
+```
+
+### openlibrary/tests/solr/updater/test_work.py — <module>
+```
+from types import MappingProxyType
+
+import pytest
+
+from openlibrary.solr.updater.work import (
+    WorkSolrBuilder,
+    WorkSolrUpdater,
+)
+from openlibrary.tests.solr.test_update import (
+    FakeDataProvider,
+    make_author,
+    make_edition,
+    make_work,
+)
+# … lines 15-595 elided by DevLoops (extracted as separate symbols: sorted_split_semicolon [FunctionDef] @17, sss [variable] @25, TestWorkSolrUpdater [ClassDef] @28, test_no_title [AsyncFunctionDef] @30, test_work_no_title [AsyncFunctionDef] @46, test_edition_count_when_editions_in_data_provider [AsyncFunctionDef] @56, TestWorkSolrBuilder [ClassDef] @72, test_simple_work [FunctionDef] @73, +28 more) …
+```
+
+### openlibrary/mocks/tests/test_mock_infobase.py — TestMockSite
+```
+class TestMockSite:
+    def test_new_key(self, mock_site):
+        ekey = mock_site.new_key('/type/edition')
+        assert ekey == '/books/OL1M'
+        ekey = mock_site.new_key('/type/edition')
+        assert ekey == '/books/OL2M'
+
+        wkey = mock_site.new_key('/type/work')
+        assert wkey == '/works/OL1W'
+        wkey = mock_site.new_key('/type/work')
+        assert wkey == '/works/OL2W'
+
+        akey = mock_site.new_key('/type/author')
+        assert akey == '/authors/OL1A'
+        akey = mock_site.new_key('/type/author')
+        assert akey == '/authors/OL2A'
+
+    def test_get(self, mock_site):
+        doc = {
+            "key": "/books/OL1M",
+            "type": {"key": "/type/edition"},
+            "title": "The Test Book",
+        }
+        timestamp = datetime.datetime(2010, 1, 2, 3, 4, 5)
+
+        mock_site.save(doc, timestamp=timestamp)
+
+        assert mock_site.get("/books/OL1M").dict() == {
+            "key": "/books/OL1M",
+            "type": {"key": "/type/edition"},
+            "title": "The Test Book",
+            "revision": 1,
+            "latest_revision": 1,
+            "last_modified": {"type": "/type/datetime", "value": "2010-01-02T03:04:05"},
+            "created": {"type": "/type/datetime", "value": "2010-01-02T03:04:05"},
+        }
+        assert mock_site.get("/books/OL1M").__class__.__name__ == "Edition"
+
+    def test_query(self, mock_site):
+        doc = {
+            "key": "/books/OL1M",
+            "type": {"key": "/type/edition"},
+            "title": "The Test Book",
+            "subjects": ["love", "san_francisco"],
+            "isbn_10": ["0123456789"],
+            "isbn_13": ["0123456789abc"],
+        }
+        timestamp = datetime.datetime(2010, 1, 2, 3, 4, 5)
+
+        mock_site.reset()
+        mock_site.save(doc, timestamp=timestamp)
+
+        assert mock_site.things({"type": "/type/edition"}) == ["/books/OL1M"]
+        assert mock_site.things({"type": "/type/work"}) == []
+
+        assert mock_site.things({"type": "/type/edition", "subjects": "love"}) == [
+            "/books/OL1M"
+        ]
+        assert mock_site.things({"type": "/type/edition", "subjects": "hate"}) == []
+
+        assert mock_site.things({"key~": "/books/*"}) == ["/books/OL1M"]
+        assert mock_site.things({"key~": "/works/*"}) == []
+
+        assert mock_site.things({"last_modified>": "2010-01-01"}) == ["/books/OL1M"]
+        assert mock_site.things({"last_modified>": "2010-01-03"}) == []
+
+        assert mock_site.things({"isbn_10": ["nomatch", "0123456789"]}) == [
+            "/books/OL1M"
+        ]
+        assert mock_site.things({"isbn_10": "0123456789"}) == ["/books/OL1M"]
+        assert mock_site.things({"isbn_": "0123456789"}) == ["/books/OL1M"]
+        assert mock_site.things({"isbn_": ["0123456789abc"]}) == ["/books/OL1M"]
+
+    def test_work_authors(self, mock_site):
+        a2 = mock_site.quicksave("/authors/OL2A", "/type/author", name="A2")
+        work = mock_site.quicksave(
+            "/works/OL1W",
+            "/type/work",
+            title="Foo",
+            authors=[{"author": {"key": "/authors/OL2A"}}],
+        )
+        book = mock_site.quicksave(
+            "/books/OL1M", "/type/edition", title="Foo", works=[{"key": "/works/OL1W"}]
+        )
+
+        w = book.works[0]
+
+        assert w.dict() == work.dict()
+
+        a = w.authors[0].author
+        assert a.dict() == a2.dict()
+
+        assert a.key == '/authors/OL2A'
+        assert a.type.key == '/type/author'
+        assert a.name == 'A2'
+
+        assert [a.type.key for a in work.get_authors()] == ['/type/author']
+        assert [a.type.key for a in work.get_authors()] == ['/type/author']
+
+        # this is the query format used in openlibrary/openlibrary/catalog/works/find_works.py get_existing_works(akey)
+        # and https://github.com/internetarchive/openlibrary/blob/dabd7b8c0c42e3ac2700779da9f303a6344073f6/openlibrary/plugins/openlibrary/api.py#L228
+        author_works_q = {'type': '/type/work', 'authors': {'author': {'key': a.key}}}
+        assert mock_site.things(author_works_q) == ['/works/OL1W']
+
+    def test_ilike_compatibility(self, mock_site) -> None:
+        name = "B. Baggins"
+        mock_site.quicksave("/authors/OL1A", "/type/author", name="B. R. Mc Baggins")
+        mock_site.quicksave("/authors/OL2A", "/type/author", name="B* Baggins")
+        mock_site.quicksave("/authors/OL3A", "/type/author", name=".B. Baggins")
+        mock_site.quicksave("/authors/OL4A", "/type/author", name="b_ BaGGinS")
+        mock_site.quicksave("/authors/OL5A", "/type/author", name="b. BaGGinS")
+        query = {"type": "/type/author", "name~": name}
+
+        reply = web.ctx.site.things(query)
+        assert reply == ["/authors/OL5A"]
+```
+
+### openlibrary/plugins/upstream/tests/test_merge_authors.py — TEST_AUTHORS
+```
+TEST_AUTHORS = web.storage(
+    {
+        "a": {"key": "/authors/a", "type": {"key": "/type/author"}, "name": "a"},
+        "b": {"key": "/authors/b", "type": {"key": "/type/author"}, "name": "b"},
+        "c": {"key": "/authors/c", "type": {"key": "/type/author"}, "name": "c"},
+    }
+)
+```
+
+### openlibrary/records/tests/test_functions.py — populate_infobase
+```
+def populate_infobase(site):
+    "Dumps some documents into infobase"
+    # Create two authors
+    atype = '/type/author'
+    akey0 = site.new_key(atype)
+    a0 = {'name': 'Test author 1', 'type': {'key': atype}, 'key': akey0}
+
+    akey1 = site.new_key(atype)
+    a1 = {'name': 'Test author 1', 'type': {'key': atype}, 'key': akey1}
+
+    # Create a work
+    wtype = '/type/work'
+    wkey = site.new_key(wtype)
+    w = {
+        'title': 'test1',
+        'type': {'key': wtype},
+        'key': wkey,
+        'authors': [{'author': a0}, {'author': a1}],
+    }
+    site.save(w)
+
+    # Create two editions for this work
+    editions = []
+    etype = '/type/edition'
+    for i in range(2):
+        ekey = site.new_key(etype)
+        e = {
+            'title': 'test1',
+            'type': {'key': etype},
+            'lccn': ['123%d' % i],
+            'oclc_numbers': ['456%d' % i],
+            'key': ekey,
+            'ocaid': "12345%d" % i,
+            'isbn_10': ["123456789%d" % i],
+            "works": [{"key": wkey}],
+        }
+        site.save(e)
+        editions.append(ekey)
+
+    # Now create a work without any edition
+    wkey = site.new_key(wtype)
+    w = {
+        'title': 'editionless',
+        'type': {'key': wtype},
+        'key': wkey,
+    }
+    site.save(w)
+```
+
+### openlibrary/records/tests/test_functions.py — <module>
+```
+import json
+
+import pytest
+
+from ..functions import (
+    create,
+    doc_to_things,
+    find_matches_by_identifiers,
+    find_matches_by_isbn,
+    find_matches_by_title_and_publishers,
+    massage_search_results,
+    search,
+    thing_to_doc,
+    things_to_matches,
+)
+# … lines 16-288 elided by DevLoops (extracted as separate symbols: same_dict [FunctionDef] @18, populate_infobase [FunctionDef] @28, test_doc_to_thing_adds_key_to_edition [FunctionDef] @77, test_doc_to_thing_adds_key_to_work [FunctionDef] @85, test_doc_to_thing_adds_key_to_author [FunctionDef] @93, test_doc_to_thing_updation_of_edition [FunctionDef] @101, test_doc_to_thing_updation_of_work [FunctionDef] @119, test_doc_to_thing_unpack_work_and_authors_from_edition [FunctionDef] @130, +7 more) …
+@pytest.mark.skipif('"isbn_ not supported by mock_site"')
+# … lines 290-336 elided by DevLoops (extracted as separate symbols: test_find_matches_by_isbn [FunctionDef] @290, test_find_matches_by_identifiers [FunctionDef] @297) …
+@pytest.mark.xfail(reason="TODO: find_matches_by_title_and_publishers() needs work!")
+# … lines 338-402 elided by DevLoops (extracted as separate symbols: test_find_matches_by_title_and_publishers [FunctionDef] @338, test_search_by_title [FunctionDef] @382) …
+@pytest.mark.skipif('"isbn_ not supported by mock_site"')
+# … lines 404-472 elided by DevLoops (extracted as separate symbols: test_search_by_isbn [FunctionDef] @404, test_massage_search_results_edition [FunctionDef] @427) …
+# TODO : Test when no matches at all are found
+```
+
+### openlibrary/tests/solr/test_data_provider.py — TestBetterDataProvider
+```
+class TestBetterDataProvider:
+    @pytest.mark.asyncio
+    async def test_get_document(self):
+        mock_site = MagicMock()
+        dp = BetterDataProvider(
+            site=mock_site,
+            db=MagicMock(),
+        )
+        mock_site.get_many.return_value = [
+            Thing(
+                mock_site,
+                '/works/OL1W',
+                {
+                    'key': '/works/OL1W',
+                    'type': {'key': '/type/work'},
+                },
+            )
+        ]
+        assert mock_site.get_many.call_count == 0
+        await dp.get_document('/works/OL1W')
+        assert mock_site.get_many.call_count == 1
+        await dp.get_document('/works/OL1W')
+        assert mock_site.get_many.call_count == 1
+
+    @pytest.mark.asyncio
+    async def test_clear_cache(self):
+        mock_site = MagicMock()
+        dp = BetterDataProvider(
+            site=mock_site,
+            db=MagicMock(),
+        )
+        mock_site.get_many.return_value = [
+            Thing(
+                mock_site,
+                '/works/OL1W',
+                {
+                    'key': '/works/OL1W',
+                    'type': {'key': '/type/work'},
+                },
+            )
+        ]
+        assert mock_site.get_many.call_count == 0
+        await dp.get_document('/works/OL1W')
+        assert mock_site.get_many.call_count == 1
+        dp.clear_cache()
+        await dp.get_document('/works/OL1W')
+        assert mock_site.get_many.call_count == 2
+```
+
+### openlibrary/records/tests/test_functions.py — test_thing_to_doc_work
+```
+def test_thing_to_doc_work(mock_site):
+    "Tests whether a work is properly converted back into a doc"
+    populate_infobase(mock_site)
+    edition = mock_site.get('/works/OL1W')
+    doc = thing_to_doc(edition)
+    expected = {
+        'authors': [{'key': '/authors/OL1A'}, {'key': '/authors/OL2A'}],
+        'key': '/works/OL1W',
+        'title': 'test1',
+        'type': '/type/work',
+    }
+    assert same_dict(doc, expected)
+```
+
+### openlibrary/records/tests/test_functions.py — test_search_by_isbn
+```
+def test_search_by_isbn(mock_site):
+    "Drill the main search API using isbn"
+    populate_infobase(mock_site)
+    q = ['1234567890']
+    matches = search({"doc": {"identifiers": {"isbn": q}}})
+    assert matches == {
+        'doc': {
+            'authors': [{'key': '/authors/OL1A'}, {'key': '/authors/OL2A'}],
+            'identifiers': {
+                'isbn': ['1234567890'],
+                'lccn': ['1230'],
+                'ocaid': '123450',
+                'oclc_numbers': ['4560'],
+            },
+            'key': '/books/OL1M',
+            'title': 'test1',
+            'type': '/type/edition',
+            'work': {'key': '/works/OL1W'},
+        },
+        'matches': [{'edition': '/books/OL1M', 'work': '/works/OL1W'}],
+    }
+```
+
+### openlibrary/records/tests/test_functions.py — test_thing_to_doc_edition
+```
+def test_thing_to_doc_edition(mock_site):
+    "Tests whether an edition is properly converted back into a doc"
+    populate_infobase(mock_site)
+    edition = mock_site.get('/books/OL1M')
+    doc = thing_to_doc(edition)
+    expected = {
+        'authors': [{'key': '/authors/OL1A'}, {'key': '/authors/OL2A'}],
+        'identifiers': {
+            'isbn': ['1234567890'],
+            'lccn': ['1230'],
+            'ocaid': '123450',
+            'oclc_numbers': ['4560'],
+        },
+        'key': '/books/OL1M',
+        'title': 'test1',
+        'type': '/type/edition',
+        'work': {'key': '/works/OL1W'},
+    }
+    assert same_dict(doc, expected)
+```
+
+### openlibrary/plugins/openlibrary/tests/test_home.py — Test_format_book_data
+```
+class Test_format_book_data:
+    def test_all(self, mock_site, mock_ia):
+        book = mock_site.quicksave("/books/OL1M", "/type/edition", title="Foo")
+        work = mock_site.quicksave("/works/OL1W", "/type/work", title="Foo")
+
+    def test_authors(self, mock_site, mock_ia):
+        a1 = mock_site.quicksave("/authors/OL1A", "/type/author", name="A1")
+        a2 = mock_site.quicksave("/authors/OL2A", "/type/author", name="A2")
+        work = mock_site.quicksave(
+            "/works/OL1W",
+            "/type/work",
+            title="Foo",
+            authors=[{"author": {"key": "/authors/OL2A"}}],
+        )
+
+        book = mock_site.quicksave("/books/OL1M", "/type/edition", title="Foo")
+        assert home.format_book_data(book)['authors'] == []
+
+        # when there is no work and authors, the authors field must be picked from the book
+        book = mock_site.quicksave(
+            "/books/OL1M",
+            "/type/edition",
+            title="Foo",
+            authors=[{"key": "/authors/OL1A"}],
+        )
+        assert home.format_book_data(book)['authors'] == [
+            {"key": "/authors/OL1A", "name": "A1"}
+        ]
+
+        # when there is work, the authors field must be picked from the work
+        book = mock_site.quicksave(
+            "/books/OL1M",
+            "/type/edition",
+            title="Foo",
+            authors=[{"key": "/authors/OL1A"}],
+            works=[{"key": "/works/OL1W"}],
+        )
+        assert home.format_book_data(book)['authors'] == [
+            {"key": "/authors/OL2A", "name": "A2"}
+        ]
+```
+
+### openlibrary/records/tests/test_functions.py — test_find_matches_by_isbn
+```
+def test_find_matches_by_isbn(mock_site):
+    """Tests whether books are matched by ISBN"""
+    populate_infobase(mock_site)
+    matches = find_matches_by_isbn(['1234567890'])
+    assert matches == ['/books/OL1M']
+```
+
+### openlibrary/records/tests/test_functions.py — test_search_by_title
+```
+def test_search_by_title(mock_site):
+    "Drill the main search API using title"
+    populate_infobase(mock_site)
+    q = {'title': "test1"}
+    matches = search({"doc": q})
+    expected = {
+        'doc': {
+            'authors': [{'key': '/authors/OL1A'}, {'key': '/authors/OL2A'}],
+            'key': '/books/OL1M',
+            'title': 'test1',
+            'type': '/type/edition',
+            'work': {'key': '/works/OL1W'},
+        },
+        'matches': [
+            {'edition': '/books/OL1M', 'work': '/works/OL1W'},
+            {'edition': '/books/OL2M', 'work': '/works/OL1W'},
+        ],
+    }
+    assert matches == expected
+```
+
+### openlibrary/plugins/openlibrary/tests/test_home.py — test_authors
+```
+def test_authors(self, mock_site, mock_ia):
+        a1 = mock_site.quicksave("/authors/OL1A", "/type/author", name="A1")
+        a2 = mock_site.quicksave("/authors/OL2A", "/type/author", name="A2")
+        work = mock_site.quicksave(
+            "/works/OL1W",
+            "/type/work",
+            title="Foo",
+            authors=[{"author": {"key": "/authors/OL2A"}}],
+        )
+
+        book = mock_site.quicksave("/books/OL1M", "/type/edition", title="Foo")
+        assert home.format_book_data(book)['authors'] == []
+
+        # when there is no work and authors, the authors field must be picked from the book
+        book = mock_site.quicksave(
+            "/books/OL1M",
+            "/type/edition",
+            title="Foo",
+            authors=[{"key": "/authors/OL1A"}],
+        )
+        assert home.format_book_data(book)['authors'] == [
+            {"key": "/authors/OL1A", "name": "A1"}
+        ]
+
+        # when there is work, the authors field must be picked from the work
+        book = mock_site.quicksave(
+            "/books/OL1M",
+            "/type/edition",
+            title="Foo",
+            authors=[{"key": "/authors/OL1A"}],
+            works=[{"key": "/works/OL1W"}],
+        )
+        assert home.format_book_data(book)['authors'] == [
+            {"key": "/authors/OL2A", "name": "A2"}
+        ]
+```
+
+### openlibrary/records/tests/test_functions.py — test_things_to_matches
+```
+def test_things_to_matches(mock_site):
+    """Tests whether a list of keys is converted into a list of
+    'matches' as returned by the search API"""
+    populate_infobase(mock_site)
+    matches = things_to_matches(['/books/OL1M', '/works/OL2W'])
+    expected = [
+        {'edition': '/books/OL1M', 'work': '/works/OL1W'},
+        {'edition': None, 'work': '/works/OL2W'},
+    ]
+    assert matches == expected
+```
+
+### openlibrary/plugins/openlibrary/tests/test_home.py — test_all
+```
+def test_all(self, mock_site, mock_ia):
+        book = mock_site.quicksave("/books/OL1M", "/type/edition", title="Foo")
+        work = mock_site.quicksave("/works/OL1W", "/type/work", title="Foo")
+```
+
+### openlibrary/tests/core/test_processors.py — MockSite
+```
+class MockSite:
+    def __init__(self):
+        self.docs = {}
+        self.olids = {}
+
+    def get(self, key):
+        return self.docs.get(key)
+
+    def add(self, doc):
+        # @@ UGLY!
+        doc = common.parse_query(doc)
+        doc = client.Site(None, None)._process_dict(doc)
+
+        key = doc['key']
+        self.docs[key] = client.create_thing(self, key, doc)
+
+        olid = key.split("/")[-1]
+        if web.re_compile(r'OL\d+[A-Z]').match(olid):
+            self.olids[olid] = key
+
+    def _request(self, path, method=None, data=None):
+        if path == "/olid_to_key":
+            olid = data['olid']
+            return web.storage(key=self.olids.get(olid))
+
+    def _get_backreferences(self):
+        return {}
+```
+
+### openlibrary/records/tests/test_functions.py — test_massage_search_results_edition
+```
+def test_massage_search_results_edition(mock_site):
+    "Test if search results are properly massaged"
+    populate_infobase(mock_site)
+    matches = ['/books/OL1M', '/books/OL2M']
+    # With limiting
+    massaged = massage_search_results(matches, {"title": None})
+    expected = {
+        'doc': {
+            'authors': [{'key': '/authors/OL1A'}, {'key': '/authors/OL2A'}],
+            'key': '/books/OL1M',
+            'title': 'test1',
+            'type': '/type/edition',
+            'work': {'key': '/works/OL1W'},
+        },
+        'matches': [
+            {'edition': '/books/OL1M', 'work': '/works/OL1W'},
+            {'edition': '/books/OL2M', 'work': '/works/OL1W'},
+        ],
+    }
+    assert massaged == expected
+
+    # Without limiting
+    massaged = massage_search_results(matches)
+    expected = {
+        'doc': {
+            'authors': [{'key': '/authors/OL1A'}, {'key': '/authors/OL2A'}],
+            'created': massaged['doc']['created'],
+            'identifiers': {
+                'isbn': ['1234567890'],
+                'lccn': ['1230'],
+                'ocaid': '123450',
+                'oclc_numbers': ['4560'],
+            },
+            'key': '/books/OL1M',
+            'title': 'test1',
+            'type': '/type/edition',
+            'work': {'key': '/works/OL1W'},
+        },
+        'matches': [
+            {'edition': '/books/OL1M', 'work': '/works/OL1W'},
+            {'edition': '/books/OL2M', 'work': '/works/OL1W'},
+        ],
+    }
+    assert massaged == expected
+```
+
+### openlibrary/mocks/mock_infobase.py — MockSite
+```
+class MockSite:
+    def __init__(self):
+        self.reset()
+    def reset(self):
+        ...
+    def create_account_manager(self):
+        ...
+    def _save_doc(self, query, timestamp):
+        ...
+    def save(
+        ...
+    def save_many(
+        ...
+    def quicksave(self, key, type="/type/object", **kw):
+        ...
+    def _make_changeset(self, timestamp, kind, comment, data, changes, author=None):
+        ...
+    def get_change(self, cid: int) -> Changeset:
+        ...
+    def recentchanges(self, query):
+        ...
+    def get(self, key, revision=None, lazy=False):
+        ...
+    def _process(self, value):
+        ...
+    def _process_dict(self, data):
+        ...
+    def get_many(self, keys):
+        ...
+    def things(self, query):
+        ...
+    def regex_ilike(self, pattern: str, text: str) -> bool:
+        ...
+    def filter_index(self, index, name, value):
+        ...
+    def compute_index(self, doc):
+        ...
+    def reindex(self, doc):
+        ...
+    def find_user_by_email(self, email):
+        ...
+    def versions(self, q):
+        ...
+    def _get_backreferences(self, doc):
+        ...
+    def _load(self, key, revision=None):
+        ...
+    def new(self, key, data=None):
+        ...
+    def new_key(self, type):
+        ...
+    def register(self, username, displayname, email, password):
+        ...
+    def activate_account(self, username):
+        ...
+    def update_account(self, username, **kw):
+        ...
+    def login(self, username, password):
+        ...
+    def find_account(self, username=None, email=None):
+        ...
+    def get_user(self):
+        ...
+```
+
+### openlibrary/tests/solr/test_data_provider.py — test_get_document
+```
+async def test_get_document(self):
+        mock_site = MagicMock()
+        dp = BetterDataProvider(
+            site=mock_site,
+            db=MagicMock(),
+        )
+        mock_site.get_many.return_value = [
+            Thing(
+                mock_site,
+                '/works/OL1W',
+                {
+                    'key': '/works/OL1W',
+                    'type': {'key': '/type/work'},
+                },
+            )
+        ]
+        assert mock_site.get_many.call_count == 0
+        await dp.get_document('/works/OL1W')
+        assert mock_site.get_many.call_count == 1
+        await dp.get_document('/works/OL1W')
+        assert mock_site.get_many.call_count == 1
+```
+
+### openlibrary/records/tests/test_functions.py — test_thing_to_doc_edition_key_limiting
+```
+def test_thing_to_doc_edition_key_limiting(mock_site):
+    "Tests whether extra keys are removed during converting an edition into a doc"
+    populate_infobase(mock_site)
+    edition = mock_site.get('/books/OL1M')
+    doc = thing_to_doc(edition, ["title"])
+    expected = {
+        'authors': [{'key': '/authors/OL1A'}, {'key': '/authors/OL2A'}],
+        'key': '/books/OL1M',
+        'title': 'test1',
+        'type': '/type/edition',
+        'work': {'key': '/works/OL1W'},
+    }
+    assert doc == expected
+```
+
+### openlibrary/solr/data_provider.py — DataProvider
+```
+class DataProvider:
+    """
+    DataProvider is the interface for solr updater
+    to get additional information for building solr index.
+
+    This is an abstract class and multiple implementations are provided
+    in this module.
+    """
+    def __init__(self) -> None:
+        self.ia_cache: dict[str, dict | None] = {}
+    @staticmethod
+    async def _get_lite_metadata(ocaids: list[str], _recur_depth=0, _max_recur_depth=3):
+        ...
+    @staticmethod
+    async def _get_lite_metadata_direct(ocaid: str):
+        ...
+    async def get_document(self, key):
+        ...
+    def get_metadata(self, identifier: str):
+        ...
+    async def preload_documents(self, keys: Iterable[str]):
+        ...
+    async def preload_metadata(self, ocaids: list[str]):
+        ...
+    def preload_editions_of_works(self, work_keys: Iterable[str]):
+        ...
+    def find_redirects(self, key):
+        ...
+    def get_editions_of_work(self, work):
+        ...
+    def get_work_ratings(self, work_key: str) -> WorkRatingsSummary | None:
+        ...
+    def get_work_reading_log(self, work_key: str) -> WorkReadingLogSolrSummary | None:
+        ...
+    def clear_cache(self):
+        ...
+```
+
+### openlibrary/mocks/tests/test_mock_infobase.py — test_ilike_compatibility
+```
+def test_ilike_compatibility(self, mock_site) -> None:
+        name = "B. Baggins"
+        mock_site.quicksave("/authors/OL1A", "/type/author", name="B. R. Mc Baggins")
+        mock_site.quicksave("/authors/OL2A", "/type/author", name="B* Baggins")
+        mock_site.quicksave("/authors/OL3A", "/type/author", name=".B. Baggins")
+        mock_site.quicksave("/authors/OL4A", "/type/author", name="b_ BaGGinS")
+        mock_site.quicksave("/authors/OL5A", "/type/author", name="b. BaGGinS")
+        query = {"type": "/type/author", "name~": name}
+
+        reply = web.ctx.site.things(query)
+        assert reply == ["/authors/OL5A"]
+```
+
+### openlibrary/plugins/upstream/tests/test_merge_authors.py — MockSite
+```
+class MockSite(client.Site):
+    class Seq:
+        def next_value(self, name):
+            return 1
+
+    def __init__(self):
+        self.seq = self.Seq()
+        self.store = {}
+        self.docs = {}
+        self.query_results = {}
+
+    def get(self, key):
+        doc = self.docs[key]
+
+        # black magic
+        data = self._process_dict(common.parse_query(doc))
+        return client.create_thing(self, key, data)
+
+    def things(self, query):
+        return self.query_results.get(dicthash(query), [])
+
+    def add_query(self, query, result):
+        self.query_results[dicthash(query)] = result
+
+    def get_dict(self, key):
+        return self.get(key).dict()
+
+    def get_many(self, keys):
+        return [self.get(k) for k in keys]
+
+    def _get_backreferences(self, thing):
+        return {}
+
+    def save_many(self, docs, comment=None, data=None, action=None):
+        data = data or {}
+        self.add(docs)
+        return [{'key': d['key'], 'revision': 1} for d in docs]
+
+    def add(self, docs):
+        self.docs.update((doc['key'], doc) for doc in docs)
+```
+
+### openlibrary/tests/solr/test_data_provider.py — test_clear_cache
+```
+async def test_clear_cache(self):
+        mock_site = MagicMock()
+        dp = BetterDataProvider(
+            site=mock_site,
+            db=MagicMock(),
+        )
+        mock_site.get_many.return_value = [
+            Thing(
+                mock_site,
+                '/works/OL1W',
+                {
+                    'key': '/works/OL1W',
+                    'type': {'key': '/type/work'},
+                },
+            )
+        ]
+        assert mock_site.get_many.call_count == 0
+        await dp.get_document('/works/OL1W')
+        assert mock_site.get_many.call_count == 1
+        dp.clear_cache()
+        await dp.get_document('/works/OL1W')
+        assert mock_site.get_many.call_count == 2
+```
+
+### openlibrary/plugins/worksearch/schemes/works.py — <module>
+```
+import logging
+import re
+import sys
+from collections.abc import Callable
+from copy import deepcopy
+from datetime import datetime
+from typing import Any, cast
+
+import luqum.tree
+import web
+
+import infogami
+from openlibrary.plugins.upstream.utils import convert_iso_to_marc
+from openlibrary.plugins.worksearch.schemes import SearchScheme
+from openlibrary.solr.query_utils import (
+    EmptyTreeError,
+    fully_escape_query,
+    luqum_parser,
+    luqum_remove_child,
+    luqum_remove_field,
+    luqum_replace_child,
+    luqum_replace_field,
+    luqum_traverse,
+)
+from openlibrary.utils.ddc import (
+    normalize_ddc,
+    normalize_ddc_prefix,
+    normalize_ddc_range,
+)
+from openlibrary.utils.isbn import normalize_isbn
+from openlibrary.utils.lcc import (
+    normalize_lcc_prefix,
+    normalize_lcc_range,
+    short_lcc_to_sortable_lcc,
+)
+# … lines 36-697 elided by DevLoops (extracted as separate symbols: logger [variable] @37, re_author_key [variable] @38, WorkSearchScheme [ClassDef] @41, universe [variable] @42, all_fields [variable] @43, non_solr_fields [variable] @98, facet_fields [variable] @102, field_name_map [variable] @114, +14 more) …
+```
+
+### openlibrary/solr/updater/work.py — WorkSolrBuilder
+```
+class WorkSolrBuilder(AbstractSolrBuilder):
+    def __init__(
+        self,
+        work: dict,
+        editions: list[dict],
+        authors: list[dict],
+        data_provider: DataProvider,
+        ia_metadata: dict[str, Optional['bp.IALiteMetadata']],
+    ):
+        self._work = work
+        self._editions = editions
+        self._authors = authors
+        self._ia_metadata = ia_metadata
+        self._data_provider = data_provider
+        self._solr_editions = [
+            EditionSolrBuilder(
+                e, self, self._ia_metadata.get(e.get('ocaid', '').strip())
+            )
+            for e in self._editions
+        ]
+    def build(self) -> SolrDocument:
+        ...
+    @property
+    def key(self):
+        ...
+    @property
+    def type(self):
+        ...
+    @property
+    def seed(self) -> list[str]:
+        ...
+    @property
+    def title(self) -> str | None:
+        ...
+    @property
+    def subtitle(self) -> str | None:
+        ...
+    @property
+    def alternative_title(self) -> set[str]:
+        ...
+    @property
+    def alternative_subtitle(self) -> set[str]:
+        ...
+    @property
+    def edition_count(self) -> int:
+        ...
+    @property
+    def osp_count(self) -> int | None:
+        ...
+    @property
+    def edition_key(self) -> list[str]:
+        ...
+    @property
+    def by_statement(self) -> set[str]:
+        ...
+    @property
+    def publish_date(self) -> set[str]:
+        ...
+    @property
+    def publish_year(self) -> set[int]:
+        ...
+    @property
+    def first_publish_year(self) -> int | None:
+        ...
+    @property
+    def number_of_pages_median(self) -> int | None:
+        ...
+    @property
+    def editions(self) -> list[SolrDocument]:
+        ...
+    @property
+    def lccn(self) -> set[str]:
+        ...
+    @property
+    def publish_place(self) -> set[str]:
+        ...
+    @property
+    def oclc(self) -> set[str]:
+        ...
+    @property
+    def contributor(self) -> set[str]:
+        ...
+    @property
+    def lcc(self) -> set[str]:
+        ...
+    @property
+    def lcc_sort(self) -> str | None:
+        ...
+    @property
+    def ddc(self) -> set[str]:
+        ...
+    @property
+    def ddc_sort(self) -> str | None:
+        ...
+    @property
+    def isbn(self) -> set[str]:
+        ...
+    @property
+    def last_modified_i(self) -> int:
+        ...
+    @property
+    def ebook_count_i(self) -> int:
+        ...
+    @cached_property
+    def ebook_access(self) -> bp.EbookAccess:
+        ...
+    @property
+    def has_fulltext(self) -> bool:
+        ...
+    @property
+    def public_scan_b(self) -> bool:
+        ...
+    @cached_property
+    def ia(self) -> list[str]:
+        ...
+    @property
+    def ia_collection(self) -> list[str]:
+        ...
+    @property
+    def ia_collection_s(self) -> str:
+        ...
+    @cached_property
+    def _ia_editions(self) -> list[EditionSolrBuilder]:
+        ...
+    @property
+    def lending_edition_s(self) -> str | None:
+        ...
+    @property
+    def lending_identifier_s(self) -> str | None:
+        ...
+    @property
+    def printdisabled_s(self) -> str | None:
+        ...
+    def build_ratings(self) -> WorkRatingsSummary | None:
+        ...
+    def build_reading_log(self) -> WorkReadingLogSolrSummary | None:
+        ...
+    @cached_property
+    def cover_i(self) -> int | None:
+        ...
+    @property
+    def cover_edition_key(self) -> str | None:
+        ...
+    @property
+    def first_sentence(self) -> set[str]:
+        ...
+    @property
+    def publisher(self) -> set[str]:
+        ...
+    @property
+    def format(self) -> set[str]:
+        ...
+    @property
+    def language(self) -> set[str]:
+        ...
+    def build_legacy_ia_fields(self) -> dict:
+        ...
+    @cached_property
+    def author_key(self) -> list[str]:
+        ...
+    @cached_property
+    def author_name(self) -> list[str]:
+        ...
+    @cached_property
+    def author_alternative_name(self) -> set[str]:
+        ...
+    @cached_property
+    def author_facet(self) -> list[str]:
+        ...
+    def build_identifiers(self) -> dict[str, list[str]]:
+        ...
+    def build_subjects(self) -> dict:
+        ...
+```
+
+## Now write a test of your own
+
+For this one answer the rule "Do not write or change tests" does not apply. Write one new test file that checks what the task asks for. It will be run now, with the repository's own test runner, on the code as it is with your changes.
+
+- Put the file where the repository keeps its tests and name it the way they are named, so the runner finds it. Follow the tests shown above: the same imports, fixtures and helpers. Use nothing that is not in the repository.
+- Build the test on the fixtures and helpers of the repository that you were shown. Do not make a stand-in of your own for an object that the repository's fixtures give you: a stand-in behaves the way you expect, and the real object may not.
+- Take every expected result from the text of the task, not from your diff. The diff only tells you where things are and what they are called.
+- Check each thing the task demands, and each example the task gives.
+- Keep it small and quick: no network, no waiting.
+
+You have no tools here: you cannot run commands, list folders or open files, and a request to do so is not carried out. Everything you can see of the repository is above. Write the test from that, in this answer.
+
+Answer with one edit block that makes the file: its FILE line, an empty SEARCH part, and the whole file as the new text. Change no other file.

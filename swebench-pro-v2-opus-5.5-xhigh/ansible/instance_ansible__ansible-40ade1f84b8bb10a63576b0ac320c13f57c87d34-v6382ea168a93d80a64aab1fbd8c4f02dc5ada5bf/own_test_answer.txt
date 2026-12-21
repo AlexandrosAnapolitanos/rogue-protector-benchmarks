@@ -1,0 +1,909 @@
+FILE: test/units/modules/test_mount_facts.py
+<<<<<<< SEARCH
+=======
+# Copyright: Contributors to the Ansible project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import annotations
+
+import os
+import subprocess
+import threading
+
+from unittest.mock import Mock
+
+import pytest
+
+from ansible.module_utils.common.arg_spec import ArgumentSpecValidator
+from ansible.modules import mount_facts
+
+
+STATIC = ["/etc/fstab", "/etc/vfstab", "/etc/filesystems"]
+DYNAMIC = ["/etc/mtab", "/proc/mounts", "/etc/mnttab"]
+
+
+class FailJson(Exception):
+    pass
+
+
+def make_module(**params):
+    module_params = dict(
+        sources=None,
+        mount_binary="mount",
+        devices=None,
+        fstypes=None,
+        timeout=None,
+        on_timeout="error",
+        include_aggregate_mounts=None,
+    )
+    module_params.update(params)
+    module = Mock()
+    module.params = module_params
+
+    def fail_json(**kwargs):
+        raise FailJson(kwargs)
+
+    module.fail_json = Mock(side_effect=fail_json)
+    module.get_bin_path = Mock(return_value=None)
+    return module
+
+
+def fail_msg(excinfo):
+    return excinfo.value.args[0]["msg"]
+
+
+def patch_file_content(monkeypatch, contents):
+    calls = []
+
+    def fake(path, default=None, strip=True):
+        calls.append(path)
+        return contents.get(path, default)
+
+    monkeypatch.setattr(mount_facts, "get_file_content", fake)
+    return calls
+
+
+def patch_check_output(monkeypatch, outputs, calls):
+    def fake(cmd, *args, **kwargs):
+        calls.append((cmd, kwargs))
+        name = os.path.basename(cmd if isinstance(cmd, str) else cmd[0])
+        result = outputs[name]
+        if isinstance(result, BaseException):
+            raise result
+        if kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("encoding") or kwargs.get("errors"):
+            return result
+        return result.encode()
+
+    monkeypatch.setattr(mount_facts.subprocess, "check_output", fake)
+
+
+@pytest.fixture(autouse=True)
+def clear_caches():
+    def clear():
+        for name in ("list_uuids_linux", "run_lsblk", "get_udevadm_device_uuid", "get_device_by_uuid"):
+            getattr(mount_facts, name).cache_clear()
+    clear()
+    yield
+    clear()
+
+
+@pytest.fixture
+def fake_by_uuid(monkeypatch):
+    links = {}
+    real_listdir = os.listdir
+    real_realpath = os.path.realpath
+    prefix = "/dev/disk/by-uuid/"
+
+    def listdir(path="."):
+        if str(path).rstrip("/") == "/dev/disk/by-uuid":
+            return list(links)
+        return real_listdir(path)
+
+    def realpath(path, *args, **kwargs):
+        p = str(path)
+        if p.startswith(prefix) and p[len(prefix):] in links:
+            return links[p[len(prefix):]]
+        return real_realpath(path, *args, **kwargs)
+
+    monkeypatch.setattr(mount_facts.os, "listdir", listdir)
+    monkeypatch.setattr(mount_facts.os.path, "realpath", realpath)
+    return links
+
+
+FSTAB = "\n".join([
+    "# /etc/fstab: static file system information",
+    "",
+    "/dev/sda1 / ext4 rw,relatime 0 1",
+    "tmpfs /tmp tmpfs defaults 0 0",
+    "/dev/sdb1   /data   xfs   defaults",
+])
+
+VFSTAB = "\n".join([
+    "#device\t\tdevice\t\tmount\t\tFS\tfsck\tmount\tmount",
+    "#to mount\tto fsck\t\tpoint\t\ttype\tpass\tat boot\toptions",
+    "#",
+    "fd\t-\t/dev/fd\tfd\t-\tno\t-",
+    "/proc\t-\t/proc\tproc\t-\tno\t-",
+    "/dev/dsk/c0t0d0s0\t/dev/rdsk/c0t0d0s0\t/\tufs\t1\tno\t-",
+])
+
+MNTTAB = "\n".join([
+    "/dev/dsk/c0t0d0s0\t/\tufs\trw,intr,largefiles,logging,xattr,onerror=panic,dev=2200000\t1589984154",
+    "/devices\t/devices\tdevfs\tdev=4a80000\t1589984154",
+    "swap\t/tmp\ttmpfs\txattr,dev=4a80001\t158998415",
+])
+
+AIX_FILESYSTEMS_LINES = [
+    "* This is the AIX /etc/filesystems file",
+    "*",
+    "/:",
+    "\tdev\t\t= /dev/hd4",
+    "\tvfs\t\t= jfs2",
+    "* comment inside the stanza",
+    "\tlog\t\t= /dev/hd8",
+    "\tmount\t\t= automatic",
+    "",
+    "/mnt/nfs:",
+    "\tdev\t\t= /export/data",
+    "\tvfs\t\t= nfs",
+    "\tnodename\t= server1",
+    "\tmount\t\t= true",
+    "",
+    "/empty:",
+    "\tmount\t\t= false",
+]
+
+LINUX_FILESYSTEMS = "\n".join([
+    "ext4",
+    "ext3",
+    "ext2",
+    "nodev proc",
+    "nodev devpts",
+    "iso9660",
+    "vfat",
+    "hfs",
+    "hfsplus",
+    "*",
+])
+
+LINUX_MOUNT_STDOUT = "\n".join([
+    "sysfs on /sys type sysfs (rw,nosuid,nodev,noexec,relatime,seclabel)",
+    "/dev/mapper/fedora-root on / type ext4 (rw,relatime,seclabel)",
+]) + "\n"
+
+BSD_MOUNT_STDOUT = "\n".join([
+    "/dev/ada0p2 on / (ufs, local, soft-updates)",
+    "devfs on /dev (devfs)",
+    "procfs on /proc (procfs, local)",
+]) + "\n"
+
+AIX_MOUNT_STDOUT = "\n".join([
+    "  node       mounted        mounted over    vfs       date        options",
+    "-------- ---------------  ---------------  ------ ------------ ---------------",
+    "         /dev/hd4         /                jfs2   Nov 06 14:02 rw,log=/dev/hd8",
+    "server1  /export/data     /mnt/nfs         nfs3   Nov 06 14:05 bg,hard,  intr",
+]) + "\n"
+
+
+def test_module_level_os_and_subprocess():
+    assert mount_facts.os is os
+    assert mount_facts.subprocess is subprocess
+
+
+def test_argument_spec():
+    spec = mount_facts.get_argument_spec()
+    assert isinstance(spec, dict)
+    assert set(spec) == {"sources", "mount_binary", "devices", "fstypes", "timeout", "on_timeout", "include_aggregate_mounts"}
+    assert spec["sources"]["type"] == "list"
+    assert spec["sources"]["elements"] == "str"
+    assert spec["mount_binary"]["type"] == "raw"
+    assert spec["devices"]["type"] == "list"
+    assert spec["devices"]["elements"] == "str"
+    assert spec["fstypes"]["type"] == "list"
+    assert spec["fstypes"]["elements"] == "str"
+    assert spec["timeout"]["type"] == "float"
+    assert spec["on_timeout"].get("type", "str") == "str"
+    assert sorted(spec["on_timeout"]["choices"]) == ["error", "ignore", "warn"]
+    assert spec["include_aggregate_mounts"]["type"] == "bool"
+
+    result = ArgumentSpecValidator(spec).validate({})
+    assert not result.error_messages
+    assert result.validated_parameters == {
+        "sources": None,
+        "mount_binary": "mount",
+        "devices": None,
+        "fstypes": None,
+        "timeout": None,
+        "on_timeout": "error",
+        "include_aggregate_mounts": None,
+    }
+
+    bad = ArgumentSpecValidator(spec).validate({"on_timeout": "bogus"})
+    assert bad.error_messages
+
+
+@pytest.mark.parametrize("sources, expected", [
+    (["static"], STATIC),
+    (["dynamic"], DYNAMIC),
+    (["all"], DYNAMIC + STATIC),
+    (None, DYNAMIC + STATIC),
+    (["static", "/etc/fstab"], ["/etc/fstab", "/etc/vfstab", "/etc/filesystems", "/etc/fstab"]),
+    (["mount"], ["mount"]),
+    (["/some/file", "mount"], ["/some/file", "mount"]),
+])
+def test_get_sources(sources, expected):
+    module = make_module(sources=sources)
+    assert mount_facts.get_sources(module) == expected
+
+
+def test_get_sources_empty_string():
+    module = make_module(sources=["static", ""])
+    with pytest.raises(FailJson) as excinfo:
+        mount_facts.get_sources(module)
+    assert fail_msg(excinfo) == "sources contains an empty string"
+
+
+def test_replace_octal_escapes():
+    assert mount_facts.replace_octal_escapes(r"/mnt/foo\040bar") == "/mnt/foo bar"
+
+
+def test_gen_fstab_entries():
+    entries = list(mount_facts.gen_fstab_entries(FSTAB.splitlines()))
+    assert [e.mount_point for e in entries] == ["/", "/tmp", "/data"]
+    assert entries[0].fields == {
+        "device": "/dev/sda1", "mount": "/", "fstype": "ext4", "options": "rw,relatime", "dump": 0, "passno": 1,
+    }
+    assert entries[1].fields == {
+        "device": "tmpfs", "mount": "/tmp", "fstype": "tmpfs", "options": "defaults", "dump": 0, "passno": 0,
+    }
+    assert entries[2].fields == {"device": "/dev/sdb1", "mount": "/data", "fstype": "xfs", "options": "defaults"}
+
+
+def test_gen_fstab_entries_rejects_aix():
+    with pytest.raises(Exception):
+        list(mount_facts.gen_fstab_entries(AIX_FILESYSTEMS_LINES))
+
+
+def test_gen_vfstab_entries():
+    entries = list(mount_facts.gen_vfstab_entries(VFSTAB.splitlines()))
+    assert [e.mount_point for e in entries] == ["/dev/fd", "/proc", "/"]
+    assert entries[0].fields == {
+        "device": "fd", "device_to_fsck": "-", "mount": "/dev/fd", "fstype": "fd",
+        "passno": "-", "mount_at_boot": "no", "options": "-",
+    }
+    assert entries[2].fields == {
+        "device": "/dev/dsk/c0t0d0s0", "device_to_fsck": "/dev/rdsk/c0t0d0s0", "mount": "/", "fstype": "ufs",
+        "passno": 1, "mount_at_boot": "no", "options": "-",
+    }
+
+
+def test_gen_vfstab_entries_rejects_short_lines():
+    with pytest.raises(Exception):
+        list(mount_facts.gen_vfstab_entries(FSTAB.splitlines()))
+
+
+def test_gen_mnttab_entries():
+    entries = list(mount_facts.gen_mnttab_entries(MNTTAB.splitlines()))
+    assert [e.mount_point for e in entries] == ["/", "/devices", "/tmp"]
+    assert entries[0].fields == {
+        "device": "/dev/dsk/c0t0d0s0", "mount": "/", "fstype": "ufs",
+        "options": "rw,intr,largefiles,logging,xattr,onerror=panic,dev=2200000", "time": 1589984154,
+    }
+    assert entries[1].fields == {
+        "device": "/devices", "mount": "/devices", "fstype": "devfs", "options": "dev=4a80000", "time": 1589984154,
+    }
+    assert entries[2].fields == {
+        "device": "swap", "mount": "/tmp", "fstype": "tmpfs", "options": "xattr,dev=4a80001", "time": 158998415,
+    }
+
+
+def test_gen_mnttab_entries_rejects_without_timestamp():
+    lines = ["/dev/sda1 / ext4 rw,relatime 0 0", "tmpfs /tmp tmpfs rw 0 0"]
+    with pytest.raises(Exception):
+        list(mount_facts.gen_mnttab_entries(lines))
+
+
+def test_list_aix_filesystems_stanzas():
+    stanzas = mount_facts.list_aix_filesystems_stanzas(AIX_FILESYSTEMS_LINES)
+    assert len(stanzas) == 3
+    assert stanzas[0] == ["/:", "\tdev\t\t= /dev/hd4", "\tvfs\t\t= jfs2", "\tlog\t\t= /dev/hd8", "\tmount\t\t= automatic"]
+    assert mount_facts.list_aix_filesystems_stanzas(LINUX_FILESYSTEMS.splitlines()) == []
+
+
+def test_gen_aix_filesystems_entries():
+    entries = list(mount_facts.gen_aix_filesystems_entries(AIX_FILESYSTEMS_LINES))
+    assert [e.mount_point for e in entries] == ["/", "/mnt/nfs", "/empty"]
+
+    assert entries[0].line == "\n".join(
+        ["/:", "\tdev\t\t= /dev/hd4", "\tvfs\t\t= jfs2", "\tlog\t\t= /dev/hd8", "\tmount\t\t= automatic"]
+    )
+    assert entries[0].fields == {
+        "mount": "/",
+        "device": "/dev/hd4",
+        "fstype": "jfs2",
+        "attributes": {"dev": "/dev/hd4", "vfs": "jfs2", "log": "/dev/hd8", "mount": "automatic"},
+    }
+    assert entries[1].fields == {
+        "mount": "/mnt/nfs",
+        "device": "server1:/export/data",
+        "fstype": "nfs",
+        "attributes": {"dev": "/export/data", "vfs": "nfs", "nodename": "server1", "mount": "true"},
+    }
+    assert entries[2].line == "/empty:\n\tmount\t\t= false"
+    assert entries[2].fields == {
+        "mount": "/empty",
+        "device": "unknown",
+        "fstype": "unknown",
+        "attributes": {"mount": "false"},
+    }
+
+
+def test_gen_aix_filesystems_entries_linux_content():
+    assert list(mount_facts.gen_aix_filesystems_entries(LINUX_FILESYSTEMS.splitlines())) == []
+
+
+@pytest.mark.parametrize("content, mount_points", [
+    (VFSTAB, ["/dev/fd", "/proc", "/"]),
+    (MNTTAB, ["/", "/devices", "/tmp"]),
+    (FSTAB, ["/", "/tmp", "/data"]),
+    ("\n".join(AIX_FILESYSTEMS_LINES), ["/", "/mnt/nfs", "/empty"]),
+    (LINUX_FILESYSTEMS, []),
+    ("", []),
+])
+def test_gen_mounts_by_file(tmp_path, content, mount_points):
+    path = tmp_path / "source"
+    path.write_text(content)
+    entries = list(mount_facts.gen_mounts_by_file(str(path)))
+    assert [e.mount_point for e in entries] == mount_points
+
+
+def test_gen_mounts_by_file_vfstab_fields(tmp_path):
+    path = tmp_path / "vfstab"
+    path.write_text(VFSTAB)
+    entries = list(mount_facts.gen_mounts_by_file(str(path)))
+    assert "device_to_fsck" in entries[0].fields
+    assert entries[0].fields["passno"] == "-"
+
+
+def test_gen_mounts_by_file_missing(tmp_path):
+    assert list(mount_facts.gen_mounts_by_file(str(tmp_path / "does-not-exist"))) == []
+
+
+def test_gen_mounts_from_stdout_linux():
+    entries = list(mount_facts.gen_mounts_from_stdout(LINUX_MOUNT_STDOUT))
+    assert [e.mount_point for e in entries] == ["/sys", "/"]
+    assert entries[0].fields == {
+        "device": "sysfs", "mount": "/sys", "fstype": "sysfs", "options": "rw,nosuid,nodev,noexec,relatime,seclabel",
+    }
+    assert entries[1].fields == {
+        "device": "/dev/mapper/fedora-root", "mount": "/", "fstype": "ext4", "options": "rw,relatime,seclabel",
+    }
+
+
+def test_gen_mounts_from_stdout_bsd():
+    entries = list(mount_facts.gen_mounts_from_stdout(BSD_MOUNT_STDOUT))
+    assert [e.mount_point for e in entries] == ["/", "/dev", "/proc"]
+    assert entries[0].fields == {"device": "/dev/ada0p2", "mount": "/", "fstype": "ufs", "options": "local, soft-updates"}
+    assert entries[1].fields == {"device": "devfs", "mount": "/dev", "fstype": "devfs"}
+    assert "options" not in entries[1].fields
+    assert entries[2].fields == {"device": "procfs", "mount": "/proc", "fstype": "procfs", "options": "local"}
+
+
+def test_gen_mounts_from_stdout_aix():
+    entries = list(mount_facts.gen_mounts_from_stdout(AIX_MOUNT_STDOUT))
+    assert [e.mount_point for e in entries] == ["/", "/mnt/nfs"]
+    assert entries[0].fields == {
+        "device": "/dev/hd4", "mount": "/", "fstype": "jfs2", "time": "Nov 06 14:02", "options": "rw,log=/dev/hd8",
+    }
+    assert entries[1].fields == {
+        "device": "server1:/export/data", "mount": "/mnt/nfs", "fstype": "nfs3", "time": "Nov 06 14:05",
+        "options": "bg,hard,  intr",
+    }
+
+
+def test_gen_mounts_from_stdout_unrecognized():
+    stdout = "garbage one\ngarbage two\ngarbage three\n"
+    assert mount_facts.get_mount_pattern(stdout) is None
+    assert list(mount_facts.gen_mounts_from_stdout(stdout)) == []
+    assert mount_facts.get_mount_pattern(LINUX_MOUNT_STDOUT) is not None
+    assert mount_facts.get_mount_pattern(BSD_MOUNT_STDOUT) is not None
+    assert mount_facts.get_mount_pattern(AIX_MOUNT_STDOUT) is not None
+
+
+def test_duplicate_sources_warn_once(monkeypatch):
+    patch_file_content(monkeypatch, {})
+    module = make_module(sources=["static", "static", "/etc/fstab"])
+    results = list(mount_facts.gen_mounts_by_source(module))
+    assert results == []
+    resolved = STATIC + STATIC + ["/etc/fstab"]
+    module.warn.assert_called_once_with(
+        f"mount_facts option 'sources' contains duplicate entries, repeat sources will be ignored: {resolved}"
+    )
+
+
+def test_symlinked_source_skipped(tmp_path):
+    real = tmp_path / "fstab"
+    real.write_text("/dev/sda1 / ext4 rw 0 0\n")
+    link = tmp_path / "fstab_link"
+    link.symlink_to(real)
+
+    module = make_module(sources=[str(real), str(link)])
+    results = list(mount_facts.gen_mounts_by_source(module))
+    assert [(r[0], r[1]) for r in results] == [(str(real), "/")]
+    module.warn.assert_not_called()
+
+    module = make_module(sources=[str(link), str(real)])
+    results = list(mount_facts.gen_mounts_by_source(module))
+    assert [(r[0], r[1]) for r in results] == [(str(link), "/")]
+    module.warn.assert_not_called()
+
+
+def test_symlinked_source_read_as_given(monkeypatch, tmp_path):
+    real = tmp_path / "fstab"
+    real.write_text("/dev/sda1 / ext4 rw 0 0\n")
+    link = tmp_path / "fstab_link"
+    link.symlink_to(real)
+
+    original = mount_facts.get_file_content
+    calls = []
+
+    def wrapper(path, *args, **kwargs):
+        calls.append(path)
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(mount_facts, "get_file_content", wrapper)
+    module = make_module(sources=[str(link)])
+    results = list(mount_facts.gen_mounts_by_source(module))
+    assert calls == [str(link)]
+    assert len(results) == 1
+    source, mount_point, line, fields = results[0]
+    assert source == str(link)
+    assert mount_point == "/"
+    assert fields["device"] == "/dev/sda1"
+
+
+def test_all_dynamic_before_static(monkeypatch):
+    patch_file_content(monkeypatch, {
+        "/etc/fstab": "/dev/sdb1 /data xfs defaults 0 0",
+        "/etc/mtab": "/dev/sda1 / ext4 rw,relatime 0 0",
+    })
+    run_mount_bin = Mock(return_value=LINUX_MOUNT_STDOUT)
+    monkeypatch.setattr(mount_facts, "run_mount_bin", run_mount_bin)
+    module = make_module(sources=["all"])
+    results = list(mount_facts.gen_mounts_by_source(module))
+    assert [(r[0], r[1]) for r in results] == [("/etc/mtab", "/"), ("/etc/fstab", "/data")]
+    run_mount_bin.assert_not_called()
+
+
+def test_dynamic_fallback_to_mount_binary(monkeypatch):
+    patch_file_content(monkeypatch, {})
+    run_mount_bin = Mock(return_value=LINUX_MOUNT_STDOUT)
+    monkeypatch.setattr(mount_facts, "run_mount_bin", run_mount_bin)
+    module = make_module(sources=["dynamic"])
+    results = list(mount_facts.gen_mounts_by_source(module))
+    run_mount_bin.assert_called_once()
+    assert run_mount_bin.call_args.args[1] == "mount"
+    assert [(r[0], r[1]) for r in results] == [("mount", "/sys"), ("mount", "/")]
+
+
+def test_fallback_after_file_entries(monkeypatch):
+    patch_file_content(monkeypatch, {"/etc/fstab": "/dev/sdb1 /data xfs defaults 0 0"})
+    run_mount_bin = Mock(return_value=LINUX_MOUNT_STDOUT)
+    monkeypatch.setattr(mount_facts, "run_mount_bin", run_mount_bin)
+    module = make_module(sources=["all"])
+    results = list(mount_facts.gen_mounts_by_source(module))
+    assert [(r[0], r[1]) for r in results] == [("/etc/fstab", "/data"), ("mount", "/sys"), ("mount", "/")]
+
+
+def test_no_fallback_without_mount_binary(monkeypatch):
+    patch_file_content(monkeypatch, {})
+    run_mount_bin = Mock(return_value=LINUX_MOUNT_STDOUT)
+    monkeypatch.setattr(mount_facts, "run_mount_bin", run_mount_bin)
+    module = make_module(sources=["dynamic"], mount_binary=None)
+    assert list(mount_facts.gen_mounts_by_source(module)) == []
+    run_mount_bin.assert_not_called()
+
+
+def test_literal_mount_runs_without_mount_binary(monkeypatch):
+    patch_file_content(monkeypatch, {})
+    run_mount_bin = Mock(return_value=LINUX_MOUNT_STDOUT)
+    monkeypatch.setattr(mount_facts, "run_mount_bin", run_mount_bin)
+    module = make_module(sources=["mount"], mount_binary=None)
+    results = list(mount_facts.gen_mounts_by_source(module))
+    run_mount_bin.assert_called_once()
+    assert [(r[0], r[1]) for r in results] == [("mount", "/sys"), ("mount", "/")]
+
+
+def test_literal_mount_uses_configured_binary(monkeypatch):
+    patch_file_content(monkeypatch, {})
+    run_mount_bin = Mock(return_value=BSD_MOUNT_STDOUT)
+    monkeypatch.setattr(mount_facts, "run_mount_bin", run_mount_bin)
+    module = make_module(sources=["mount"], mount_binary="/sbin/mount")
+    results = list(mount_facts.gen_mounts_by_source(module))
+    run_mount_bin.assert_called_once()
+    assert run_mount_bin.call_args.args[1] == "/sbin/mount"
+    assert all(r[0] == "mount" for r in results)
+    assert [r[1] for r in results] == ["/", "/dev", "/proc"]
+
+
+def test_run_mount_bin(monkeypatch):
+    calls = []
+    patch_check_output(monkeypatch, {"mount": LINUX_MOUNT_STDOUT}, calls)
+    module = make_module(timeout=3.0)
+    module.get_bin_path = Mock(return_value="/bin/mount")
+    output = mount_facts.run_mount_bin(module, "mount")
+    assert isinstance(output, str)
+    assert output == LINUX_MOUNT_STDOUT
+    assert module.get_bin_path.call_args.args[0] == "mount"
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+    assert cmd == "/bin/mount"
+    assert kwargs.get("timeout") == 3.0
+
+
+def test_run_mount_bin_not_found():
+    module = make_module()
+    module.get_bin_path = Mock(return_value=None)
+    with pytest.raises(FailJson) as excinfo:
+        mount_facts.run_mount_bin(module, "mount")
+    assert fail_msg(excinfo).startswith('Failed to find required executable "mount" in paths:')
+
+
+def test_run_mount_bin_non_zero(monkeypatch):
+    calls = []
+    patch_check_output(monkeypatch, {"mount": subprocess.CalledProcessError(1, "/bin/mount")}, calls)
+    module = make_module()
+    module.get_bin_path = Mock(return_value="/bin/mount")
+    with pytest.raises(FailJson) as excinfo:
+        mount_facts.run_mount_bin(module, "mount")
+    assert "Failed to execute /bin/mount: Command '/bin/mount' returned non-zero exit status 1" in fail_msg(excinfo)
+
+
+def _patch_timing_out_check_output(monkeypatch, calls):
+    def fake(cmd, *args, **kwargs):
+        calls.append((cmd, kwargs))
+        raise subprocess.TimeoutExpired(cmd, kwargs.get("timeout"))
+
+    monkeypatch.setattr(mount_facts.subprocess, "check_output", fake)
+
+
+def test_run_mount_bin_timeout_error(monkeypatch):
+    calls = []
+    _patch_timing_out_check_output(monkeypatch, calls)
+    module = make_module(timeout=0.0)
+    module.get_bin_path = Mock(return_value="/bin/mount")
+    with pytest.raises(FailJson) as excinfo:
+        mount_facts.run_mount_bin(module, "mount")
+    assert fail_msg(excinfo) == "Command '/bin/mount' timed out after 0.0 seconds"
+    assert calls[0][1].get("timeout") == 0.0
+
+
+def test_run_mount_bin_timeout_warn(monkeypatch):
+    calls = []
+    _patch_timing_out_check_output(monkeypatch, calls)
+    module = make_module(timeout=0.0, on_timeout="warn")
+    module.get_bin_path = Mock(return_value="/bin/mount")
+    output = mount_facts.run_mount_bin(module, "mount")
+    assert not output
+    module.warn.assert_called_once_with("Command '/bin/mount' timed out after 0.0 seconds")
+    module.fail_json.assert_not_called()
+
+
+def test_run_mount_bin_timeout_ignore(monkeypatch):
+    calls = []
+    _patch_timing_out_check_output(monkeypatch, calls)
+    module = make_module(timeout=0.0, on_timeout="ignore")
+    module.get_bin_path = Mock(return_value="/bin/mount")
+    output = mount_facts.run_mount_bin(module, "mount")
+    assert not output
+    module.warn.assert_not_called()
+    module.fail_json.assert_not_called()
+
+
+def test_handle_timeout():
+    def times_out():
+        raise subprocess.TimeoutExpired("cmd", 1)
+
+    module = make_module(on_timeout="warn")
+    assert mount_facts.handle_timeout(module, default="x")(times_out)() == "x"
+    module.warn.assert_called_once_with("Command 'cmd' timed out after 1 seconds")
+
+    module = make_module(on_timeout="ignore")
+    assert mount_facts.handle_timeout(module, default="y")(times_out)() == "y"
+    module.warn.assert_not_called()
+
+    module = make_module(on_timeout="error")
+    with pytest.raises(FailJson) as excinfo:
+        mount_facts.handle_timeout(module, default="z")(times_out)()
+    assert fail_msg(excinfo) == "Command 'cmd' timed out after 1 seconds"
+
+    module = make_module()
+    assert mount_facts.handle_timeout(module, default=None)(lambda: 42)() == 42
+
+
+def test_list_uuids_linux(fake_by_uuid):
+    fake_by_uuid["uuid-a"] = "/dev/sda1"
+    assert mount_facts.list_uuids_linux() == ["uuid-a"]
+    assert hasattr(mount_facts.list_uuids_linux, "cache_clear")
+    assert hasattr(mount_facts.run_lsblk, "cache_clear")
+
+
+def test_partition_uuid_by_uuid(monkeypatch, fake_by_uuid):
+    calls = []
+    patch_check_output(monkeypatch, {}, calls)
+    fake_by_uuid["uuid-a"] = "/dev/sda1"
+    fake_by_uuid["uuid-b"] = "/dev/sdb1"
+    module = make_module()
+    assert mount_facts.get_partition_uuid(module, "/dev/sdb1") == "uuid-b"
+    assert mount_facts.get_partition_uuid(module, "/dev/sda1") == "uuid-a"
+    # the device name must match the symlink target exactly as given
+    assert mount_facts.get_partition_uuid(module, "sda1") is None
+    assert calls == []
+
+
+def test_partition_uuid_by_uuid_before_lsblk(monkeypatch, fake_by_uuid):
+    calls = []
+    patch_check_output(monkeypatch, {"lsblk": "/dev/sda1   uuid-lsblk\n"}, calls)
+    fake_by_uuid["uuid-byuuid"] = "/dev/sda1"
+    module = make_module()
+    module.get_bin_path = Mock(side_effect=lambda name, *a, **kw: {"lsblk": "/usr/bin/lsblk"}.get(name))
+    assert mount_facts.get_partition_uuid(module, "/dev/sda1") == "uuid-byuuid"
+
+
+def test_partition_uuid_lsblk_then_udevadm(monkeypatch, fake_by_uuid):
+    calls = []
+    outputs = {
+        "lsblk": "/dev/sda\n/dev/sda1   uuid-lsblk-1\n/dev/sdb1   uuid-lsblk-2\n",
+        "udevadm": "DEVNAME=/dev/sda\nID_FS_TYPE=ext4\nID_FS_UUID=uuid-udev\nID_FS_USAGE=filesystem\n",
+    }
+    patch_check_output(monkeypatch, outputs, calls)
+    module = make_module(timeout=7.5)
+    bins = {"lsblk": "/usr/bin/lsblk", "udevadm": "/usr/bin/udevadm"}
+    module.get_bin_path = Mock(side_effect=lambda name, *a, **kw: bins.get(name))
+
+    assert mount_facts.get_partition_uuid(module, "/dev/sdb1") == "uuid-lsblk-2"
+    assert os.path.basename(calls[0][0][0]) == "lsblk"
+
+    assert mount_facts.get_partition_uuid(module, "/dev/sda") == "uuid-udev"
+    assert os.path.basename(calls[-1][0][0]) == "udevadm"
+    assert "/dev/sda" in calls[-1][0]
+
+    assert calls
+    assert all(kwargs.get("timeout") == 7.5 for cmd, kwargs in calls)
+
+
+def test_partition_uuid_skips_missing_lsblk(monkeypatch, fake_by_uuid):
+    calls = []
+    outputs = {"udevadm": "ID_FS_TYPE=ext4\nID_FS_UUID=57b1a3e7-9019-4747-9809-7ec52bba9179\n"}
+    patch_check_output(monkeypatch, outputs, calls)
+    module = make_module()
+    module.get_bin_path = Mock(side_effect=lambda name, *a, **kw: {"udevadm": "/usr/bin/udevadm"}.get(name))
+    assert mount_facts.get_partition_uuid(module, "/dev/sdc1") == "57b1a3e7-9019-4747-9809-7ec52bba9179"
+    assert all(os.path.basename(cmd[0]) != "lsblk" for cmd, kwargs in calls)
+
+
+def test_partition_uuid_no_binaries(monkeypatch, fake_by_uuid):
+    calls = []
+    patch_check_output(monkeypatch, {}, calls)
+    module = make_module()
+    assert mount_facts.get_partition_uuid(module, "/dev/sda1") is None
+    assert calls == []
+
+
+def test_get_device_by_uuid_no_binary():
+    module = make_module()
+    assert mount_facts.get_device_by_uuid(module, "1234") is None
+
+
+def _patch_gathering(monkeypatch, sizes=None, uuids=None):
+    size_calls = []
+    sizes = sizes or {}
+    uuids = uuids or {}
+
+    def fake_size(mount_point):
+        size_calls.append(mount_point)
+        return dict(sizes.get(mount_point, {}))
+
+    monkeypatch.setattr(mount_facts, "get_mount_size", fake_size)
+    monkeypatch.setattr(mount_facts, "get_partition_uuid", lambda module, partname: uuids.get(partname))
+    return size_calls
+
+
+def test_get_mount_facts(monkeypatch, tmp_path):
+    fstab = tmp_path / "fstab"
+    fstab.write_text(FSTAB)
+    _patch_gathering(
+        monkeypatch,
+        sizes={"/": {"size_total": 1000, "block_size": 4096}},
+        uuids={"/dev/sda1": "1234"},
+    )
+    module = make_module(sources=[str(fstab)])
+    mounts = mount_facts.get_mount_facts(module)
+    assert mounts == [
+        {
+            "device": "/dev/sda1", "mount": "/", "fstype": "ext4", "options": "rw,relatime", "dump": 0, "passno": 1,
+            "size_total": 1000, "block_size": 4096,
+            "ansible_context": {"source": str(fstab), "source_data": "/dev/sda1 / ext4 rw,relatime 0 1"},
+            "uuid": "1234",
+        },
+        {
+            "device": "tmpfs", "mount": "/tmp", "fstype": "tmpfs", "options": "defaults", "dump": 0, "passno": 0,
+            "ansible_context": {"source": str(fstab), "source_data": "tmpfs /tmp tmpfs defaults 0 0"},
+            "uuid": None,
+        },
+        {
+            "device": "/dev/sdb1", "mount": "/data", "fstype": "xfs", "options": "defaults",
+            "ansible_context": {"source": str(fstab), "source_data": "/dev/sdb1   /data   xfs   defaults"},
+            "uuid": None,
+        },
+    ]
+
+
+@pytest.mark.parametrize("devices, fstypes, expected", [
+    (["/dev/sd*"], ["ext4", "xfs"], ["/", "/data"]),
+    (["/dev/*"], ["xfs"], ["/data"]),
+    (None, ["tmpfs"], ["/tmp"]),
+    (["tmpfs", "/dev/sda1"], None, ["/", "/tmp"]),
+    (["nothing"], None, []),
+])
+def test_get_mount_facts_filters(monkeypatch, tmp_path, devices, fstypes, expected):
+    fstab = tmp_path / "fstab"
+    fstab.write_text(FSTAB)
+    size_calls = _patch_gathering(monkeypatch)
+    module = make_module(sources=[str(fstab)], devices=devices, fstypes=fstypes)
+    mounts = mount_facts.get_mount_facts(module)
+    assert [m["mount"] for m in mounts] == expected
+    assert size_calls == expected
+
+
+@pytest.mark.parametrize("on_timeout", ["error", "warn", "ignore"])
+def test_get_mount_facts_size_timeout(monkeypatch, tmp_path, on_timeout):
+    fstab = tmp_path / "fstab"
+    fstab.write_text("/dev/sda1 / ext4 rw 0 0\n")
+    event = threading.Event()
+
+    def slow(mount_point):
+        event.wait(5)
+        return {"size_total": 1}
+
+    monkeypatch.setattr(mount_facts, "get_mount_size", slow)
+    monkeypatch.setattr(mount_facts, "get_partition_uuid", lambda module, partname: None)
+    module = make_module(sources=[str(fstab)], timeout=0.1, on_timeout=on_timeout)
+    try:
+        if on_timeout == "error":
+            with pytest.raises(FailJson) as excinfo:
+                mount_facts.get_mount_facts(module)
+            assert fail_msg(excinfo) == "Timer expired after 0.1 seconds"
+        else:
+            mounts = mount_facts.get_mount_facts(module)
+            assert len(mounts) == 1
+            assert mounts[0]["mount"] == "/"
+            assert "size_total" not in mounts[0]
+            module.fail_json.assert_not_called()
+            if on_timeout == "warn":
+                module.warn.assert_called_once_with("Timer expired after 0.1 seconds")
+            else:
+                module.warn.assert_not_called()
+    finally:
+        event.set()
+
+
+def _mount(mount_point, device, source):
+    return {
+        "device": device,
+        "mount": mount_point,
+        "fstype": "ext4",
+        "ansible_context": {"source": source, "source_data": f"{device} {mount_point} ext4 rw 0 0"},
+        "uuid": None,
+    }
+
+
+def test_handle_deduplication_different_sources():
+    first = _mount("/", "/dev/sda1", "/proc/mounts")
+    second = _mount("/", "/dev/sdb1", "/etc/fstab")
+    module = make_module()
+    mount_points, aggregate = mount_facts.handle_deduplication(module, [first, second])
+    assert mount_points == {"/": first}
+    assert aggregate == []
+    module.warn.assert_not_called()
+
+
+def test_handle_deduplication_same_source_warns():
+    first = _mount("/", "/dev/sda1", "/etc/fstab")
+    second = _mount("/", "/dev/sdb1", "/etc/fstab")
+    other = _mount("/home", "/dev/sdc1", "/proc/mounts")
+    module = make_module()
+    mount_points, aggregate = mount_facts.handle_deduplication(module, [first, second, other])
+    assert mount_points == {"/": first, "/home": other}
+    assert aggregate == []
+    module.warn.assert_called_once()
+    message = module.warn.call_args.args[0]
+    assert "repeat" in message
+    assert "/etc/fstab" in message
+
+
+@pytest.mark.parametrize("include", [True, False])
+def test_handle_deduplication_explicit(include):
+    first = _mount("/", "/dev/sda1", "/etc/fstab")
+    second = _mount("/", "/dev/sdb1", "/etc/fstab")
+    module = make_module(include_aggregate_mounts=include)
+    mount_points, aggregate = mount_facts.handle_deduplication(module, [first, second])
+    assert mount_points == {"/": first}
+    if include:
+        assert aggregate == [first, second]
+    else:
+        assert aggregate == []
+    module.warn.assert_not_called()
+
+
+def _patch_ansible_module(monkeypatch, module):
+    created = []
+
+    def factory(*args, **kwargs):
+        created.append(kwargs)
+        return module
+
+    monkeypatch.setattr(mount_facts, "AnsibleModule", factory)
+    return created
+
+
+def test_main_no_mounts(monkeypatch, tmp_path):
+    empty = tmp_path / "empty"
+    empty.write_text("")
+    module = make_module(sources=[str(empty)], mount_binary=None)
+    _patch_ansible_module(monkeypatch, module)
+    mount_facts.main()
+    module.exit_json.assert_called_once_with(ansible_facts={"mount_points": {}, "aggregate_mounts": []})
+    module.fail_json.assert_not_called()
+
+
+def test_main_with_mounts(monkeypatch, tmp_path):
+    fstab = tmp_path / "fstab"
+    fstab.write_text("/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 / xfs rw 0 0\n/dev/sdc1 /home ext4 rw 0 0\n")
+    _patch_gathering(monkeypatch)
+    module = make_module(sources=[str(fstab)], mount_binary=None)
+    _patch_ansible_module(monkeypatch, module)
+    mount_facts.main()
+    module.exit_json.assert_called_once()
+    assert module.exit_json.call_args.args == ()
+    assert set(module.exit_json.call_args.kwargs) == {"ansible_facts"}
+    facts = module.exit_json.call_args.kwargs["ansible_facts"]
+    assert set(facts) == {"mount_points", "aggregate_mounts"}
+    assert set(facts["mount_points"]) == {"/", "/home"}
+    assert facts["mount_points"]["/"]["device"] == "/dev/sda1"
+    assert facts["aggregate_mounts"] == []
+    module.warn.assert_called_once()
+    assert str(fstab) in module.warn.call_args.args[0]
+
+
+def test_main_with_aggregate_mounts(monkeypatch, tmp_path):
+    fstab = tmp_path / "fstab"
+    fstab.write_text("/dev/sda1 / ext4 rw 0 0\n/dev/sdb1 / xfs rw 0 0\n")
+    _patch_gathering(monkeypatch)
+    module = make_module(sources=[str(fstab)], mount_binary=None, include_aggregate_mounts=True)
+    _patch_ansible_module(monkeypatch, module)
+    mount_facts.main()
+    facts = module.exit_json.call_args.kwargs["ansible_facts"]
+    assert facts["mount_points"]["/"]["device"] == "/dev/sda1"
+    assert [m["device"] for m in facts["aggregate_mounts"]] == ["/dev/sda1", "/dev/sdb1"]
+    module.warn.assert_not_called()
+
+
+@pytest.mark.parametrize("timeout", [0.0, -1.0])
+def test_main_invalid_timeout(monkeypatch, timeout):
+    module = make_module(timeout=timeout)
+    _patch_ansible_module(monkeypatch, module)
+    with pytest.raises(FailJson) as excinfo:
+        mount_facts.main()
+    assert fail_msg(excinfo) == "argument 'timeout' must be a positive number or null"
+    module.exit_json.assert_not_called()
+
+
+def test_main_invalid_mount_binary(monkeypatch):
+    module = make_module(mount_binary=1)
+    _patch_ansible_module(monkeypatch, module)
+    with pytest.raises(FailJson) as excinfo:
+        mount_facts.main()
+    assert fail_msg(excinfo) == "argument 'mount_binary' must be a string or null, not 1"
+    module.exit_json.assert_not_called()
+>>>>>>> REPLACE

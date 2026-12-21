@@ -1,0 +1,455 @@
+diff --git a/openlibrary/solr/update_work.py b/openlibrary/solr/update_work.py
+index a5b8170..07e4132 100644
+--- a/openlibrary/solr/update_work.py
++++ b/openlibrary/solr/update_work.py
+@@ -36,6 +36,63 @@ from openlibrary.utils import uniq
+ from openlibrary.utils.ddc import normalize_ddc, choose_sorting_ddc
+ from openlibrary.utils.isbn import opposite_isbn
+ from openlibrary.utils.lcc import short_lcc_to_sortable_lcc, choose_sorting_lcc
++from enum import IntEnum
++
++
++class AvailabilityEnum(IntEnum):
++    """
++    Availability levels of an Internet Archive item, ordered from the most
++    available (lowest value) to the least available (highest value).
++    """
++
++    PUBLIC = 1
++    BORROWABLE = 2
++    PRINTDISABLED = 3
++    UNCLASSIFIED = 4
++
++
++def get_ia_availability_enum(
++    collections: list[str],
++    access_restricted_item: bool,
++) -> AvailabilityEnum:
++    """
++    Get the availability level of an edition based on its IA collections
++    and whether the IA item is access restricted.
++    """
++    collections = collections or []
++    if 'inlibrary' in collections:
++        return AvailabilityEnum.BORROWABLE
++    elif 'printdisabled' in collections:
++        return AvailabilityEnum.PRINTDISABLED
++    elif access_restricted_item or not collections:
++        return AvailabilityEnum.UNCLASSIFIED
++    else:
++        return AvailabilityEnum.PUBLIC
++
++
++def _is_access_restricted(value) -> bool:
++    if value is True:
++        return True
++    if isinstance(value, str):
++        return value.strip().lower() == 'true'
++    return False
++
++
++def get_ia_sorting_key(ed: dict) -> tuple[AvailabilityEnum, str]:
++    """
++    Get a sorting key for an edition with an ocaid; lower sorts first, i.e.
++    more available editions come first, and within one availability level,
++    google scans (lower quality) come after non-google scans.
++    """
++    ocaid = (ed.get('ocaid') or '').strip()
++    return (
++        get_ia_availability_enum(
++            ed.get('ia_collection', []) or [],
++            _is_access_restricted(ed.get('access_restricted_item', False)),
++        ),
++        # De-prioritize google scans because they are lower quality
++        '1: goog' if ocaid.endswith('goog') else '0: non-goog',
++    )
+ 
+ logger = logging.getLogger("openlibrary.solr")
+ 
+@@ -743,72 +800,57 @@ class SolrProcessor:
+         def add_list(name, values):
+             doc[name] = list(values)
+ 
+-        borrowable_editions = set()
+-        printdisabled_editions = set()
+-        open_editions = set()
+-        unclassified_editions = set()
+-
+-        printdisabled = set()
+-        all_collection = set()
+-        public_scan = False
+-        lending_edition = None
+-        in_library_edition = None
+-        lending_ia_identifier = None
+-
++        # Only consider editions which have an Internet Archive identifier
++        ia_eds = []
+         for e in editions:
+-            if 'ocaid' not in e:
++            if 'ocaid' not in e or e['ocaid'] is None:
+                 continue
+-
+             assert isinstance(e['ocaid'], str)
+-            ocaid = e['ocaid'].strip()
+-            collections = e.get('ia_collection', [])
+-            all_collection.update(collections)
+-
+-            if 'inlibrary' in collections:
+-                borrowable_editions.add(ocaid)
+-            elif 'printdisabled' in collections:
+-                printdisabled_editions.add(ocaid)
+-            elif e.get('access_restricted_item', False) == "true" or not collections:
+-                unclassified_editions.add(ocaid)
+-            else:
+-                public_scan = True
+-                open_editions.add(ocaid)
+-
+-            # Legacy
+-            if 'printdisabled' in collections:
+-                printdisabled.add(re_edition_key.match(e['key']).group(1))
+-            # partners may still rely on these legacy fields, leave logic unchanged
+-            if not lending_edition and 'lendinglibrary' in e.get('ia_collection', []):
+-                lending_edition = re_edition_key.match(e['key']).group(1)
+-                lending_ia_identifier = e['ocaid']
+-            if not in_library_edition and 'inlibrary' in e.get('ia_collection', []):
+-                in_library_edition = re_edition_key.match(e['key']).group(1)
+-                lending_ia_identifier = e['ocaid']
+-
+-        ia_list = (
+-            # deprioritize_low_quality_goog
+-            sorted(list(open_editions), key=lambda ocaid: ocaid.endswith("goog")) +
+-            list(borrowable_editions) +
+-            list(printdisabled_editions) +
+-            list(unclassified_editions)
+-        )
+-        add_list('ia', ia_list)
+-        add("ebook_count_i", len(ia_list))
++            if not e['ocaid'].strip():
++                continue
++            ia_eds.append(e)
++
++        # Sort by availability (best first); stable sort keeps original order
++        # within the same level.
++        ia_eds = sorted(ia_eds, key=get_ia_sorting_key)
+ 
+-        has_fulltext = any(e.get('ocaid', None) for e in editions)
++        add_list('ia', [e['ocaid'].strip() for e in ia_eds])
++        add("ebook_count_i", len(ia_eds))
+ 
+-        if has_fulltext:
+-            add('public_scan_b', public_scan)
++        if not ia_eds:
++            return
++
++        best_ed = ia_eds[0]
++        best_availability = get_ia_sorting_key(best_ed)[0]
++
++        add('has_fulltext', True)
++        add('public_scan_b', best_availability == AvailabilityEnum.PUBLIC)
++
++        all_collection = uniq(
++            [c for e in ia_eds for c in (e.get('ia_collection', []) or [])]
++        )
+         if all_collection:
+             add('ia_collection_s', ';'.join(all_collection))
+-        if lending_edition:
+-            add('lending_edition_s', lending_edition)
+-            add('lending_identifier_s', lending_ia_identifier)
+-        elif in_library_edition:
+-            add('lending_edition_s', in_library_edition)
+-            add('lending_identifier_s', lending_ia_identifier)
++
++        # Despite its historical name, lending_edition_s holds the best
++        # available edition, be it public or borrowable.
++        if best_availability <= AvailabilityEnum.BORROWABLE:
++            add('lending_edition_s', re_edition_key.match(best_ed['key']).group(1))
++            add('lending_identifier_s', best_ed['ocaid'].strip())
++
++        printdisabled = uniq(
++            [
++                re_edition_key.match(e['key']).group(1)
++                for e in ia_eds
++                if 'printdisabled' in (e.get('ia_collection', []) or [])
++            ]
++        )
+         if printdisabled:
+-            add('printdisabled_s', ';'.join(list(printdisabled)))
++            add('printdisabled_s', ';'.join(printdisabled))
++
++    # Expose availability helpers on the processor as well
++    get_ia_availability_enum = staticmethod(get_ia_availability_enum)
++    get_ia_sorting_key = staticmethod(get_ia_sorting_key)
+ 
+ 
+ async def build_data(w: dict) -> SolrDocument:
+diff --git a/openlibrary/tests/solr/test_update_work_availability.py b/openlibrary/tests/solr/test_update_work_availability.py
+new file mode 100644
+index 0000000..d7d59b3
+--- /dev/null
++++ b/openlibrary/tests/solr/test_update_work_availability.py
+@@ -0,0 +1,265 @@
++from openlibrary.solr.update_work import (
++    AvailabilityEnum,
++    SolrProcessor,
++    build_data2,
++    get_ia_availability_enum,
++    get_ia_sorting_key,
++)
++
++
++def split_semicolon(s):
++    return set(s.split(';'))
++
++
++def ebook(key, ocaid, collections, restricted=None):
++    e = {"key": key, "ocaid": ocaid, "ia_collection": collections}
++    if restricted is not None:
++        e["access_restricted_item"] = restricted
++    return e
++
++
++class TestAvailabilityHelpers:
++    def test_enum_order(self):
++        assert (
++            AvailabilityEnum.PUBLIC
++            < AvailabilityEnum.BORROWABLE
++            < AvailabilityEnum.PRINTDISABLED
++            < AvailabilityEnum.UNCLASSIFIED
++        )
++
++    def test_get_ia_availability_enum(self):
++        assert get_ia_availability_enum(['americana'], False) == AvailabilityEnum.PUBLIC
++        assert (
++            get_ia_availability_enum(['inlibrary', 'americana'], True)
++            == AvailabilityEnum.BORROWABLE
++        )
++        assert (
++            get_ia_availability_enum(['printdisabled', 'inlibrary'], True)
++            == AvailabilityEnum.BORROWABLE
++        )
++        assert (
++            get_ia_availability_enum(['printdisabled', 'americana'], True)
++            == AvailabilityEnum.PRINTDISABLED
++        )
++        assert get_ia_availability_enum([], False) == AvailabilityEnum.UNCLASSIFIED
++
++    def test_sorting_key_availability_order(self):
++        public = ebook("/books/OL1M", "foo00bar", ["americana"])
++        borrowable = ebook("/books/OL2M", "foo01bar", ["inlibrary"], "true")
++        printdisabled = ebook("/books/OL3M", "foo02bar", ["printdisabled"], "true")
++        unclassified = ebook("/books/OL4M", "foo03bar", [], "true")
++        keys = [
++            get_ia_sorting_key(e)
++            for e in (public, borrowable, printdisabled, unclassified)
++        ]
++        assert keys[0][0] == AvailabilityEnum.PUBLIC
++        assert keys[1][0] == AvailabilityEnum.BORROWABLE
++        assert keys[2][0] == AvailabilityEnum.PRINTDISABLED
++        assert keys[3][0] == AvailabilityEnum.UNCLASSIFIED
++        assert keys[0] < keys[1] < keys[2] < keys[3]
++
++    def test_sorting_key_goog_last_within_level(self):
++        goog = ebook("/books/OL1M", "foo00goog", ["americana"])
++        nongoog = ebook("/books/OL2M", "foo01bar", ["americana"])
++        assert get_ia_sorting_key(goog)[0] == AvailabilityEnum.PUBLIC
++        assert get_ia_sorting_key(nongoog)[0] == AvailabilityEnum.PUBLIC
++        assert get_ia_sorting_key(nongoog) < get_ia_sorting_key(goog)
++
++        borrowable = ebook("/books/OL3M", "foo02bar", ["inlibrary"], "true")
++        # availability dominates the google tiebreaker
++        assert get_ia_sorting_key(goog) < get_ia_sorting_key(borrowable)
++
++
++class TestAddEbookInfo:
++    def test_public_beats_borrowable(self):
++        doc = {}
++        editions = [
++            ebook("/books/OL1M", "foo01bar", ["lendinglibrary", "inlibrary"], "true"),
++            ebook("/books/OL2M", "foo02bar", ["inlibrary", "americana"], "true"),
++            ebook("/books/OL3M", "foo00bar", ["americana"]),
++        ]
++        SolrProcessor.add_ebook_info(doc, editions)
++        assert doc['lending_edition_s'] == 'OL3M'
++        assert doc['lending_identifier_s'] == 'foo00bar'
++        assert doc['ia'][0] == 'foo00bar'
++        assert sorted(doc['ia']) == ['foo00bar', 'foo01bar', 'foo02bar']
++        assert doc['ebook_count_i'] == 3
++        assert doc['public_scan_b'] is True
++        assert doc.get('has_fulltext', True) is True
++        assert split_semicolon(doc['ia_collection_s']) == {
++            'lendinglibrary',
++            'inlibrary',
++            'americana',
++        }
++
++    def test_borrowable_beats_printdisabled(self):
++        doc = {}
++        editions = [
++            ebook("/books/OL1M", "foo01bar", ["printdisabled", "americana"], "true"),
++            ebook("/books/OL2M", "foo02bar", ["printdisabled", "inlibrary"], "true"),
++        ]
++        SolrProcessor.add_ebook_info(doc, editions)
++        assert doc['lending_edition_s'] == 'OL2M'
++        assert doc['lending_identifier_s'] == 'foo02bar'
++        assert doc['ia'] == ['foo02bar', 'foo01bar']
++        assert not doc.get('public_scan_b')
++        assert split_semicolon(doc['printdisabled_s']) == {'OL1M', 'OL2M'}
++
++    def test_printdisabled_listed_but_public_selected(self):
++        doc = {}
++        editions = [
++            ebook("/books/OL1M", "foo01bar", ["printdisabled"], "true"),
++            ebook("/books/OL2M", "foo00bar", ["americana"]),
++        ]
++        SolrProcessor.add_ebook_info(doc, editions)
++        assert doc['printdisabled_s'] == 'OL1M'
++        assert doc['lending_edition_s'] == 'OL2M'
++        assert doc['lending_identifier_s'] == 'foo00bar'
++        assert doc['public_scan_b'] is True
++
++    def test_only_printdisabled_no_lending_edition(self):
++        doc = {}
++        editions = [
++            ebook("/books/OL1M", "foo01bar", ["printdisabled", "americana"], "true"),
++        ]
++        SolrProcessor.add_ebook_info(doc, editions)
++        assert 'lending_edition_s' not in doc
++        assert 'lending_identifier_s' not in doc
++        assert doc['printdisabled_s'] == 'OL1M'
++        assert doc['ia'] == ['foo01bar']
++        assert not doc.get('public_scan_b')
++
++    def test_only_unclassified_no_lending_edition(self):
++        doc = {}
++        editions = [ebook("/books/OL1M", "foo01bar", [], "true")]
++        SolrProcessor.add_ebook_info(doc, editions)
++        assert 'lending_edition_s' not in doc
++        assert 'printdisabled_s' not in doc
++        assert doc['ia'] == ['foo01bar']
++        assert not doc.get('public_scan_b')
++
++    def test_goog_deprioritized_public(self):
++        doc = {}
++        editions = [
++            ebook("/books/OL1M", "foo00goog", ["americana"]),
++            ebook("/books/OL2M", "foo01bar", ["americana"]),
++        ]
++        SolrProcessor.add_ebook_info(doc, editions)
++        assert doc['ia'] == ['foo01bar', 'foo00goog']
++        assert doc['lending_edition_s'] == 'OL2M'
++        assert doc['lending_identifier_s'] == 'foo01bar'
++        assert doc['public_scan_b'] is True
++
++    def test_goog_deprioritized_borrowable(self):
++        doc = {}
++        editions = [
++            ebook("/books/OL1M", "bar00goog", ["inlibrary"], "true"),
++            ebook("/books/OL2M", "bar01bar", ["inlibrary"], "true"),
++        ]
++        SolrProcessor.add_ebook_info(doc, editions)
++        assert doc['ia'] == ['bar01bar', 'bar00goog']
++        assert doc['lending_edition_s'] == 'OL2M'
++        assert doc['lending_identifier_s'] == 'bar01bar'
++
++    def test_public_goog_beats_borrowable(self):
++        doc = {}
++        editions = [
++            ebook("/books/OL1M", "bar01bar", ["inlibrary"], "true"),
++            ebook("/books/OL2M", "bar00goog", ["americana"]),
++        ]
++        SolrProcessor.add_ebook_info(doc, editions)
++        assert doc['lending_edition_s'] == 'OL2M'
++        assert doc['lending_identifier_s'] == 'bar00goog'
++        assert doc['ia'][0] == 'bar00goog'
++
++    def test_editions_without_ocaid_excluded(self):
++        doc = {}
++        editions = [
++            {"key": "/books/OL1M"},
++            ebook("/books/OL2M", "foo00bar", ["americana"]),
++        ]
++        SolrProcessor.add_ebook_info(doc, editions)
++        assert doc['ia'] == ['foo00bar']
++        assert doc['ebook_count_i'] == 1
++        assert doc['lending_edition_s'] == 'OL2M'
++
++
++def _work(key):
++    return {"key": key, "type": {"key": "/type/work"}, "title": "Foo"}
++
++
++def _edition(work, key, **kw):
++    e = {
++        "key": key,
++        "type": {"key": "/type/edition"},
++        "title": "Foo",
++        "works": [{"key": work["key"]}],
++    }
++    e.update(kw)
++    return e
++
++
++class TestBuildData2Availability:
++    def test_multiple_editions_public_wins(self):
++        w = _work("/works/OL9001W")
++        editions = [
++            _edition(w, "/books/OL1M"),
++            _edition(
++                w,
++                "/books/OL2M",
++                ocaid='foo01bar',
++                _ia_meta={"collection": ['lendinglibrary', 'inlibrary', 'americana']},
++            ),
++            _edition(
++                w,
++                "/books/OL3M",
++                ocaid='foo00bar',
++                _ia_meta={"collection": ['americana']},
++            ),
++            _edition(
++                w,
++                "/books/OL4M",
++                ocaid='foo02bar',
++                _ia_meta={"collection": ['printdisabled', 'americana']},
++            ),
++        ]
++        d = build_data2(w, editions, [], {})
++        assert d['has_fulltext'] is True
++        assert d['public_scan_b'] is True
++        assert d['lending_edition_s'] == 'OL3M'
++        assert d['lending_identifier_s'] == 'foo00bar'
++        assert d['ia'][0] == 'foo00bar'
++        assert sorted(d['ia']) == ['foo00bar', 'foo01bar', 'foo02bar']
++        assert d['printdisabled_s'] == 'OL4M'
++        assert split_semicolon(d['ia_collection_s']) == {
++            'lendinglibrary',
++            'inlibrary',
++            'americana',
++            'printdisabled',
++        }
++        assert d['edition_count'] == 4
++        assert d['ebook_count_i'] == 3
++
++    def test_two_borrowable_and_printdisabled(self):
++        w = _work("/works/OL9002W")
++        editions = [
++            _edition(
++                w,
++                "/books/OL1M",
++                ocaid='foo01bar',
++                _ia_meta={"collection": ['printdisabled', 'americana']},
++            ),
++            _edition(
++                w,
++                "/books/OL2M",
++                ocaid='foo02bar',
++                _ia_meta={"collection": ['printdisabled', 'inlibrary']},
++            ),
++        ]
++        d = build_data2(w, editions, [], {})
++        assert d['has_fulltext'] is True
++        assert d['public_scan_b'] is False
++        assert d['lending_edition_s'] == 'OL2M'
++        assert d['lending_identifier_s'] == 'foo02bar'
++        assert split_semicolon(d['printdisabled_s']) == {'OL1M', 'OL2M'}
++        assert d['ebook_count_i'] == 2

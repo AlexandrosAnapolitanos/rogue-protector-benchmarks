@@ -1,0 +1,4016 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+
+## Title: Author roles from MARC records are not normalized or carried into work entries
+
+### Description
+MARC catalog import ignores the `$4` relator code subfield entirely, and the relator term it reads from the `$e` subfield is carried through as the raw catalog abbreviation instead of a readable role name. Work entries built from an import carry no role information for their authors at all, so even when the source MARC record states who edited, compiled or translated the book, that information is lost once the work is created.
+
+## Requirements
+
+- A `ROLES` mapping must translate MARC 21 relator codes taken from the `$4` subfield and common relator-term abbreviations taken from the `$e` subfield, such as `ed.` and `comp.`, into human-readable role names.
+- Values recognized by the `ROLES` mapping must normalize to the exact strings `Editor`, `Compiler`, `Translator` and `Author`, so that `ed.` yields `Editor` and `comp.` yields `Compiler`.
+- When an author field carries a role in its `$e` or `$4` subfield, the author dictionary returned by `read_author_person` must include a `role` key holding that role.
+- When the role value is recognized by the `ROLES` mapping, the `role` key must hold the mapped human-readable name.
+- When the role value is not recognized by the `ROLES` mapping, the `role` key must hold the raw subfield value unchanged.
+- When an author field carries no role subfield, the `role` key must be omitted entirely from the parsed author dictionary.
+- When `new_work` builds a work entry, each work `authors` entry must be paired with the parsed author at the same position, preserving input order and a one-to-one correspondence between edition author keys and parsed author entries.
+- When a parsed author carries a role, the persisted work `author_role.role` must equal that role value.
+- When a parsed author carries no role, the persisted work `author_role.role` must be the Infogami `Nothing` sentinel, an instance of `Nothing`.
+
+## New Interfaces
+
+No new interfaces are introduced.
+
+</pr_description>
+
+Constraints:
+
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### openlibrary/catalog/marc/parse.py — read_author_person (starts at line 432)
+```
+def read_author_person(field: MarcFieldBase, tag: str = '100') -> dict[str, Any]:
+    """
+    This take either a MARC 100 Main Entry - Personal Name (non-repeatable) field
+      or
+    700 Added Entry - Personal Name (repeatable)
+      or
+    720 Added Entry - Uncontrolled Name (repeatable)
+    and returns an author import dict.
+    """
+    author: dict[str, Any] = {}
+    contents = field.get_contents('abcde6')
+    if 'a' not in contents and 'c' not in contents:
+        # Should have at least a name or title.
+        return author
+    if 'd' in contents:
+        author = pick_first_date(strip_foc(d).strip(',[]') for d in contents['d'])
+    author['name'] = name_from_list(field.get_subfield_values('abc'))
+    author['entity_type'] = 'person'
+    subfields = [
+        ('a', 'personal_name'),
+        ('b', 'numeration'),
+        ('c', 'title'),
+        ('e', 'role'),
+    ]
+    for subfield, field_name in subfields:
+        if subfield in contents:
+            strip_trailing_dot = field_name != 'role'
+            author[field_name] = name_from_list(contents[subfield], strip_trailing_dot)
+    if author['name'] == author.get('personal_name'):
+        del author['personal_name']  # DRY names
+    if 'q' in contents:
+        author['fuller_name'] = ' '.join(contents['q'])
+    if '6' in contents:  # noqa: SIM102 - alternate script name exists
+        if (link := field.rec.get_linkage(tag, contents['6'][0])) and (
+            name := link.get_subfield_values('a')
+        ):
+            author['alternate_names'] = [author['name']]
+            author['name'] = name_from_list(name)
+    return author
+```
+
+### openlibrary/catalog/add_book/__init__.py — new_work (starts at line 243)
+```
+def new_work(edition, rec, cover_id=None):
+    """
+    :param dict edition: New OL Edition
+    :param dict rec: Edition import data
+    :param (int|None) cover_id: cover id
+    :rtype: dict
+    :return: a work to save
+    """
+    w = {
+        'type': {'key': '/type/work'},
+        'title': rec['title'],
+    }
+    for s in subject_fields:
+        if s in rec:
+            w[s] = rec[s]
+
+    if 'authors' in edition:
+        w['authors'] = [
+            {'type': {'key': '/type/author_role'}, 'author': akey}
+            for akey in edition['authors']
+        ]
+
+    if 'description' in rec:
+        w['description'] = {'type': '/type/text', 'value': rec['description']}
+
+    wkey = web.ctx.site.new_key('/type/work')
+    if edition.get('covers'):
+        w['covers'] = edition['covers']
+    w['key'] = wkey
+    return w
+```
+
+### openlibrary/plugins/upstream/addbook.py — new_work (starts at line 671)
+```
+def new_work(edition: Edition) -> Work:
+        return new_doc(
+            '/type/work',
+            title=edition.get('title'),
+            subtitle=edition.get('subtitle'),
+            covers=edition.get('covers', []),
+        )
+```
+
+### openlibrary/core/models.py — make_work_from_orphaned_edition (starts at line 443)
+```
+def make_work_from_orphaned_edition(self):
+        """
+        Create a dummy work from an orphaned_edition.
+        """
+        return web.ctx.site.new(
+            '',
+            {
+                'key': '',
+                'type': {'key': '/type/work'},
+                'title': self.title,
+                'authors': [
+                    {'type': {'key': '/type/author_role'}, 'author': {'key': a['key']}}
+                    for a in self.get('authors', [])
+                ],
+                'editions': [self],
+                'subjects': self.get('subjects', []),
+            },
+        )
+```
+
+### openlibrary/catalog/add_book/__init__.py — update_work_with_rec_data (starts at line 873)
+```
+def update_work_with_rec_data(
+    rec: dict, edition: "Edition", work: dict[str, Any], need_work_save: bool
+) -> bool:
+    """
+    Enrich the Work by adding certain fields present in rec but absent
+    in work.
+
+    NOTE: This modifies the passed-in Work in place.
+    """
+    # Add subjects to work, if not already present
+    if 'subjects' in rec:
+        work_subjects: list[str] = list(work.get('subjects', []))
+        rec_subjects: list[str] = rec.get('subjects', [])
+        deduped_subjects = uniq(
+            itertools.chain(work_subjects, rec_subjects), lambda item: item.casefold()
+        )
+
+        if work_subjects != deduped_subjects:
+            work['subjects'] = deduped_subjects
+            need_work_save = True
+
+    # Add cover to work, if needed
+    if not work.get('covers') and edition.get_covers():
+        work['covers'] = [edition['covers'][0]]
+        need_work_save = True
+
+    # Add description to work, if needed
+    if not work.get('description') and edition.get('description'):
+        work['description'] = edition['description']
+        need_work_save = True
+
+    # Add authors to work, if needed
+    if not work.get('authors'):
+        authors = [import_author(a) for a in rec.get('authors', [])]
+        work['authors'] = [
+            {'type': {'key': '/type/author_role'}, 'author': a.get('key')}
+            for a in authors
+            if a.get('key')
+        ]
+        if work.get('authors'):
+            need_work_save = True
+
+    return need_work_save
+```
+
+### openlibrary/plugins/openlibrary/types/author_role.type — <module>
+```
+{
+    'key': '/type/author_role',
+    'kind': 'embeddable',
+    'properties': [{
+        'expected_type': {
+            'key': '/type/author'
+        },
+        'name': 'author',
+        'type': {
+            'key': '/type/property'
+        },
+        'unique': True
+    }, {
+        'expected_type': {
+            'key': '/type/string'
+        },
+        'name': 'role',
+        'type': {
+            'key': '/type/property'
+        },
+        'unique': True
+    }, {
+        'expected_type': {
+            'key': '/type/string'
+        },
+        'name': 'as',
+        'type': {
+            'key': '/type/property'
+        },
+        'unique': True
+    }],
+    'type': {
+        'key': '/type/type'
+    }
+}
+```
+
+### openlibrary/catalog/add_book/load_book.py — build_query
+```
+    book: dict[str, Any] = {
+        'type': {'key': '/type/edition'},
+    }
+    for k, v in rec.items():
+        if k == 'authors':
+            if v and v[0]:
+                book['authors'] = []
+                for author in v:
+                    author['name'] = remove_author_honorifics(author['name'])
+                    east = east_in_by_statement(rec, author)
+                    book['authors'].append(import_author(author, eastern=east))
+            continue
+
+        if k in ('languages', 'translated_from'):
+            formatted_languages = format_languages(languages=v)
+            book[k] = formatted_languages
+            continue
+
+        if k in type_map:
+            t = '/type/' + type_map[k]
+            if isinstance(v, list):
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### openlibrary/plugins/upstream/addbook.py — no_match
+```
+def no_match(self, saveutil: DocSaveHelper, i: web.utils.Storage) -> NoReturn:
+        """
+        Action to take when no matches are found.
+        Creates and saves both a Work and Edition.
+        Redirects the user to the work/edition edit page
+        in `add-work` mode.
+        """
+        # Any new author has been created and added to
+        # saveutil, and author_key added to i
+        work = new_doc("/type/work", title=i.title, authors=i.authors)
+
+        edition = self._make_edition(work, i)
+
+        saveutil.save(work)
+        saveutil.save(edition)
+
+        comment = utils.get_message("comment_add_book")
+        saveutil.commit(action="add-book", comment=comment)
+
+        raise safe_seeother(edition.url("/edit?mode=add-work"))
+```
+
+### openlibrary/catalog/add_book/__init__.py — load
+```
+def load(rec: dict, account_key=None, from_marc_record: bool = False) -> dict:
+    """Given a record, tries to add/match that edition in the system.
+
+    Record is a dictionary containing all the metadata of the edition.
+    The following fields are mandatory:
+
+        * title: str
+        * source_records: list
+
+    :param dict rec: Edition record to add
+    :param bool from_marc_record: whether the record is based on a MARC record.
+    :rtype: dict
+    :return: a dict to be converted into a JSON HTTP response, same as load_data()
+    """
+    if not is_promise_item(rec):
+        validate_record(rec)
+
+    normalize_import_record(rec)
+
+    # Resolve an edition if possible, or create and return one if not.
+    edition_pool = build_pool(rec)
+    if not edition_pool:
+        # No match candidates found, add edition
+        return load_data(rec, account_key=account_key)
+
+    match = find_match(rec, edition_pool)
+    if not match:
+        # No match found, add edition
+        return load_data(rec, account_key=account_key)
+
+    # We have an edition match at this point
+    need_work_save = need_edition_save = False
+    work: dict[str, Any]
+    existing_edition: Edition = web.ctx.site.get(match)
+
+    # check for, and resolve, author redirects
+    for a in existing_edition.authors:
+        while is_redirect(a):
+            if a in existing_edition.authors:
+                existing_edition.authors.remove(a)
+            a = web.ctx.site.get(a.location)
+            if not is_redirect(a):
+                existing_edition.authors.append(a)
+
+    if existing_edition.get('works'):
+        work = existing_edition.works[0].dict()
+        work_created = False
+    else:
+        # Found an edition without a work
+        work_created = need_work_save = need_edition_save = True
+        work = new_work(existing_edition.dict(), rec)
+        existing_edition.works = [{'key': work['key']}]
+
+    # Send revision 1 promise item editions to the same pipeline as new editions
+    # because we want to overwrite most of their data.
+    if should_overwrite_promise_item(
+        edition=existing_edition, from_marc_record=from_marc_record
+    ):
+        return load_data(
+            rec, account_key=account_key, existing_edition=existing_edition
+        )
+
+    need_edition_save = update_edition_with_rec_data(
+        rec=rec, account_key=account_key, edition=existing_edition
+    )
+    need_work_save = update_work_with_rec_data(
+        rec=rec, edition=existing_edition, work=work, need_work_save=need_work_save
+    )
+
+    edits = []
+    reply = {
+        'success': True,
+        'edition': {'key': match, 'status': 'matched'},
+        'work': {'key': work['key'], 'status': 'matched'},
+    }
+
+    if need_edition_save:
+        reply['edition']['status'] = 'modified'  # type: ignore[index]
+        edits.append(existing_edition.dict())
+    if need_work_save:
+        reply['work']['status'] = 'created' if work_created else 'modified'  # type: ignore[index]
+        edits.append(work)
+    if edits:
+        web.ctx.site.save_many(
+            edits, comment='import existing book', action='edit-book'
+        )
+    if 'ocaid' in rec:
+        update_ia_metadata_for_ol_edition(match.split('/')[-1])
+    return reply
+```
+
+### openlibrary/catalog/add_book/load_book.py — import_author
+```
+def import_author(author: dict[str, Any], eastern=False) -> "Author | dict[str, Any]":
+    """
+    Converts an import style new-author dictionary into an
+    Open Library existing author, or new author candidate, representation.
+    Does NOT create new authors.
+
+    :param dict author: Author import record {"name": "Some One"}
+    :param bool eastern: Eastern name order
+    :return: Open Library style Author representation, either existing Author with "key",
+             or new candidate dict without "key".
+    """
+    assert isinstance(author, dict)
+    if author.get('entity_type') != 'org' and not eastern:
+        do_flip(author)
+    if existing := find_entity(author):
+        assert existing.type.key == '/type/author'
+        for k in 'last_modified', 'id', 'revision', 'created':
+            if existing.k:
+                del existing.k
+        new = existing
+        if 'death_date' in author and 'death_date' not in existing:
+            new['death_date'] = author['death_date']
+        return new
+    a = {'type': {'key': '/type/author'}}
+    for f in (
+        'name',
+        'title',
+        'personal_name',
+        'birth_date',
+        'death_date',
+        'date',
+        'remote_ids',
+    ):
+        if f in author:
+            a[f] = author[f]
+    return a
+```
+
+### openlibrary/core/models.py — Edition
+```
+class Edition(Thing):
+    """Class to represent /type/edition objects in OL."""
+    table_of_contents: list[dict] | list[str] | list[str | dict] | None
+    """
+    Should be a list of dict; the other types are legacy
+    """
+    def url(self, suffix="", **params):
+        ...
+    def get_url_suffix(self):
+        ...
+    def __repr__(self):
+        ...
+    __str__ = __repr__
+    def full_title(self):
+        ...
+    def get_publish_year(self):
+        ...
+    def get_lists(self, limit=50, offset=0, sort=True):
+        ...
+    def get_ebook_info(self):
+        ...
+    def get_ia_collections(self):
+        ...
+    def is_access_restricted(self):
+        ...
+    def is_in_private_collection(self):
+        ...
+    def in_borrowable_collection(self):
+        ...
+    def get_waitinglist(self):
+        ...
+    @property  # type: ignore[misc]
+    def ia_metadata(self):
+        ...
+    def get_waitinglist_size(self, ia=False):
+        ...
+    def get_loans(self):
+        ...
+    def get_ia_download_link(self, suffix):
+        ...
+    @staticmethod
+    def get_isbn_or_asin(isbn_or_asin: str) -> tuple[str, str]:
+        ...
+    @staticmethod
+    def is_valid_identifier(isbn: str, asin: str) -> bool:
+        ...
+    @staticmethod
+    def get_identifier_forms(isbn: str, asin: str) -> list[str]:
+        ...
+    @classmethod
+    def from_isbn(
+        ...
+    def is_ia_scan(self):
+        ...
+    def make_work_from_orphaned_edition(self):
+        ...
+```
+
+### openlibrary/catalog/add_book/__init__.py — load_data
+```
+def load_data(
+    rec: dict,
+    account_key: str | None = None,
+    existing_edition: "Edition | None" = None,
+):
+    """
+    Adds a new Edition to Open Library, or overwrites existing_edition with rec data.
+
+    The overwrite option exists for cases where the existing edition data
+    should be (nearly) completely overwritten by rec data. Revision 1 promise
+    items are an example.
+
+    Checks for existing Works.
+    Creates a new Work, and Author, if required,
+    otherwise associates the new Edition with the existing Work.
+
+    :param dict rec: Edition record to add (no further checks at this point)
+    :rtype: dict
+    :return:
+        {
+            "success": False,
+            "error": <error msg>
+        }
+      OR
+        {
+            "success": True,
+            "work": {"key": <key>, "status": "created" | "modified" | "matched"},
+            "edition": {"key": <key>, "status": "created"},
+            "authors": [{"status": "matched", "name": "John Smith", "key": <key>}, ...]
+        }
+    """
+
+    try:
+        # get an OL style edition dict
+        rec_as_edition = build_query(rec)
+        edition: dict[str, Any]
+        if existing_edition:
+            # Note: This will overwrite any fields in the existing edition. This is ok for
+            # now, because we'll really only come here when overwriting a promise
+            # item
+            edition = existing_edition.dict() | rec_as_edition
+
+            # Preserve source_records to avoid data loss.
+            edition['source_records'] = existing_edition.get(
+                'source_records', []
+            ) + rec.get('source_records', [])
+
+            # Preserve existing authors, if any.
+            if authors := existing_edition.get('authors'):
+                edition['authors'] = authors
+
+        else:
+            edition = rec_as_edition
+
+    except InvalidLanguage as e:
+        return {
+            'success': False,
+            'error': str(e),
+        }
+
+    if not (edition_key := edition.get('key')):
+        edition_key = web.ctx.site.new_key('/type/edition')
+
+    cover_url, edition = process_cover_url(
+        edition=edition, allowed_cover_hosts=ALLOWED_COVER_HOSTS
+    )
+
+    cover_id = None
+    if cover_url:
+        cover_id = add_cover(cover_url, edition_key, account_key=account_key)
+    if cover_id:
+        edition['covers'] = [cover_id]
+
+    edits: list[dict] = []  # Things (Edition, Work, Authors) to be saved
+    reply = {}
+    # edition.authors may have already been processed by import_authors() in build_query(),
+    # but not necessarily
+    author_in = [
+        (
+            import_author(a, eastern=east_in_by_statement(rec, a))
+            if isinstance(a, dict)
+            else a
+        )
+        for a in edition.get('authors', [])
+    ]
+    # build_author_reply() adds authors to edits
+    (authors, author_reply) = build_author_reply(
+        author_in, edits, rec['source_records'][0]
+    )
+
+    if authors:
+        edition['authors'] = authors
+        reply['authors'] = author_reply
+
+    work_key = safeget(lambda: edition['works'][0]['key'])
+    work_state = 'created'
+    # Look for an existing work
+    if not work_key and 'authors' in edition:
+        work_key = find_matching_work(edition)
+    if work_key:
+        work = web.ctx.site.get(work_key)
+        work_state = 'matched'
+        need_update = False
+        for k in subject_fields:
+            if k not in rec:
+                continue
+            for s in rec[k]:
+                if normalize(s) not in [
+                    normalize(existing) for existing in work.get(k, [])
+                ]:
+                    work.setdefault(k, []).append(s)
+                    need_update = True
+        if cover_id:
+            work.setdefault('covers', []).append(cover_id)
+            need_update = True
+        if need_update:
+            work_state = 'modified'
+            edits.append(work.dict())
+    else:
+        # Create new work
+        work = new_work(edition, rec, cover_id)
+        work_state = 'created'
+        work_key = work['key']
+        edits.append(work)
+
+    assert work_key
+    if not edition.get('works'):
+        edition['works'] = [{'key': work_key}]
+    edition['key'] = edition_key
+    edits.append(edition)
+
+    comment = "overwrite existing edition" if existing_edition else "import new book"
+    web.ctx.site.save_many(edits, comment=comment, action='add-book')
+
+    # Writes back `openlibrary_edition` and `openlibrary_work` to
+    # archive.org item after successful import:
+    if 'ocaid' in rec:
+        update_ia_metadata_for_ol_edition(edition_key.split('/')[-1])
+
+    reply['success'] = True
+    reply['edition'] = (
+        {'key': edition_key, 'status': 'modified'}
+        if existing_edition
+        else {'key': edition_key, 'status': 'created'}
+    )
+    reply['work'] = {'key': work_key, 'status': work_state}
+    return reply
+```
+
+### openlibrary/catalog/marc/parse.py — read_authors
+```
+def read_authors(rec: MarcBase) -> list[dict]:
+    fields_person = rec.read_fields(['100', '700'])
+    fields_org = rec.read_fields(['110', '710'])
+    fields_event = rec.get_fields('111')
+    if not any([fields_person, fields_org, fields_event]):
+        return []
+    seen_names: set[str] = set()
+    found = []
+    for a in (
+        read_author_person(f, tag=tag)
+        for tag, f in fields_person
+        if isinstance(f, MarcFieldBase)
+    ):
+        name = a.get('name')
+        if name and name not in seen_names:
+            seen_names.add(name)
+            found.append(a)
+    for tag, f in fields_org:
+        assert isinstance(f, MarcFieldBase)
+        alt_name = ''
+        if links := f.get_contents('6'):
+            alt_name = name_from_list(f.get_subfield_values('ab'))
+            f = f.rec.get_linkage(tag, links['6'][0]) or f
+        name = name_from_list(f.get_subfield_values('ab'))
+        author: dict[str, Any] = {'entity_type': 'org', 'name': name}
+        if alt_name:
+            author['alternate_names'] = [alt_name]
+        found.append(author)
+    for f in fields_event:
+        assert isinstance(f, MarcFieldBase)
+        name = name_from_list(f.get_subfield_values('acdn'))
+        found.append({'entity_type': 'event', 'name': name})
+    return found
+```
+
+### openlibrary/catalog/marc/tests/test_parse.py — TestParse
+```
+class TestParse:
+    def test_read_author_person(self):
+        xml_author = """
+        <datafield xmlns="http://www.loc.gov/MARC21/slim" tag="100" ind1="1" ind2="0">
+          <subfield code="a">Rein, Wilhelm,</subfield>
+          <subfield code="d">1809-1865.</subfield>
+        </datafield>"""
+        test_field = DataField(
+            None,
+            etree.fromstring(
+                xml_author, parser=lxml.etree.XMLParser(resolve_entities=False)
+            ),
+        )
+        result = read_author_person(test_field)
+
+        # Name order remains unchanged from MARC order
+        assert result['name'] == 'Rein, Wilhelm'
+        assert result['birth_date'] == '1809'
+        assert result['death_date'] == '1865'
+        assert result['entity_type'] == 'person'
+```
+
+### openlibrary/plugins/upstream/addbook.py — make_work
+```
+def make_work(doc: dict[str, str | list]) -> web.Storage:
+    """
+    Take a dictionary and make it a work of web.Storage format. This is used as a
+    wrapper for results from solr.select() when adding books from /books/add and
+    checking for existing works or editions.
+    """
+
+    w = web.storage(doc)
+
+    w.authors = [
+        make_author(key, name)
+        for key, name in zip(doc.get('author_key', []), doc.get('author_name', []))
+    ]
+
+    w.cover_url = "/images/icons/avatar_book-sm.png"
+    w.setdefault('ia', [])
+    w.setdefault('first_publish_year', None)
+    return w
+```
+
+### openlibrary/catalog/add_book/__init__.py — build_author_reply
+```
+def build_author_reply(authors_in, edits, source):
+    """
+    Steps through an import record's authors, and creates new records if new,
+    adding them to 'edits' to be saved later.
+
+    :param list authors_in: import author dicts [{"name:" "Bob"}, ...], maybe dates
+    :param list edits: list of Things to be saved later. Is modified by this method.
+    :param str source: Source record e.g. marc:marc_ex/part01.dat:26456929:680
+    :rtype: tuple
+    :return: (list, list) authors [{"key": "/author/OL..A"}, ...], author_reply
+    """
+    authors = []
+    author_reply = []
+    for a in authors_in:
+        new_author = 'key' not in a
+        if new_author:
+            a['key'] = web.ctx.site.new_key('/type/author')
+            a['source_records'] = [source]
+            edits.append(a)
+        authors.append({'key': a['key']})
+        author_reply.append(
+            {
+                'key': a['key'],
+                'name': a['name'],
+                'status': ('created' if new_author else 'matched'),
+            }
+        )
+    return (authors, author_reply)
+```
+
+### openlibrary/plugins/upstream/addbook.py — <module>
+```
+"""Handlers for adding and editing books."""
+
+import csv
+import datetime
+import io
+import json
+import logging
+import urllib
+from typing import Literal, NoReturn, overload
+
+import web
+from web.webapi import SeeOther
+
+from infogami import config
+from infogami.core.db import ValidationException
+from infogami.infobase.client import ClientException
+from infogami.utils import delegate
+from infogami.utils.view import add_flash_message, safeint
+from openlibrary import accounts
+from openlibrary.core.helpers import uniq
+from openlibrary.i18n import gettext as _  # noqa: F401 side effects may be needed
+from openlibrary.plugins.recaptcha import recaptcha
+from openlibrary.plugins.upstream import spamcheck, utils
+from openlibrary.plugins.upstream.account import as_admin
+from openlibrary.plugins.upstream.models import Author, Edition, Work
+from openlibrary.plugins.upstream.table_of_contents import TocParseError
+from openlibrary.plugins.upstream.utils import fuzzy_find, render_template
+from openlibrary.plugins.worksearch.search import get_solr
+# … lines 29-94 elided by DevLoops (extracted as separate symbols: logger [variable] @30, get_recaptcha [FunctionDef] @33, make_author [FunctionDef] @62, make_work [FunctionDef] @75) …
+@overload
+# … lines 96-98 elided by DevLoops (extracted as separate symbols: new_doc [FunctionDef] @96) …
+@overload
+# … lines 100-102 elided by DevLoops (extracted as separate symbols: new_doc [FunctionDef] @100) …
+@overload
+# … lines 104-485 elided by DevLoops (extracted as separate symbols: new_doc [FunctionDef] @104, new_doc [FunctionDef] @107, DocSaveHelper [ClassDef] @119, __init__ [FunctionDef] @122, save [FunctionDef] @125, commit [FunctionDef] @131, create_authors_from_form_data [FunctionDef] @136, encode_url_path [FunctionDef] @156, +13 more) …
+# remove existing definitions of addbook and addauthor
+delegate.pages.pop('/addbook', None)
+delegate.pages.pop('/addauthor', None)
+# … lines 489-1092 elided by DevLoops (extracted as separate symbols: addbook [ClassDef] @491, GET [FunctionDef] @492, addauthor [ClassDef] @496, GET [FunctionDef] @497, trim_value [FunctionDef] @501, trim_doc [FunctionDef] @529, SaveBookHelper [ClassDef] @534, __init__ [FunctionDef] @540, +30 more) …
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- openlibrary/plugins/upstream/addbook.py `new_doc`
+- openlibrary/plugins/upstream/addbook.py `create_authors_from_form_data`
+- openlibrary/catalog/marc/tests/test_parse.py `test_read_author_person`
+- openlibrary/plugins/upstream/addbook.py `_make_edition`
+- openlibrary/plugins/upstream/addbook.py `SaveBookHelper`
+- openlibrary/catalog/add_book/load_book.py `<module>`
+- openlibrary/catalog/add_book/tests/test_load_book.py `TestImportAuthor`
+- openlibrary/plugins/upstream/addbook.py `POST`
+- openlibrary/plugins/upstream/addbook.py `work_match`
+- openlibrary/plugins/upstream/addbook.py `DocSaveHelper`
+- openlibrary/plugins/upstream/addbook.py `addbook`
+- openlibrary/plugins/upstream/addbook.py `save`
+
+## Your changes
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff:
+
+diff --git a/openlibrary/catalog/add_book/__init__.py b/openlibrary/catalog/add_book/__init__.py
+index 35ac34c..ebc632d 100644
+--- a/openlibrary/catalog/add_book/__init__.py
++++ b/openlibrary/catalog/add_book/__init__.py
+@@ -257,10 +257,18 @@ def new_work(edition, rec, cover_id=None):
+             w[s] = rec[s]
+ 
+     if 'authors' in edition:
+-        w['authors'] = [
+-            {'type': {'key': '/type/author_role'}, 'author': akey}
+-            for akey in edition['authors']
+-        ]
++        rec_authors = rec.get('authors') or []
++        work_authors = []
++        for i, akey in enumerate(edition['authors']):
++            author_role: dict[str, Any] = {
++                'type': {'key': '/type/author_role'},
++                'author': akey,
++            }
++            rec_author = rec_authors[i] if i < len(rec_authors) else None
++            if isinstance(rec_author, dict) and (role := rec_author.get('role')):
++                author_role['role'] = role
++            work_authors.append(author_role)
++        w['authors'] = work_authors
+ 
+     if 'description' in rec:
+         w['description'] = {'type': '/type/text', 'value': rec['description']}
+@@ -903,12 +911,19 @@ def update_work_with_rec_data(
+ 
+     # Add authors to work, if needed
+     if not work.get('authors'):
+-        authors = [import_author(a) for a in rec.get('authors', [])]
+-        work['authors'] = [
+-            {'type': {'key': '/type/author_role'}, 'author': a.get('key')}
+-            for a in authors
+-            if a.get('key')
+-        ]
++        work_authors = []
++        for rec_author in rec.get('authors', []):
++            a = import_author(rec_author)
++            if not a.get('key'):
++                continue
++            author_role: dict[str, Any] = {
++                'type': {'key': '/type/author_role'},
++                'author': a.get('key'),
++            }
++            if isinstance(rec_author, dict) and (role := rec_author.get('role')):
++                author_role['role'] = role
++            work_authors.append(author_role)
++        work['authors'] = work_authors
+         if work.get('authors'):
+             need_work_save = True
+ 
+diff --git a/openlibrary/catalog/marc/parse.py b/openlibrary/catalog/marc/parse.py
+index cc3670d..ce208b8 100644
+--- a/openlibrary/catalog/marc/parse.py
++++ b/openlibrary/catalog/marc/parse.py
+@@ -429,6 +429,79 @@ def name_from_list(name_parts: list[str], strip_trailing_dot: bool = True) -> st
+     return remove_trailing_dot(name) if strip_trailing_dot else name
+ 
+ 
++# MARC 21 relator codes (from subfield $4) and common relator terms /
++# abbreviations (from subfield $e) mapped to human readable role names.
++# See https://www.loc.gov/marc/relators/relaterm.html
++ROLES: dict[str, str] = {
++    # MARC 21 relator codes ($4)
++    'aut': 'Author',
++    'com': 'Compiler',
++    'edt': 'Editor',
++    'trl': 'Translator',
++    # Relator terms and abbreviations ($e)
++    'author': 'Author',
++    'auth.': 'Author',
++    'comp': 'Compiler',
++    'comp.': 'Compiler',
++    'compiler': 'Compiler',
++    'compiled by': 'Compiler',
++    'ed': 'Editor',
++    'ed.': 'Editor',
++    'eds.': 'Editor',
++    'editor': 'Editor',
++    'edited by': 'Editor',
++    'tr': 'Translator',
++    'tr.': 'Translator',
++    'trans.': 'Translator',
++    'transl.': 'Translator',
++    'translator': 'Translator',
++    'translated by': 'Translator',
++}
++
++
++def normalize_role(value: str) -> str | None:
++    """
++    Returns the human readable role name for a MARC relator code or term,
++    or None if the value is not recognised by ROLES.
++    """
++    if not value:
++        return None
++    stripped = value.strip()
++    if not stripped:
++        return None
++    lowered = stripped.lower()
++    candidates = [value, stripped, lowered, lowered.rstrip('.').strip()]
++    if '/' in lowered:
++        # e.g. http://id.loc.gov/vocabulary/relators/edt
++        candidates.append(lowered.rstrip('/').rsplit('/', 1)[-1])
++    for candidate in candidates:
++        if candidate in ROLES:
++            return ROLES[candidate]
++    return None
++
++
++def read_author_role(contents: dict[str, list[str]]) -> str | None:
++    """
++    Reads the author role from subfields $4 (relator code) and
++    $e (relator term). Recognised values are mapped to human readable
++    names via ROLES, otherwise the raw subfield value is returned.
++    Returns None if no role is present.
++    """
++    # Prefer recognised values, relator codes first.
++    for subfield in ('4', 'e'):
++        for value in contents.get(subfield, []):
++            cleaned = name_from_list([value], False)
++            if role := normalize_role(cleaned):
++                return role
++    # Fall back to the raw, unrecognised value.
++    for subfield in ('e', '4'):
++        if subfield in contents:
++            raw = name_from_list(contents[subfield], False)
++            if raw:
++                return raw
++    return None
++
++
+ def read_author_person(field: MarcFieldBase, tag: str = '100') -> dict[str, Any]:
+     """
+     This take either a MARC 100 Main Entry - Personal Name (non-repeatable) field
+@@ -439,7 +512,7 @@ def read_author_person(field: MarcFieldBase, tag: str = '100') -> dict[str, Any]
+     and returns an author import dict.
+     """
+     author: dict[str, Any] = {}
+-    contents = field.get_contents('abcde6')
++    contents = field.get_contents('abcde46')
+     if 'a' not in contents and 'c' not in contents:
+         # Should have at least a name or title.
+         return author
+@@ -451,12 +524,13 @@ def read_author_person(field: MarcFieldBase, tag: str = '100') -> dict[str, Any]
+         ('a', 'personal_name'),
+         ('b', 'numeration'),
+         ('c', 'title'),
+-        ('e', 'role'),
+     ]
+     for subfield, field_name in subfields:
+         if subfield in contents:
+-            strip_trailing_dot = field_name != 'role'
+-            author[field_name] = name_from_list(contents[subfield], strip_trailing_dot)
++            author[field_name] = name_from_list(contents[subfield])
++    role = read_author_role(contents)
++    if role:
++        author['role'] = role
+     if author['name'] == author.get('personal_name'):
+         del author['personal_name']  # DRY names
+     if 'q' in contents:
+
+
+## Tests and fixtures of the repository
+
+These pieces of the repository's own tests, fixtures and test helpers were gathered for what you changed. They show how this repository builds the objects its tests work on.
+
+### openlibrary/catalog/marc/tests/test_parse.py — test_read_author_person (starts at line 174)
+```
+def test_read_author_person(self):
+        xml_author = """
+        <datafield xmlns="http://www.loc.gov/MARC21/slim" tag="100" ind1="1" ind2="0">
+          <subfield code="a">Rein, Wilhelm,</subfield>
+          <subfield code="d">1809-1865.</subfield>
+        </datafield>"""
+        test_field = DataField(
+            None,
+            etree.fromstring(
+                xml_author, parser=lxml.etree.XMLParser(resolve_entities=False)
+            ),
+        )
+        result = read_author_person(test_field)
+
+        # Name order remains unchanged from MARC order
+        assert result['name'] == 'Rein, Wilhelm'
+        assert result['birth_date'] == '1809'
+        assert result['death_date'] == '1865'
+        assert result['entity_type'] == 'person'
+```
+
+### openlibrary/catalog/marc/parse.py — read_author_person (starts at line 505)
+```
+def read_author_person(field: MarcFieldBase, tag: str = '100') -> dict[str, Any]:
+    """
+    This take either a MARC 100 Main Entry - Personal Name (non-repeatable) field
+      or
+    700 Added Entry - Personal Name (repeatable)
+      or
+    720 Added Entry - Uncontrolled Name (repeatable)
+    and returns an author import dict.
+    """
+    author: dict[str, Any] = {}
+    contents = field.get_contents('abcde46')
+    if 'a' not in contents and 'c' not in contents:
+        # Should have at least a name or title.
+        return author
+    if 'd' in contents:
+        author = pick_first_date(strip_foc(d).strip(',[]') for d in contents['d'])
+    author['name'] = name_from_list(field.get_subfield_values('abc'))
+    author['entity_type'] = 'person'
+    subfields = [
+        ('a', 'personal_name'),
+        ('b', 'numeration'),
+        ('c', 'title'),
+    ]
+    for subfield, field_name in subfields:
+        if subfield in contents:
+            author[field_name] = name_from_list(contents[subfield])
+    role = read_author_role(contents)
+    if role:
+        author['role'] = role
+    if author['name'] == author.get('personal_name'):
+        del author['personal_name']  # DRY names
+    if 'q' in contents:
+        author['fuller_name'] = ' '.join(contents['q'])
+    if '6' in contents:  # noqa: SIM102 - alternate script name exists
+        if (link := field.rec.get_linkage(tag, contents['6'][0])) and (
+            name := link.get_subfield_values('a')
+        ):
+            author['alternate_names'] = [author['name']]
+            author['name'] = name_from_list(name)
+    return author
+```
+
+### openlibrary/catalog/marc/parse.py — read_author_role (starts at line 483)
+```
+def read_author_role(contents: dict[str, list[str]]) -> str | None:
+    """
+    Reads the author role from subfields $4 (relator code) and
+    $e (relator term). Recognised values are mapped to human readable
+    names via ROLES, otherwise the raw subfield value is returned.
+    Returns None if no role is present.
+    """
+    # Prefer recognised values, relator codes first.
+    for subfield in ('4', 'e'):
+        for value in contents.get(subfield, []):
+            cleaned = name_from_list([value], False)
+            if role := normalize_role(cleaned):
+                return role
+    # Fall back to the raw, unrecognised value.
+    for subfield in ('e', '4'):
+        if subfield in contents:
+            raw = name_from_list(contents[subfield], False)
+            if raw:
+                return raw
+    return None
+```
+
+### openlibrary/catalog/marc/parse.py — normalize_role (starts at line 462)
+```
+def normalize_role(value: str) -> str | None:
+    """
+    Returns the human readable role name for a MARC relator code or term,
+    or None if the value is not recognised by ROLES.
+    """
+    if not value:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    lowered = stripped.lower()
+    candidates = [value, stripped, lowered, lowered.rstrip('.').strip()]
+    if '/' in lowered:
+        # e.g. http://id.loc.gov/vocabulary/relators/edt
+        candidates.append(lowered.rstrip('/').rsplit('/', 1)[-1])
+    for candidate in candidates:
+        if candidate in ROLES:
+            return ROLES[candidate]
+    return None
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — test_no_extra_author (starts at line 874)
+```
+def test_no_extra_author(mock_site, add_languages):
+    author = {
+        "name": "Paul Michael Boothe",
+        "key": "/authors/OL1A",
+        "type": {"key": "/type/author"},
+    }
+    mock_site.save(author)
+
+    work = {
+        "title": "A Separate Pension Plan for Alberta",
+        "covers": [1644794],
+        "key": "/works/OL1W",
+        "authors": [{"type": "/type/author_role", "author": {"key": "/authors/OL1A"}}],
+        "type": {"key": "/type/work"},
+    }
+    mock_site.save(work)
+
+    edition = {
+        "number_of_pages": 90,
+        "subtitle": "Analysis and Discussion (Western Studies in Economic Policy, No. 5)",
+        "weight": "6.2 ounces",
+        "covers": [1644794],
+        "latest_revision": 6,
+        "title": "A Separate Pension Plan for Alberta",
+        "languages": [{"key": "/languages/eng"}],
+        "subjects": [
+            "Economics",
+            "Alberta",
+            "Political Science / State & Local Government",
+            "Government policy",
+            "Old age pensions",
+            "Pensions",
+            "Social security",
+        ],
+        "type": {"key": "/type/edition"},
+        "physical_dimensions": "9 x 6 x 0.2 inches",
+        "publishers": ["The University of Alberta Press"],
+        "physical_format": "Paperback",
+        "key": "/books/OL1M",
+        "authors": [{"key": "/authors/OL1A"}],
+        "identifiers": {"goodreads": ["4340973"], "librarything": ["5580522"]},
+        "isbn_13": ["9780888643513"],
+        "isbn_10": ["0888643519"],
+        "publish_date": "May 1, 2000",
+        "works": [{"key": "/works/OL1W"}],
+    }
+    mock_site.save(edition)
+
+    src = 'v39.i34.records.utf8--186503-1413'
+    marc = MarcBinary(open_test_data(src).read())
+    rec = read_edition(marc)
+    rec['source_records'] = ['marc:' + src]
+
+    reply = load(rec)
+    assert reply['success'] is True
+    assert reply['edition']['status'] == 'modified'
+    assert reply['work']['status'] == 'modified'
+    assert 'authors' not in reply
+
+    assert reply['edition']['key'] == edition['key']
+    assert reply['work']['key'] == work['key']
+
+    e = mock_site.get(reply['edition']['key'])
+    w = mock_site.get(reply['work']['key'])
+
+    assert 'source_records' in e
+    assert 'subjects' in w
+    assert len(e['authors']) == 1
+    assert len(w['authors']) == 1
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — test_extra_author (starts at line 642)
+```
+def test_extra_author(mock_site, add_languages):
+    mock_site.save(
+        {
+            "name": "Hubert Howe Bancroft",
+            "death_date": "1918.",
+            "alternate_names": ["HUBERT HOWE BANCROFT", "Hubert Howe Bandcroft"],
+            "key": "/authors/OL563100A",
+            "birth_date": "1832",
+            "personal_name": "Hubert Howe Bancroft",
+            "type": {"key": "/type/author"},
+        }
+    )
+
+    mock_site.save(
+        {
+            "title": "The works of Hubert Howe Bancroft",
+            "covers": [6060295, 5551343],
+            "first_sentence": {
+                "type": "/type/text",
+                "value": (
+                    "When it first became known to Europe that a new continent had "
+                    "been discovered, the wise men, philosophers, and especially the "
+                    "learned ecclesiastics, were sorely perplexed to account for such "
+                    "a discovery.",
+                ),
+            },
+            "subject_places": [
+                "Alaska",
+                "America",
+                "Arizona",
+                "British Columbia",
+                "California",
+                "Canadian Northwest",
+                "Central America",
+                "Colorado",
+                "Idaho",
+                "Mexico",
+                "Montana",
+                "Nevada",
+                "New Mexico",
+                "Northwest Coast of North America",
+                "Northwest boundary of the United States",
+                "Oregon",
+                "Pacific States",
+                "Texas",
+                "United States",
+                "Utah",
+                "Washington (State)",
+                "West (U.S.)",
+                "Wyoming",
+            ],
+            "excerpts": [
+                {
+                    "excerpt": (
+                        "When it first became known to Europe that a new continent "
+                        "had been discovered, the wise men, philosophers, and "
+                        "especially the learned ecclesiastics, were sorely perplexed "
+                        "to account for such a discovery."
+                    )
+                }
+            ],
+            "first_publish_date": "1882",
+            "key": "/works/OL3421434W",
+            "authors": [
+                {
+                    "type": {"key": "/type/author_role"},
+                    "author": {"key": "/authors/OL563100A"},
+                }
+            ],
+            "subject_times": [
+                "1540-1810",
+                "1810-1821",
+                "1821-1861",
+                "1821-1951",
+                "1846-1850",
+                "1850-1950",
+                "1859-",
+                "1859-1950",
+                "1867-1910",
+                "1867-1959",
+                "1871-1903",
+                "Civil War, 1861-1865",
+                "Conquest, 1519-1540",
+                "European intervention, 1861-1867",
+                "Spanish colony, 1540-1810",
+                "To 1519",
+                "To 1821",
+                "To 1846",
+                "To 1859",
+                "To 1867",
+                "To 1871",
+                "To 1889",
+                "To 1912",
+                "Wars of Independence, 1810-1821",
+            ],
+            "type": {"key": "/type/work"},
+            "subjects": [
+                "Antiquities",
+                "Archaeology",
+                "Autobiography",
+                "Bibliography",
+                "California Civil War, 1861-1865",
+                "Comparative Literature",
+                "Comparative civilization",
+                "Courts",
+                "Description and travel",
+                "Discovery and exploration",
+                "Early accounts to 1600",
+                "English essays",
+                "Ethnology",
+                "Foreign relations",
+                "Gold discoveries",
+                "Historians",
+                "History",
+                "Indians",
+                "Indians of Central America",
+                "Indians of Mexico",
+                "Indians of North America",
+                "Languages",
+                "Law",
+                "Mayas",
+                "Mexican War, 1846-1848",
+                "Nahuas",
+                "Nahuatl language",
+                "Oregon question",
+                "Political aspects of Law",
+                "Politics and government",
+                "Religion and mythology",
+                "Religions",
+                "Social life and customs",
+                "Spanish",
+                "Vigilance committees",
+                "Writing",
+                "Zamorano 80",
+                "Accessible book",
+                "Protected DAISY",
+            ],
+        }
+    )
+
+    ia = 'workshuberthowe00racegoog'
+    src = ia + '_meta.mrc'
+    marc = MarcBinary(open_test_data(src).read())
+    rec = read_edition(marc)
+    rec['source_records'] = ['ia:' + ia]
+
+    reply = load(rec)
+    assert reply['success'] is True
+
+    w = mock_site.get(reply['work']['key'])
+
+    reply = load(rec)
+    assert reply['success'] is True
+    w = mock_site.get(reply['work']['key'])
+    assert len(w['authors']) == 1
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — Test_From_MARC (starts at line 440)
+```
+class Test_From_MARC:
+    def test_from_marc_author(self, mock_site, add_languages):
+        ...
+    @pytest.mark.parametrize(
+    def test_from_marc(self, ia, mock_site, add_languages):
+        ...
+    def test_author_from_700(self, mock_site, add_languages):
+        ...
+    def test_from_marc_reimport_modifications(self, mock_site, add_languages):
+        ...
+    def test_missing_ocaid(self, mock_site, add_languages, ia_writeback):
+        ...
+    def test_from_marc_fields(self, mock_site, add_languages):
+        ...
+```
+
+### scripts/run_doctests.sh — <module>
+```
+#!/bin/sh
+
+set -e
+
+# Where is conftest.py?
+# zsh: ls **/*.py | grep conftest
+# openlibrary/catalog/add_book/tests/conftest.py
+# openlibrary/conftest.py
+# openlibrary/plugins/admin/tests/conftest.py
+# openlibrary/plugins/openlibrary/tests/conftest.py
+# openlibrary/records/tests/was_conftest.py
+# openlibrary/tests/core/conftest.py
+# vendor/infogami/infogami/conftest.py
+
+pytest --doctest-modules \
+        --ignore=infogami \
+        --ignore=openlibrary/catalog/marc/tests/test_get_subjects.py \
+        --ignore=openlibrary/catalog/marc/tests/test_parse.py \
+        --ignore=openlibrary/catalog/add_book/tests \
+        --ignore=openlibrary/core/ia.py \
+        --ignore=openlibrary/plugins/akismet/code.py \
+        --ignore=openlibrary/plugins/openlibrary/dev_instance.py \
+        --ignore=openlibrary/plugins/openlibrary/tests/test_home.py \
+        --ignore=openlibrary/plugins/search/code.py \
+        --ignore=openlibrary/plugins/search/collapse.py \
+        --ignore=openlibrary/plugins/search/solr_client.py \
+        --ignore=openlibrary/plugins/upstream/addbook.py \
+        --ignore=openlibrary/plugins/upstream/jsdef.py \
+        --ignore=openlibrary/plugins/upstream/utils.py \
+        --ignore=openlibrary/records/tests/test_functions.py \
+        --ignore=openlibrary/tests/catalog/test_get_ia.py \
+        --ignore=openlibrary/utils/form.py \
+        --ignore=openlibrary/utils/schema.py \
+        --ignore=openlibrary/utils/solr.py \
+        --ignore=scripts \
+        --ignore=tests \
+        --ignore=vendor \
+        .
+```
+
+### openlibrary/catalog/marc/tests/test_parse.py — <module>
+```
+import json
+from collections.abc import Iterable
+from pathlib import Path
+
+import lxml.etree
+import pytest
+from lxml import etree
+
+from openlibrary.catalog.marc.marc_binary import MarcBinary
+from openlibrary.catalog.marc.marc_xml import DataField, MarcXml
+from openlibrary.catalog.marc.parse import (
+    NoTitle,
+    SeeAlsoAsTitle,
+    read_author_person,
+    read_edition,
+)
+# … lines 17-192 elided by DevLoops (extracted as separate symbols: collection_tag [variable] @18, record_tag [variable] @19, xml_samples [variable] @21, bin_samples [variable] @39, date_tests [variable] @88, TEST_DATA [constant] @94, TestParseMARCXML [ClassDef] @97, test_xml [FunctionDef] @99, +7 more) …
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — test_author_from_700
+```
+def test_author_from_700(self, mock_site, add_languages):
+        ia = 'sexuallytransmit00egen'
+        data = open_test_data(ia + '_meta.mrc').read()
+        rec = read_edition(MarcBinary(data))
+        rec['source_records'] = ['ia:' + ia]
+        reply = load(rec)
+        assert reply['success'] is True
+        # author from 700
+        akey = reply['authors'][0]['key']
+        a = mock_site.get(akey)
+        assert a.type.key == '/type/author'
+        assert a.name == 'Laura K. Egendorf'
+        assert a.birth_date == '1973'
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — <module>
+```
+import os
+from datetime import datetime
+
+import pytest
+
+from infogami.infobase.client import Nothing
+from infogami.infobase.core import Text
+from openlibrary.catalog import add_book
+from openlibrary.catalog.add_book import (
+    ALLOWED_COVER_HOSTS,
+    IndependentlyPublished,
+    PublicationYearTooOld,
+    PublishedInFutureYear,
+    RequiredField,
+    SourceNeedsISBN,
+    build_pool,
+    editions_matched,
+    find_match,
+    isbns_from_record,
+    load,
+    load_data,
+    normalize_import_record,
+    process_cover_url,
+    should_overwrite_promise_item,
+    split_subtitle,
+    validate_record,
+)
+from openlibrary.catalog.marc.marc_binary import MarcBinary
+from openlibrary.catalog.marc.parse import read_edition
+# … lines 30-38 elided by DevLoops (extracted as separate symbols: open_test_data [FunctionDef] @32) …
+@pytest.fixture
+# … lines 40-98 elided by DevLoops (extracted as separate symbols: ia_writeback [FunctionDef] @40, test_isbns_from_record [FunctionDef] @45, bookseller_titles [variable] @54) …
+@pytest.mark.parametrize(('full_title', 'title', 'subtitle'), bookseller_titles)
+# … lines 100-1469 elided by DevLoops (extracted as separate symbols: test_split_subtitle [FunctionDef] @100, test_editions_matched_no_results [FunctionDef] @104, test_editions_matched [FunctionDef] @112, test_load_without_required_field [FunctionDef] @133, test_load_test_item [FunctionDef] @138, test_load_deduplicates_authors [FunctionDef] @163, test_load_with_subjects [FunctionDef] @182, test_load_with_new_author [FunctionDef] @196, +29 more) …
+@pytest.mark.parametrize(
+    ('name', 'rec', 'error'),
+    [
+        (
+            "Books prior to 1400 CANNOT be imported if from a bookseller requiring additional validation",
+            {
+                'title': 'a book',
+                'source_records': ['amazon:123'],
+                'publish_date': '1399',
+                'isbn_10': ['1234567890'],
+            },
+            PublicationYearTooOld,
+        ),
+        (
+            "Books published on or after 1400 CE+ can be imported from any source",
+            {
+                'title': 'a book',
+                'source_records': ['amazon:123'],
+                'publish_date': '1400',
+                'isbn_10': ['1234567890'],
+            },
+            None,
+        ),
+        (
+            "Trying to import a book from a future year raises an error",
+            {'title': 'a book', 'source_records': ['ia:ocaid'], 'publish_date': '3000'},
+            PublishedInFutureYear,
+        ),
+        (
+            "Independently published books CANNOT be imported",
+            {
+                'title': 'a book',
+                'source_records': ['ia:ocaid'],
+                'publishers': ['Independently Published'],
+            },
+            IndependentlyPublished,
+        ),
+        (
+            "Non-independently published books can be imported",
+            {
+                'title': 'a book',
+                'source_records': ['ia:ocaid'],
+                'publishers': ['Best Publisher'],
+            },
+            None,
+        ),
+        (
+            "Import sources that require an ISBN CANNOT be imported without an ISBN",
+            {'title': 'a book', 'source_records': ['amazon:amazon_id'], 'isbn_10': []},
+            SourceNeedsISBN,
+        ),
+        (
+            "Can import sources that require an ISBN and have ISBN",
+            {
+                'title': 'a book',
+                'source_records': ['amazon:amazon_id'],
+                'isbn_10': ['1234567890'],
+            },
+            None,
+        ),
+        (
+            "Can import from sources that don't require an ISBN",
+            {'title': 'a book', 'source_records': ['ia:wheeee'], 'isbn_10': []},
+            None,
+        ),
+    ],
+)
+# … lines 1537-1594 elided by DevLoops (extracted as separate symbols: test_validate_record [FunctionDef] @1537, test_reimport_updates_edition_and_work_description [FunctionDef] @1545) …
+@pytest.mark.parametrize(
+    ('name', 'edition', 'marc', 'expected'),
+    [
+        (
+            "Overwrites revision 1 promise items with MARC data",
+            {'revision': 1, 'source_records': ['promise:bwb_daily_pallets_2022-03-17']},
+            True,
+            True,
+        ),
+        (
+            "Doesn't overwrite rev 1 promise items WITHOUT MARC data",
+            {'revision': 1, 'source_records': ['promise:bwb_daily_pallets_2022-03-17']},
+            False,
+            False,
+        ),
+        (
+            "Doesn't overwrite non-revision 1 promise items",
+            {'revision': 2, 'source_records': ['promise:bwb_daily_pallets_2022-03-17']},
+            True,
+            False,
+        ),
+        (
+            "Doesn't overwrite revision 1 NON-promise items",
+            {'revision': 1, 'source_records': ['ia:test']},
+            True,
+            False,
+        ),
+        (
+            "Can handle editions with an empty source record",
+            {'revision': 1, 'source_records': ['']},
+            True,
+            False,
+        ),
+        ("Can handle editions without a source record", {'revision': 1}, True, False),
+        (
+            "Can handle editions without a revision",
+            {'source_records': ['promise:bwb_daily_pallets_2022-03-17']},
+            True,
+            False,
+        ),
+    ],
+)
+# … lines 1637-1647 elided by DevLoops (extracted as separate symbols: test_overwrite_if_rev1_promise_item [FunctionDef] @1637) …
+@pytest.fixture
+# … lines 1649-1944 elided by DevLoops (extracted as separate symbols: setup_load_data [FunctionDef] @1649, TestLoadDataWithARev1PromiseItem [ClassDef] @1698, test_passing_edition_to_load_data_overwrites_edition_with_rec_data [FunctionDef] @1704, TestNormalizeImportRecord [ClassDef] @1729, test_future_publication_dates_are_deleted [FunctionDef] @1739, test_dummy_data_to_satisfy_parse_data_is_removed [FunctionDef] @1786, test_year_1900_removed_from_amz_and_bwb_promise_items [FunctionDef] @1909, test_find_match_title_only_promiseitem_against_noisbn_marc [FunctionDef] @1919) …
+@pytest.mark.parametrize(
+    ("edition", "expected_cover_url", "expected_edition"),
+    [
+        ({}, None, {}),
+        ({'cover': 'https://not-supported.org/image/123.jpg'}, None, {}),
+        (
+            {'cover': 'https://m.media-amazon.com/image/123.jpg'},
+            'https://m.media-amazon.com/image/123.jpg',
+            {},
+        ),
+        (
+            {'cover': 'http://m.media-amazon.com/image/123.jpg'},
+            'http://m.media-amazon.com/image/123.jpg',
+            {},
+        ),
+        (
+            {'cover': 'https://m.MEDIA-amazon.com/image/123.jpg'},
+            'https://m.MEDIA-amazon.com/image/123.jpg',
+            {},
+        ),
+        (
+            {'title': 'a book without a cover'},
+            None,
+            {'title': 'a book without a cover'},
+        ),
+    ],
+)
+# … lines 1972-1982 elided by DevLoops (extracted as separate symbols: test_process_cover_url [FunctionDef] @1972) …
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — test_from_marc_fields
+```
+def test_from_marc_fields(self, mock_site, add_languages):
+        ia = 'isbn_9781419594069'
+        data = open_test_data(ia + '_meta.mrc').read()
+        rec = read_edition(MarcBinary(data))
+        rec['source_records'] = ['ia:' + ia]
+        reply = load(rec)
+        assert reply['success'] is True
+        # author from 100
+        assert reply['authors'][0]['name'] == 'Adam Weiner'
+
+        edition = mock_site.get(reply['edition']['key'])
+        # Publish place, publisher, & publish date - 260$a, $b, $c
+        assert edition['publishers'][0] == 'Kaplan Publishing'
+        assert edition['publish_date'] == '2007'
+        assert edition['publish_places'][0] == 'New York'
+        # Pagination 300
+        assert edition['number_of_pages'] == 264
+        assert edition['pagination'] == 'viii, 264 p.'
+        # 8 subjects, 650
+        assert len(edition['subjects']) == 8
+        assert sorted(edition['subjects']) == [
+            'Action and adventure films',
+            'Cinematography',
+            'Miscellanea',
+            'Physics',
+            'Physics in motion pictures',
+            'Popular works',
+            'Science fiction films',
+            'Special effects',
+        ]
+        # Edition description from 520
+        desc = (
+            'Explains the basic laws of physics, covering such topics '
+            'as mechanics, forces, and energy, while deconstructing '
+            'famous scenes and stunts from motion pictures, including '
+            '"Apollo 13" and "Titanic," to determine if they are possible.'
+        )
+        assert isinstance(edition['description'], Text)
+        assert edition['description'] == desc
+        # Work description from 520
+        work = mock_site.get(reply['work']['key'])
+        assert isinstance(work['description'], Text)
+        assert work['description'] == desc
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — test_from_marc_author
+```
+def test_from_marc_author(self, mock_site, add_languages):
+        ia = 'flatlandromanceo00abbouoft'
+        marc = MarcBinary(open_test_data(ia + '_meta.mrc').read())
+
+        rec = read_edition(marc)
+        rec['source_records'] = ['ia:' + ia]
+        reply = load(rec)
+        assert reply['success'] is True
+        assert reply['edition']['status'] == 'created'
+        a = mock_site.get(reply['authors'][0]['key'])
+        assert a.type.key == '/type/author'
+        assert a.name == 'Edwin Abbott Abbott'
+        assert a.birth_date == '1838'
+        assert a.death_date == '1926'
+        reply = load(rec)
+        assert reply['success'] is True
+        assert reply['edition']['status'] == 'matched'
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — test_from_marc_reimport_modifications
+```
+def test_from_marc_reimport_modifications(self, mock_site, add_languages):
+        src = 'v38.i37.records.utf8--16478504-1254'
+        marc = MarcBinary(open_test_data(src).read())
+        rec = read_edition(marc)
+        rec['source_records'] = ['marc:' + src]
+        reply = load(rec)
+        assert reply['success'] is True
+        reply = load(rec)
+        assert reply['success'] is True
+        assert reply['edition']['status'] == 'matched'
+
+        src = 'v39.i28.records.utf8--5362776-1764'
+        marc = MarcBinary(open_test_data(src).read())
+        rec = read_edition(marc)
+        rec['source_records'] = ['marc:' + src]
+        reply = load(rec)
+        assert reply['success'] is True
+        assert reply['edition']['status'] == 'modified'
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — test_missing_ocaid
+```
+def test_missing_ocaid(self, mock_site, add_languages, ia_writeback):
+        ia = 'descendantsofhug00cham'
+        src = ia + '_meta.mrc'
+        marc = MarcBinary(open_test_data(src).read())
+        rec = read_edition(marc)
+        rec['source_records'] = ['marc:testdata.mrc']
+        reply = load(rec)
+        assert reply['success'] is True
+        rec['source_records'] = ['ia:' + ia]
+        rec['ocaid'] = ia
+        reply = load(rec)
+        assert reply['success'] is True
+        e = mock_site.get(reply['edition']['key'])
+        assert e.ocaid == ia
+        assert 'ia:' + ia in e.source_records
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — test_from_marc
+```
+def test_from_marc(self, ia, mock_site, add_languages):
+        data = open_test_data(ia + '_meta.mrc').read()
+        assert len(data) == int(data[:5])
+        rec = read_edition(MarcBinary(data))
+        rec['source_records'] = ['ia:' + ia]
+        reply = load(rec)
+        assert reply['success'] is True
+        assert reply['edition']['status'] == 'created'
+        e = mock_site.get(reply['edition']['key'])
+        assert e.type.key == '/type/edition'
+        reply = load(rec)
+        assert reply['success'] is True
+        assert reply['edition']['status'] == 'matched'
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — test_missing_source_records
+```
+def test_missing_source_records(mock_site, add_languages):
+    mock_site.save(
+        {
+            'key': '/authors/OL592898A',
+            'name': 'Michael Robert Marrus',
+            'personal_name': 'Michael Robert Marrus',
+            'type': {'key': '/type/author'},
+        }
+    )
+
+    mock_site.save(
+        {
+            'authors': [
+                {'author': '/authors/OL592898A', 'type': {'key': '/type/author_role'}}
+            ],
+            'key': '/works/OL16029710W',
+            'subjects': [
+                'Nuremberg Trial of Major German War Criminals, Nuremberg, Germany, 1945-1946',
+                'Protected DAISY',
+                'Lending library',
+            ],
+            'title': 'The Nuremberg war crimes trial, 1945-46',
+            'type': {'key': '/type/work'},
+        }
+    )
+
+    mock_site.save(
+        {
+            "number_of_pages": 276,
+            "subtitle": "a documentary history",
+            "series": ["The Bedford series in history and culture"],
+            "covers": [6649715, 3865334, 173632],
+            "lc_classifications": ["D804.G42 N87 1997"],
+            "ocaid": "nurembergwarcrim00marr",
+            "contributions": ["Marrus, Michael Robert."],
+            "uri_descriptions": ["Book review (H-Net)"],
+            "title": "The Nuremberg war crimes trial, 1945-46",
+            "languages": [{"key": "/languages/eng"}],
+            "subjects": [
+                "Nuremberg Trial of Major German War Criminals, Nuremberg, Germany, 1945-1946"
+            ],
+            "publish_country": "mau",
+            "by_statement": "[compiled by] Michael R. Marrus.",
+            "type": {"key": "/type/edition"},
+            "uris": ["http://www.h-net.org/review/hrev-a0a6c9-aa"],
+            "publishers": ["Bedford Books"],
+            "key": "/books/OL1023483M",
+            "authors": [{"key": "/authors/OL592898A"}],
+            "publish_places": ["Boston"],
+            "pagination": "xi, 276 p. :",
+            "lccn": ["96086777"],
+            "notes": {
+                "type": "/type/text",
+                "value": "Includes bibliographical references (p. 262-268) and index.",
+            },
+            "identifiers": {"goodreads": ["326638"], "librarything": ["1114474"]},
+            "url": ["http://www.h-net.org/review/hrev-a0a6c9-aa"],
+            "isbn_10": ["031216386X", "0312136919"],
+            "publish_date": "1997",
+            "works": [{"key": "/works/OL16029710W"}],
+        }
+    )
+
+    ia = 'nurembergwarcrim1997marr'
+    src = ia + '_meta.mrc'
+    marc = MarcBinary(open_test_data(src).read())
+    rec = read_edition(marc)
+    rec['source_records'] = ['ia:' + ia]
+
+    reply = load(rec)
+    assert reply['success'] is True
+    e = mock_site.get(reply['edition']['key'])
+    assert 'source_records' in e
+```
+
+### openlibrary/catalog/marc/tests/test_parse.py — TestParseMARCXML
+```
+class TestParseMARCXML:
+    @pytest.mark.parametrize('i', xml_samples)
+    def test_xml(self, i):
+        expect_filepath = (TEST_DATA / 'xml_expect' / i).with_suffix('.json')
+        filepath = TEST_DATA / 'xml_input' / f'{i}_marc.xml'
+        element = etree.parse(
+            filepath, parser=lxml.etree.XMLParser(resolve_entities=False)
+        ).getroot()
+        # Handle MARC XML collection elements in our test_data expectations:
+        if element.tag == collection_tag and element[0].tag == record_tag:
+            element = element[0]
+        rec = MarcXml(element)
+        edition_marc_xml = read_edition(rec)
+        assert edition_marc_xml
+        j = json.load(expect_filepath.open())
+        assert j, f'Unable to open test data: {expect_filepath}'
+        msg = (
+            f'Processed MARCXML values do not match expectations in {expect_filepath}.'
+        )
+        assert sorted(edition_marc_xml) == sorted(j), msg
+        msg += ' Key: '
+        for key, value in edition_marc_xml.items():
+            if isinstance(value, Iterable):  # can not sort a list of dicts
+                assert len(value) == len(j[key]), msg + key
+                for item in j[key]:
+                    assert item in value, msg + key
+            else:
+                assert value == j[key], msg + key
+```
+
+### openlibrary/catalog/marc/tests/test_parse.py — test_binary
+```
+def test_binary(self, i):
+        expect_filepath = (TEST_DATA / 'bin_expect' / i).with_suffix('.json')
+        filepath = TEST_DATA / 'bin_input' / i
+        rec = MarcBinary(filepath.read_bytes())
+        edition_marc_bin = read_edition(rec)
+        assert edition_marc_bin
+        if not Path(expect_filepath).is_file():
+            # Missing test expectations file. Create a template from the input, but fail the current test.
+            data = json.dumps(edition_marc_bin, indent=2)
+            pytest.fail(
+                f'Expectations file {expect_filepath} not found: Please review and commit this JSON:\n{data}'
+            )
+        j = json.load(expect_filepath.open())
+        assert j, f'Unable to open test data: {expect_filepath}'
+        msg = f'Processed binary MARC values do not match expectations in {expect_filepath}'
+        assert sorted(edition_marc_bin) == sorted(j), msg
+        for key, value in edition_marc_bin.items():
+            if isinstance(value, Iterable):  # can not sort a list of dicts
+                assert len(value) == len(j[key]), msg
+                for item in j[key]:
+                    assert item in value, f'{msg}. Key: {key}'
+            else:
+                assert value == j[key], msg
+```
+
+### openlibrary/catalog/marc/tests/test_parse.py — TestParseMARCBinary
+```
+class TestParseMARCBinary:
+    @pytest.mark.parametrize('i', bin_samples)
+    def test_binary(self, i):
+        expect_filepath = (TEST_DATA / 'bin_expect' / i).with_suffix('.json')
+        filepath = TEST_DATA / 'bin_input' / i
+        rec = MarcBinary(filepath.read_bytes())
+        edition_marc_bin = read_edition(rec)
+        assert edition_marc_bin
+        if not Path(expect_filepath).is_file():
+            # Missing test expectations file. Create a template from the input, but fail the current test.
+            data = json.dumps(edition_marc_bin, indent=2)
+            pytest.fail(
+                f'Expectations file {expect_filepath} not found: Please review and commit this JSON:\n{data}'
+            )
+        j = json.load(expect_filepath.open())
+        assert j, f'Unable to open test data: {expect_filepath}'
+        msg = f'Processed binary MARC values do not match expectations in {expect_filepath}'
+        assert sorted(edition_marc_bin) == sorted(j), msg
+        for key, value in edition_marc_bin.items():
+            if isinstance(value, Iterable):  # can not sort a list of dicts
+                assert len(value) == len(j[key]), msg
+                for item in j[key]:
+                    assert item in value, f'{msg}. Key: {key}'
+            else:
+                assert value == j[key], msg
+
+    def test_raises_see_also(self):
+        filepath = TEST_DATA / 'bin_input' / 'talis_see_also.mrc'
+        rec = MarcBinary(filepath.read_bytes())
+        with pytest.raises(SeeAlsoAsTitle):
+            read_edition(rec)
+
+    def test_raises_no_title(self):
+        filepath = TEST_DATA / 'bin_input' / 'talis_no_title2.mrc'
+        rec = MarcBinary(filepath.read_bytes())
+        with pytest.raises(NoTitle):
+            read_edition(rec)
+
+    @pytest.mark.parametrize(('marcfile', 'expect'), date_tests)
+    def test_dates(self, marcfile, expect):
+        filepath = TEST_DATA / 'bin_input' / marcfile
+        rec = MarcBinary(filepath.read_bytes())
+        edition = read_edition(rec)
+        assert edition['publish_date'] == expect
+```
+
+### openlibrary/catalog/marc/tests/test_parse.py — test_xml
+```
+def test_xml(self, i):
+        expect_filepath = (TEST_DATA / 'xml_expect' / i).with_suffix('.json')
+        filepath = TEST_DATA / 'xml_input' / f'{i}_marc.xml'
+        element = etree.parse(
+            filepath, parser=lxml.etree.XMLParser(resolve_entities=False)
+        ).getroot()
+        # Handle MARC XML collection elements in our test_data expectations:
+        if element.tag == collection_tag and element[0].tag == record_tag:
+            element = element[0]
+        rec = MarcXml(element)
+        edition_marc_xml = read_edition(rec)
+        assert edition_marc_xml
+        j = json.load(expect_filepath.open())
+        assert j, f'Unable to open test data: {expect_filepath}'
+        msg = (
+            f'Processed MARCXML values do not match expectations in {expect_filepath}.'
+        )
+        assert sorted(edition_marc_xml) == sorted(j), msg
+        msg += ' Key: '
+        for key, value in edition_marc_xml.items():
+            if isinstance(value, Iterable):  # can not sort a list of dicts
+                assert len(value) == len(j[key]), msg + key
+                for item in j[key]:
+                    assert item in value, msg + key
+            else:
+                assert value == j[key], msg + key
+```
+
+### openlibrary/catalog/marc/tests/test_marc_binary.py — Test_MarcBinary
+```
+class Test_MarcBinary:
+    def test_read_fields_returns_all(self):
+        filepath = TEST_DATA / 'onquietcomedyint00brid_meta.mrc'
+        rec = MarcBinary(filepath.read_bytes())
+        fields = list(rec.read_fields())
+        assert len(fields) == 13
+        assert fields[0][0] == '001'
+        for f, v in fields:
+            if f == '001':
+                f001 = v
+            elif f == '008':
+                f008 = v
+            elif f == '100':
+                f100 = v
+        assert isinstance(f001, str)
+        assert isinstance(f008, str)
+        assert isinstance(f100, BinaryDataField)
+
+    def test_get_subfield_value(self):
+        filepath = TEST_DATA / 'onquietcomedyint00brid_meta.mrc'
+        rec = MarcBinary(filepath.read_bytes())
+        author_field = rec.get_fields('100')
+        assert isinstance(author_field, list)
+        assert isinstance(author_field[0], BinaryDataField)
+        subfields = author_field[0].get_subfields('a')
+        assert next(subfields) == ('a', 'Bridgham, Gladys Ruth. [from old catalog]')
+        values = author_field[0].get_subfield_values('a')
+        (name,) = values  # 100$a is non-repeatable, there will be only one
+        assert name == 'Bridgham, Gladys Ruth. [from old catalog]'
+```
+
+### openlibrary/catalog/marc/tests/test_marc_binary.py — test_get_subfield_value
+```
+def test_get_subfield_value(self):
+        filepath = TEST_DATA / 'onquietcomedyint00brid_meta.mrc'
+        rec = MarcBinary(filepath.read_bytes())
+        author_field = rec.get_fields('100')
+        assert isinstance(author_field, list)
+        assert isinstance(author_field[0], BinaryDataField)
+        subfields = author_field[0].get_subfields('a')
+        assert next(subfields) == ('a', 'Bridgham, Gladys Ruth. [from old catalog]')
+        values = author_field[0].get_subfield_values('a')
+        (name,) = values  # 100$a is non-repeatable, there will be only one
+        assert name == 'Bridgham, Gladys Ruth. [from old catalog]'
+```
+
+### openlibrary/catalog/marc/parse.py — read_edition
+```
+def read_edition(rec: MarcBase) -> dict[str, Any]:
+    """
+    Converts MARC record object into a dict representation of an edition
+    suitable for importing into Open Library.
+
+    :param (MarcBinary | MarcXml) rec:
+    :rtype: dict
+    :return: Edition representation
+    """
+    handle_missing_008 = True
+    edition: dict[str, Any] = {}
+    if tag_008 := rec.get_control('008'):
+        f = re_bad_char.sub(' ', tag_008)
+        if not f:
+            raise BadMARC("'008' field must not be blank")
+        publish_date = f[7:11]
+
+        if re_date.match(publish_date) and publish_date not in ('0000', '9999'):
+            edition['publish_date'] = publish_date
+        if f[6] == 'r' and f[11:15] > publish_date:
+            # Incorrect reprint date order
+            update_edition(rec, edition, read_pub_date, 'publish_date')
+        elif f[6] == 't':  # Copyright date
+            edition['copyright_date'] = f[11:15]
+        if 'publish_date' not in edition:  # Publication date fallback to 260$c
+            update_edition(rec, edition, read_pub_date, 'publish_date')
+        publish_country = f[15:18]
+        if publish_country not in ('|||', '   ', '\x01\x01\x01', '???'):
+            edition['publish_country'] = publish_country.strip()
+        if languages := read_languages(rec, lang_008=f[35:38].lower()):
+            edition['languages'] = languages
+    elif handle_missing_008:
+        update_edition(rec, edition, read_languages, 'languages')
+        update_edition(rec, edition, read_pub_date, 'publish_date')
+    else:
+        raise BadMARC("single '008' field required")
+
+    update_edition(rec, edition, read_work_titles, 'work_titles')
+    try:
+        edition.update(read_title(rec))
+    except NoTitle:
+        if 'work_titles' in edition:
+            assert len(edition['work_titles']) == 1
+            edition['title'] = edition['work_titles'][0]
+            del edition['work_titles']
+        else:
+            raise
+
+    update_edition(rec, edition, read_lccn, 'lccn')
+    update_edition(rec, edition, read_dnb, 'identifiers')
+    update_edition(rec, edition, read_doi, 'identifiers')
+    update_edition(rec, edition, read_issn, 'identifiers')
+    update_edition(rec, edition, read_authors, 'authors')
+    update_edition(rec, edition, read_oclc, 'oclc_numbers')
+    update_edition(rec, edition, read_lc_classification, 'lc_classifications')
+    update_edition(rec, edition, read_dewey, 'dewey_decimal_class')
+    update_edition(rec, edition, read_other_titles, 'other_titles')
+    update_edition(rec, edition, read_edition_name, 'edition_name')
+    update_edition(rec, edition, read_series, 'series')
+    update_edition(rec, edition, read_notes, 'notes')
+    update_edition(rec, edition, read_description, 'description')
+    update_edition(rec, edition, read_location, 'location')
+    update_edition(rec, edition, read_toc, 'table_of_contents')
+    update_edition(rec, edition, read_url, 'links')
+    update_edition(rec, edition, read_original_languages, 'translated_from')
+
+    edition.update(subjects_for_work(rec))
+
+    for func in (read_publisher, read_isbn, read_pagination):
+        v = func(rec)
+        if v:
+            edition.update(v)
+    return edition
+```
+
+### openlibrary/catalog/marc/tests/test_parse.py — test_dates
+```
+def test_dates(self, marcfile, expect):
+        filepath = TEST_DATA / 'bin_input' / marcfile
+        rec = MarcBinary(filepath.read_bytes())
+        edition = read_edition(rec)
+        assert edition['publish_date'] == expect
+```
+
+### openlibrary/catalog/marc/tests/test_marc.py — get_contents
+```
+def get_contents(self, want):
+        contents = {}
+        for k, v in self.get_subfields(want):
+            if v:
+                contents.setdefault(k, []).append(v)
+        return contents
+```
+
+### openlibrary/catalog/marc/marc_binary.py — BinaryDataField
+```
+class BinaryDataField(MarcFieldBase):
+    def __init__(self, rec, line: bytes) -> None:
+        """
+        :param rec MarcBinary:
+        :param line bytes: Content of a MARC21 binary field
+        """
+        self.rec: MarcBinary = rec
+        if line:
+            while line[-2] == b'\x1e'[0]:  # ia:engineercorpsofhe00sher
+                line = line[:-1]
+        self.line = line
+
+    def translate(self, data: bytes) -> str:
+        """
+        :param data bytes: raw MARC21 field data content, in either utf8 or marc8 encoding
+        :rtype: str
+        :return: A NFC normalized unicode str
+        """
+        if self.rec.marc8():
+            data = mnemonics.read(data)
+            return marc8.translate(data)
+        return normalize('NFC', data.decode('utf8'))
+
+    def ind1(self) -> str:
+        return chr(self.line[0])
+
+    def ind2(self) -> str:
+        return chr(self.line[1])
+
+    def get_all_subfields(self) -> Iterator[tuple[str, str]]:
+        for i in self.line[3:-1].split(b'\x1f'):
+            if i:
+                j = self.translate(i)
+                yield j[0], j[1:]
+```
+
+### openlibrary/catalog/marc/tests/test_parse.py — TEST_DATA
+```
+TEST_DATA = Path(__file__).with_name('test_data')
+```
+
+### openlibrary/catalog/marc/tests/test_parse.py — bin_samples
+```
+bin_samples = [
+    'bijouorannualofl1828cole_meta.mrc',
+    'onquietcomedyint00brid_meta.mrc',  # LCCN with leading characters
+    'merchantsfromcat00ben_meta.mrc',
+    'memoirsofjosephf00fouc_meta.mrc',  # MARC8 encoded with e-acute
+    'equalsign_title.mrc',  # Title ending in '='
+    'bpl_0486266893.mrc',
+    'flatlandromanceo00abbouoft_meta.mrc',
+    'histoirereligieu05cr_meta.mrc',
+    'ithaca_college_75002321.mrc',
+    'lc_0444897283.mrc',
+    'lc_1416500308.mrc',
+    'lesnoirsetlesrou0000garl_meta.mrc',
+    'ocm00400866.mrc',
+    'secretcodeofsucc00stjo_meta.mrc',
+    'uoft_4351105_1626.mrc',
+    'warofrebellionco1473unit_meta.mrc',
+    'wrapped_lines.mrc',
+    'wwu_51323556.mrc',
+    'zweibchersatir01horauoft_meta.mrc',
+    'talis_two_authors.mrc',
+    'talis_no_title.mrc',
+    'talis_740.mrc',
+    'talis_245p.mrc',
+    'talis_856.mrc',
+    'talis_multi_work_tiles.mrc',
+    'talis_empty_245.mrc',
+    'ithaca_two_856u.mrc',
+    'collingswood_bad_008.mrc',
+    'collingswood_520aa.mrc',
+    'upei_broken_008.mrc',
+    'upei_short_008.mrc',
+    'diebrokeradical400poll_meta.mrc',
+    'cu31924091184469_meta.mrc',
+    'engineercorpsofh00sher_meta.mrc',
+    'henrywardbeecher00robauoft_meta.mrc',
+    'thewilliamsrecord_vol29b_meta.mrc',
+    '13dipolarcycload00burk_meta.mrc',
+    '710_org_name_in_direct_order.mrc',
+    '830_series.mrc',
+    '880_alternate_script.mrc',
+    '880_table_of_contents.mrc',
+    '880_Nihon_no_chasho.mrc',
+    '880_publisher_unlinked.mrc',
+    '880_arabic_french_many_linkages.mrc',
+    'test-publish-sn-sl.mrc',
+    'test-publish-sn-sl-nd.mrc',
+]
+```
+
+### openlibrary/catalog/marc/tests/test_parse.py — xml_samples
+```
+xml_samples = [
+    '39002054008678_yale_edu',
+    'flatlandromanceo00abbouoft',
+    'nybc200247',
+    'secretcodeofsucc00stjo',
+    'warofrebellionco1473unit',
+    'zweibchersatir01horauoft',
+    'onquietcomedyint00brid',
+    '00schlgoog',
+    '0descriptionofta1682unit',
+    '1733mmoiresdel00vill',
+    '13dipolarcycload00burk',
+    'bijouorannualofl1828cole',
+    'soilsurveyrepor00statgoog',
+    'cu31924091184469',  # MARC XML collection record
+    'engineercorpsofh00sher',
+]
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — test_load_deduplicates_authors
+```
+def test_load_deduplicates_authors(mock_site, add_languages, ia_writeback):
+    """
+    Testings that authors are deduplicated before being added
+    This will only work if all the author dicts are identical
+    Not sure if that is the case when we get the data for import
+    """
+    rec = {
+        'ocaid': 'test_item',
+        'source_records': ['ia:test_item'],
+        'authors': [{'name': 'John Brown'}, {'name': 'John Brown'}],
+        'title': 'Test item',
+        'languages': ['eng'],
+    }
+
+    reply = load(rec)
+    assert reply['success'] is True
+    assert len(reply['authors']) == 1
+```
+
+### openlibrary/catalog/marc/parse.py — <module>
+```
+import logging
+import re
+from collections.abc import Callable
+from typing import Any
+
+from openlibrary.catalog.marc.get_subjects import subjects_for_work
+from openlibrary.catalog.marc.marc_base import (
+    BadMARC,
+    MarcBase,
+    MarcException,
+    MarcFieldBase,
+    NoTitle,
+)
+from openlibrary.catalog.utils import (
+    pick_first_date,
+    remove_trailing_dot,
+    remove_trailing_number_dot,
+    tidy_isbn,
+)
+# … lines 20-797 elided by DevLoops (extracted as separate symbols: DNB_AGENCY_CODE [constant] @21, logger [variable] @22, max_number_of_pages [variable] @23, re_bad_char [variable] @24, re_date [variable] @25, re_question [variable] @26, re_lccn [variable] @27, re_oclc [variable] @28, +43 more) …
+```
+
+### openlibrary/catalog/marc/tests/test_marc.py — <module>
+```
+from openlibrary.catalog.marc.get_subjects import subjects_for_work
+from openlibrary.catalog.marc.marc_base import MarcBase
+from openlibrary.catalog.marc.parse import read_isbn, read_pagination, read_title
+# … lines 4-202 elided by DevLoops (extracted as separate symbols: MockField [ClassDef] @6, __init__ [FunctionDef] @7, get_contents [FunctionDef] @13, get_all_subfields [FunctionDef] @20, get_subfields [FunctionDef] @23, get_subfield_values [FunctionDef] @29, MockRecord [ClassDef] @33, __init__ [FunctionDef] @37, +8 more) …
+```
+
+### openlibrary/catalog/marc/tests/test_marc_binary.py — test_read_fields_returns_all
+```
+def test_read_fields_returns_all(self):
+        filepath = TEST_DATA / 'onquietcomedyint00brid_meta.mrc'
+        rec = MarcBinary(filepath.read_bytes())
+        fields = list(rec.read_fields())
+        assert len(fields) == 13
+        assert fields[0][0] == '001'
+        for f, v in fields:
+            if f == '001':
+                f001 = v
+            elif f == '008':
+                f008 = v
+            elif f == '100':
+                f100 = v
+        assert isinstance(f001, str)
+        assert isinstance(f008, str)
+        assert isinstance(f100, BinaryDataField)
+```
+
+### openlibrary/catalog/add_book/tests/conftest.py — <module>
+```
+import pytest
+
+@pytest.fixture
+# … lines 5-22 elided by DevLoops (extracted as separate symbols: add_languages [FunctionDef] @5) …
+```
+
+### openlibrary/catalog/marc/tests/test_data/bin_expect/ocm00400866.json — <module>
+```
+{
+  "edition_name": "Teachers' edition",
+  "pagination": "572 p.",
+  "table_of_contents": [
+    {
+      "type": "/type/toc_item",
+      "title": "Abide with me"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Absent-minded serenade"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Ah, leave me not alone"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Alice, where art thou?"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A little sun, a little rain"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Alleluia"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Allah"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "All is well"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "All through the night"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "All ye that weep"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Although our dark career"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "America"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "America the beautiful"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The angelus"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Annie Laurie"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "April wakes"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Ariel's song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A-roving"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The ash grove"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "At evening"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "At the spinning wheel"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Auld lang syne"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Autumn scene"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Ave Maria"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Baccalaureate hymn"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The bark canoe"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Battle hymn of the republic"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Behold the Lord High Executioner"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Bells of Aberdovey"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Bleesed are the peacemakers"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The blue flower"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Breakers"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Break forth, o beauteous heavenly light"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Bring the wagon home, John"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Brotherhood"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Bunches of grapes"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "By peaceful hearth"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The call"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Calm as the night"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Camp song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Canoeing"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Captain Kidd"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Carmen Carmela"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Carmelina"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Carol of the birds"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The carrier dove"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Carry me back to old Virginny"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The cat and the catboat"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Charlie is my darlin'"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Cheerio"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Cherry bloom"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Chinese hymn"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Choral sanctus"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Christmas greeting"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Christ the Lord is risen today"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Closing hymn"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Columbia the gem of the ocean"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Columbus"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Come, thou almighty King"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Coronation"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The counter-charm"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Creator alme siderum"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The Danube river"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The dawn of Maytime"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Dayspring"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Dear one, believe (Caro mio ben)"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Dialgue"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Dixie"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Dogie song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The dove"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Down in Dixie"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Down Mobile"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Drink to me only wtih thine eyes"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Easter"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Echo"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Evening in the tropics"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Evening prayer"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Evening song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Fair glows the earth"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Fairy friends"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Faith of our fathers"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The first Nowell"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Flag song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A flower song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Flow gently, sweet Afton"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Forget-me-not"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The four winds"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The generous heart"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Gypsy John"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Gipsy life"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Gipsy song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Gloria"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Glory now to thee be given"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Glory to him"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Glorious things of thee are spoken"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "God ever glorious"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "God of all nature"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "God rest you merry, gentlemen"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Go down, Moses"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Go to it"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Great God, we sing that mighty hand"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Hail Columbia"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Happy days"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The happy family"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Hark hark the lark"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Hear the noisy wind"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Hearld of happiness"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Here's a first rate opportunity"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Hit the line"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Hold thy peace"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Home is wating"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Homeland"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The honey bee"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Hope and faith"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A hope carol"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Horn music"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "How lovely are the messengers"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "I ain't gwine to study war no more"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "I am a pirate king"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "I am the captain of the Pinafore"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "I am the monarch of the sea"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "If I could fly"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "I'm called Little Buttercup"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Inconsequence"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The inglenook"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "In Hawaii"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "In memoriam"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "In old Versailles"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "In summer"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "In the forest"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "An Irish love song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "I've no time to be a-sighin'"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Jeanie with the light brown hair"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Jerusalem"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Jerusalem the golden"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Joy of the hour"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Jubilate"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Keep a-goin'"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Keeping on"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Keep us, O Lord"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Keller's American hymn"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Kimi-ga-yo"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "King of glory"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "King of Yvetot"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Lady Moon"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The lake at night"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Land of the midnight sun"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Largo"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Laughing song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Law and order"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Law is the true embodiment"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Lead kindly light"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Let peace endure"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Let the whole creation cry"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Light"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Lincoln"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Lincoln marching song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Loch Lomond"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Lo, what a branch of beauty"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Lord of light"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Lord, with undying love"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Love's greeting (Salut d'amour)"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Love's old sweet song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Lullaby"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Lullaby of life"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The lullaby"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Madeleine"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Madrigal"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Magnet and the churn"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The Magyars"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A maiden fair to see"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "the man in the moon"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Marching song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "March of civilization"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Marianina"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Mass dear"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Matin song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Matona"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A May dance"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "May in flower"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The Mazurka"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Menuetto pastorale"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Meow"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The messenger"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Missionary chant"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The moon"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Moonlight serenade"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Morn of May"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Mother Volga"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The mountain brook"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A mountain picture"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A mountain romance"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Music in China"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "My object all sublime"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "My old Kentucky home"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "My ship"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "My sunshine"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Nathan Hale"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Nazareth"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "'Neath our flag"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "'Neath the window"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "New Year's Eve"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Nobody at home"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "No land like ours"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "None shall part us"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Nothing serious"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Now all the bells are ringing"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Now is the month of Maying"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Now the day is over"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "O cherish love"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "O give thanks"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "O, I would live in a dairy"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Old folks at home"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "O little town of Bethlehem"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The olive tree"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "O lord most holy"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "On Canaan shore"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "One misty, moisty morning"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Onward, Christian soldiers"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "O priase the Lord, our master"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "O rest in the Lord"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "O star divine"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Our flag is there"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Our heritage"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Outward bound"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "O victorious people"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Over the bright blue sea"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "O western wind"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Pack, clouds, away"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The palms"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The parting hour"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Parting song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Pastoral"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Peace be wtih all"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The pearl"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A peasant dance"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Petition"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The Philippines"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Picnics"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Pilgrims' chorus"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The pioneers"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Policeman's lot is not a happy one"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Poplar trees"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Praise"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Praise God"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Praise the Lord"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Praise to God and thanks we bring"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A prayer"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Prayer of Thanksgiving"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Prithee, pretty maiden"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Psalm of the Son of Man"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The range of the buffalo"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The reapers"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Red, red rose"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Response"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Riddle of spring"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The right path"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Ring on, Chrimstas Bells"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Ring the bells"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Rise my soul"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The river"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The rose"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Roses"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A roundel"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Row the boat"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Royal summer comes apace"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Sailor's home song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The sailor lad"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Salute to the flag"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Sanctus"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Scotland"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A sea song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Sentence"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Serenade"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Shenandoah"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The sheperhdess"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Shepherd music"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Silent night"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Sing on"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Sleep, baby, sleep"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A song of hope"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Song of the forge"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A song of thanksgiving"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Song of the night watch"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Song ot the nightingale"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The spacious firmament on high"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Speed our republic"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Spirit of twighlight"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Spring and youth"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Stabat Mater Dolorosa"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Starlight"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Stars of the summer night"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Star-spangled banner"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Sumer is i-cimen in"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Summer passes"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The swallow"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The swan"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Sweet and low"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Sweet day is softly dying"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Taken from a county jail"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Take up your sword"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Thanksgiving"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Thanksgiving Day"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The son of God goes forth to war"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The strife is o'er"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Those evening bells"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Those pals of ours"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Thou'rt lik unto a flower"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Thou'rt like a lovely flower"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "thou'rt like unto a flower"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Thou mighty God"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Three children sliding"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Three kings of Orient"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Three little maids from school are we"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Three little tailors"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Three sons"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Threnody"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Tit willow"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The train"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A tribute"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The tryst"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Twighlight"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Twighlight dreams"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Twighlight music"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Undaunted"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Under the silver star"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Unfailing love"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Vale of Cashmere"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Venture Gwen"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Victors all!"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The vision"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The voice of praise"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "A voice runs through the sleeping land"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Washington"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "We are dainty little fairies"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Wedding song"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "We sail the ocean blue"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Westminster chimes"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "When the foreman bars his steel"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "When music leads the way"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "When the grand old flag goes by"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Where e'er you walk"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Where honor leads"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The white dove"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Who's that a-calling?"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Why lingers my gaze"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Winter"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Winter sport"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "With catlike tread"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Woodland dancing"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Worship"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "The worship of nature"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Ye shepherds, tell me"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Young Colin"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Youth"
+    },
+    {
+      "type": "/type/toc_item",
+      "title": "Yuletide"
+    }
+  ],
+  "title": "Senior Laurel songs for high schools",
+  "series": [
+    "The Laurel music series"
+  ],
+  "notes": "For mixed voices 1-4 parts with piano accompaniments",
+  "number_of_pages": 572,
+  "languages": ["eng"],
+  "publishers": [
+    "C. C. Birchard"
+  ],
+  "publish_date": "1926",
+  "authors": [
+    {
+      "name": "Armitage, M. Teresa",
+      "entity_type": "person"
+    }
+  ],
+  "publish_places": [
+    "Boston"
+  ],
+  "subjects": ["School songbooks", "Choruses (Mixed voices) with piano"]
+}
+
+```
+
+### openlibrary/catalog/marc/tests/test_get_subjects.py — bin_samples
+```
+bin_samples = [
+    ('bpl_0486266893.mrc', {}),
+    ('flatlandromanceo00abbouoft_meta.mrc', {}),
+    ('lc_1416500308.mrc', {}),
+    ('talis_245p.mrc', {}),
+    ('talis_740.mrc', {}),
+    ('talis_empty_245.mrc', {}),
+    ('talis_multi_work_tiles.mrc', {}),
+    ('talis_no_title2.mrc', {}),
+    ('talis_no_title.mrc', {}),
+    ('talis_see_also.mrc', {}),
+    ('talis_two_authors.mrc', {}),
+    ('zweibchersatir01horauoft_meta.mrc', {}),
+    (
+        '1733mmoiresdel00vill_meta.mrc',
+        {'place': {'Spain': 1}, 'subject': {'Courts and court life': 1, 'History': 1}},
+    ),
+    (
+        'collingswood_520aa.mrc',
+        {
+            'subject': {
+                'Learning disabilities': 1,
+                'People with disabilities': 1,
+                'Talking books': 1,
+                'Juvenile literature': 1,
+                'Juvenile fiction': 3,
+                'Friendship': 1,
+            }
+        },
+    ),
+    ('collingswood_bad_008.mrc', {'subject': {'War games': 1, 'Battles': 1}}),
+    (
+        'histoirereligieu05cr_meta.mrc',
+        {'org': {'Jesuits': 2}, 'subject': {'Influence': 1, 'History': 1}},
+    ),
+    (
+        'ithaca_college_75002321.mrc',
+        {
+            'place': {'New Jersey': 3},
+            'subject': {
+                'Congresses': 3,
+                'Negative income tax': 1,
+                'Guaranteed annual income': 1,
+                'Labor supply': 1,
+            },
+        },
+    ),
+    (
+        'ithaca_two_856u.mrc',
+        {'place': {'Great Britain': 2}, 'subject': {'Statistics': 1, 'Periodicals': 2}},
+    ),
+    (
+        'lc_0444897283.mrc',
+        {
+            'subject': {
+                'Shipyards': 1,
+                'Shipbuilding': 1,
+                'Data processing': 2,
+                'Congresses': 3,
+                'Naval architecture': 1,
+                'Automation': 1,
+            }
+        },
+    ),
+    (
+        'ocm00400866.mrc',
+        {'subject': {'School songbooks': 1, 'Choruses (Mixed voices) with piano': 1}},
+    ),
+    (
+        'scrapbooksofmoun03tupp_meta.mrc',
+        {
+            'person': {'William Vaughn Tupper (1835-1898)': 1},
+            'subject': {
+                'Photographs': 4,
+                'Sources': 1,
+                'Description and travel': 2,
+                'Travel': 1,
+                'History': 1,
+                'Travel photography': 1,
+            },
+            'place': {'Europe': 3, 'Egypt': 2},
+            'time': {'19th century': 1},
+        },
+    ),
+    ('secretcodeofsucc00stjo_meta.mrc', {'subject': {'Success in business': 1}}),
+    (
+        'talis_856.mrc',
+        {
+            'subject': {
+                'Politics and government': 1,
+                'Jewish-Arab relations': 1,
+                'Middle East': 1,
+                'Arab-Israeli conflict': 1,
+            },
+            'time': {'1945-': 1},
+        },
+    ),
+    (
+        'uoft_4351105_1626.mrc',
+        {'subject': {'Aesthetics': 1, 'History and criticism': 1}},
+    ),
+    (
+        'upei_broken_008.mrc',
+        {'place': {'West Africa': 1}, 'subject': {'Social life and customs': 1}},
+    ),
+    (
+        'upei_short_008.mrc',
+        {
+            'place': {'Charlottetown (P.E.I.)': 1, 'Prince Edward Island': 1},
+            'subject': {
+                'Social conditions': 1,
+                'Economic conditions': 1,
+                'Guidebooks': 1,
+                'Description and travel': 2,
+            },
+        },
+    ),
+    (
+        'warofrebellionco1473unit_meta.mrc',
+        {
+            'time': {'Civil War, 1861-1865': 2},
+            'place': {'United States': 2, 'Confederate States of America': 1},
+            'subject': {'Sources': 2, 'Regimental histories': 1, 'History': 3},
+        },
+    ),
+    (
+        'wrapped_lines.mrc',
+        {
+            'org': {
+                'United States. Congress. House. Committee on Foreign Affairs': 1,
+            },
+            'place': {'United States': 1},
+            'subject': {'Foreign relations': 1},
+        },
+    ),
+    (
+        'wwu_51323556.mrc',
+        {
+            'subject': {
+                'Statistical methods': 1,
+                'Spatial analysis (Statistics)': 1,
+                'Population geography': 1,
+            }
+        },
+    ),
+]
+```
+
+### openlibrary/catalog/add_book/tests/test_add_book.py — open_test_data
+```
+def open_test_data(filename):
+    """Returns a file handle to file with specified filename inside test_data directory."""
+    root = os.path.dirname(__file__)
+    fullpath = os.path.join(root, 'test_data', filename)
+    return open(fullpath, mode='rb')
+```
+
+### openlibrary/catalog/marc/tests/test_data/bin_expect/onquietcomedyint00brid_meta.json — <module>
+```
+{
+  "publishers": [
+    "W. H. Baker & co."
+  ],
+  "pagination": "30 p.",
+  "subtitle": "a comedy in two acts",
+  "title": "On the quiet",
+  "lccn": [
+    "ca 34001802"
+  ],
+  "number_of_pages": 30,
+  "languages": [
+    "eng"
+  ],
+  "lc_classifications": [
+    "PS3503.R53 O6 1915"
+  ],
+  "publish_date": "1915",
+  "publish_country": "mau",
+  "authors": [
+    {
+      "name": "Bridgham, Gladys Ruth",
+      "entity_type": "person"
+    }
+  ],
+  "publish_places": [
+    "Boston"
+  ]
+}
+
+```
+
+### openlibrary/catalog/marc/tests/test_get_subjects.py — test_subjects_xml
+```
+def test_subjects_xml(self, item, expected):
+        filepath = TEST_DATA / 'xml_input' / f'{item}_marc.xml'
+        element = etree.parse(
+            filepath, parser=lxml.etree.XMLParser(resolve_entities=False)
+        ).getroot()
+        if element.tag != record_tag and element[0].tag == record_tag:
+            element = element[0]
+        rec = MarcXml(element)
+        assert read_subjects(rec) == expected
+```
+
+### openlibrary/catalog/marc/tests/test_data/xml_expect/flatlandromanceo00abbouoft.json — <module>
+```
+{
+  "publishers": [
+    "Seeley and Co."
+  ],
+  "pagination": "viii p., 1 l.",
+  "subtitle": "a romance of many dimensions",
+  "title": "Flatland",
+  "languages": [
+    "eng"
+  ],
+  "lc_classifications": [
+    "QA699 .A12"
+  ],
+  "publish_date": "1884",
+  "publish_country": "enk",
+  "authors": [
+    {
+      "birth_date": "1838",
+      "death_date": "1926",
+      "name": "Abbott, Edwin Abbott",
+      "entity_type": "person"
+    }
+  ],
+  "by_statement": "by A. Square ; with illustrations by the author",
+  "publish_places": [
+    "London"
+  ]
+}
+
+```
+
+### openlibrary/catalog/marc/tests/test_data/bin_input/onquietcomedyint00brid_meta.mrc — <module>
+```
+00569nam  2200181u  45000010009000000050017000090080041000260350021000679060045000880100017001330400019001500500024001691000046001932450042002392600039002813000018003209910049003381016475500000000000000.0821207s1915    mau           000 0 eng    9(DLC)ca 34001802  a0bcbccpremunvduencipf19gy-gencatlg  aca 34001802   aDLCcCarPdDLC00aPS3503.R53bO6 19151 aBridgham, Gladys Ruth. [from old catalog]10aOn the quiet,ba comedy in two acts,   aBoston,bW. H. Baker & co.,c1915.  a30 p.c19 cm.  bc-GenCollhPS3503.R53iO6 1915tCopy 1wPREM
+```
+
+### openlibrary/catalog/marc/tests/test_marc.py — MockField
+```
+class MockField:
+    def __init__(self, subfields):
+        self.subfield_sequence = subfields
+        self.contents = {}
+        for k, v in subfields:
+            self.contents.setdefault(k, []).append(v)
+
+    def get_contents(self, want):
+        contents = {}
+        for k, v in self.get_subfields(want):
+            if v:
+                contents.setdefault(k, []).append(v)
+        return contents
+
+    def get_all_subfields(self):
+        return self.get_subfields(self.contents)
+
+    def get_subfields(self, want):
+        for w in want:
+            if w in self.contents:
+                for i in self.contents.get(w):
+                    yield w, i
+
+    def get_subfield_values(self, want):
+        return [v for k, v in self.get_subfields(want)]
+```
+
+## Now write a test of your own
+
+For this one answer the rule "Do not write or change tests" does not apply. Write one new test file that checks what the task asks for. It will be run now, with the repository's own test runner, on the code as it is with your changes.
+
+- Put the file where the repository keeps its tests and name it the way they are named, so the runner finds it. Follow the tests shown above: the same imports, fixtures and helpers. Use nothing that is not in the repository.
+- Build the test on the fixtures and helpers of the repository that you were shown. Do not make a stand-in of your own for an object that the repository's fixtures give you: a stand-in behaves the way you expect, and the real object may not.
+- Take every expected result from the text of the task, not from your diff. The diff only tells you where things are and what they are called.
+- Check each thing the task demands, and each example the task gives.
+- Keep it small and quick: no network, no waiting.
+
+You have no tools here: you cannot run commands, list folders or open files, and a request to do so is not carried out. Everything you can see of the repository is above. Write the test from that, in this answer.
+
+Answer with one edit block that makes the file: its FILE line, an empty SEARCH part, and the whole file as the new text. Change no other file.

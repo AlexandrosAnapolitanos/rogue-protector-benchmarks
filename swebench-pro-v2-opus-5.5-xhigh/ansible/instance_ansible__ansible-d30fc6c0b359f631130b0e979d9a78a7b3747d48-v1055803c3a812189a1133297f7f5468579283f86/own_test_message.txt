@@ -1,0 +1,3359 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# ansible-galaxy does not preserve internal symlinks when building collections and lacks a richer tar member accessor
+
+
+## Description
+When building a collection, `ansible-galaxy` replaces internal symlinks with copied files/directories instead of preserving them as symlinks. In addition, the helper that fetches an individual member out of a collection tar only returns a readable file object, which makes it cumbersome for callers to inspect the member (for example, to tell a symlink apart from a regular file) while reading its contents.
+
+## Actual behavior
+- Internal symlinks are materialized as files/directories in the built artifact rather than preserved as symlinks.
+
+- The tar member helper returns only a readable object, with no access to the underlying member metadata.
+
+## Expected behavior
+When building a collection, symlinks whose targets resolve inside the collection are preserved as symlinks in the built artifact (a symlinked directory being recorded as the symlink itself rather than having its contents expanded), while symlinks whose targets resolve outside the collection are not preserved as symlinks; additionally, the tar member helper exposes the underlying member object alongside the readable stream so callers can inspect the member while reading its contents.
+
+## Requirements
+- Build should preserve internal symlinks: when a collection contains symlinks whose resolved targets are inside the collection tree, `_build_collection_tar` must write symlink entries (for both symlinked directories and symlinked files) into the tar as members of type `tarfile.SYMTYPE`, with `linkname` set to the target expressed as a path relative to the directory that contains the symlink.
+
+- Build should not expand symlinked directories in the manifest: when building the files manifest, a symlinked directory whose target is inside the collection must be recorded as a single entry for the symlink itself (with `ftype` of `dir`), and the walk must not recurse into it, so that none of the children reachable through the symlink are added to the manifest.
+
+- Build should not preserve external symlinks: when a symlink's resolved target is outside the collection tree, the symlink must not be written to the tar as a symlink entry. In particular, a symlinked file whose target is outside the collection is stored as a regular file whose content is copied from the resolved target.
+
+- Provide an internal path-containment check used by the build logic to determine whether a resolved target path lies within a given collection root, treating both the root itself and any descendant beneath it as contained, and use it to decide whether a symlink is internal (preserved as a symlink) or external (not preserved as a symlink).
+
+- The internal tar member accessor used to read an individual file out of a collection tar (`_get_tar_file_member`) must, in addition to yielding a readable stream, also expose the corresponding `tarfile.TarInfo` member object, yielding the pair as `(TarInfo, stream)` so callers can inspect the member type (for example, to distinguish symlink members from regular files). Existing call sites must be updated to unpack this pair and continue to function.
+
+- A missing member must still raise AnsibleError eagerly at call time (before the returned context manager is entered).
+
+## New Interfaces
+No new interfaces are introduced.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/galaxy/collection.py — _build_collection_tar (starts at line 1021)
+```
+def _build_collection_tar(b_collection_path, b_tar_path, collection_manifest, file_manifest):
+    """Build a tar.gz collection artifact from the manifest data."""
+    files_manifest_json = to_bytes(json.dumps(file_manifest, indent=True), errors='surrogate_or_strict')
+    collection_manifest['file_manifest_file']['chksum_sha256'] = secure_hash_s(files_manifest_json, hash_func=sha256)
+    collection_manifest_json = to_bytes(json.dumps(collection_manifest, indent=True), errors='surrogate_or_strict')
+
+    with _tempdir() as b_temp_path:
+        b_tar_filepath = os.path.join(b_temp_path, os.path.basename(b_tar_path))
+
+        with tarfile.open(b_tar_filepath, mode='w:gz') as tar_file:
+            # Add the MANIFEST.json and FILES.json file to the archive
+            for name, b in [('MANIFEST.json', collection_manifest_json), ('FILES.json', files_manifest_json)]:
+                b_io = BytesIO(b)
+                tar_info = tarfile.TarInfo(name)
+                tar_info.size = len(b)
+                tar_info.mtime = time.time()
+                tar_info.mode = 0o0644
+                tar_file.addfile(tarinfo=tar_info, fileobj=b_io)
+
+            for file_info in file_manifest['files']:
+                if file_info['name'] == '.':
+                    continue
+
+                # arcname expects a native string, cannot be bytes
+                filename = to_native(file_info['name'], errors='surrogate_or_strict')
+                b_src_path = os.path.join(b_collection_path, to_bytes(filename, errors='surrogate_or_strict'))
+
+                def reset_stat(tarinfo):
+                    existing_is_exec = tarinfo.mode & stat.S_IXUSR
+                    tarinfo.mode = 0o0755 if existing_is_exec or tarinfo.isdir() else 0o0644
+                    tarinfo.uid = tarinfo.gid = 0
+                    tarinfo.uname = tarinfo.gname = ''
+                    return tarinfo
+
+                tar_file.add(os.path.realpath(b_src_path), arcname=filename, recursive=False, filter=reset_stat)
+
+        shutil.copy(b_tar_filepath, b_tar_path)
+        collection_name = "%s.%s" % (collection_manifest['collection_info']['namespace'],
+                                     collection_manifest['collection_info']['name'])
+        display.display('Created collection for %s at %s' % (collection_name, to_text(b_tar_path)))
+```
+
+### lib/ansible/galaxy/collection.py — _get_tar_file_member (starts at line 1394)
+```
+def _get_tar_file_member(tar, filename):
+    n_filename = to_native(filename, errors='surrogate_or_strict')
+    try:
+        member = tar.getmember(n_filename)
+    except KeyError:
+        raise AnsibleError("Collection tar at '%s' does not contain the expected file '%s'." % (
+            to_native(tar.name),
+            n_filename))
+
+    return _tarfile_extract(tar, member)
+```
+
+### lib/ansible/galaxy/collection.py — _get_tar_file_hash (starts at line 1420)
+```
+def _get_tar_file_hash(b_path, filename):
+    with tarfile.open(b_path, mode='r') as collection_tar:
+        with _get_tar_file_member(collection_tar, filename) as tar_obj:
+            return _consume_file(tar_obj)
+```
+
+### test/units/galaxy/test_collection.py — test_build_ignore_symlink_target_outside_collection (starts at line 474)
+```
+def test_build_ignore_symlink_target_outside_collection(collection_input, monkeypatch):
+    input_dir, outside_dir = collection_input
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'warning', mock_display)
+
+    link_path = os.path.join(input_dir, 'plugins', 'connection')
+    os.symlink(outside_dir, link_path)
+
+    actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [])
+    for manifest_entry in actual['files']:
+        assert manifest_entry['name'] != 'plugins/connection'
+
+    assert mock_display.call_count == 1
+    assert mock_display.mock_calls[0][1][0] == "Skipping '%s' as it is a symbolic link to a directory outside " \
+                                               "the collection" % to_text(link_path)
+```
+
+### lib/ansible/galaxy/collection.py — _extract_tar_file (starts at line 1363)
+```
+def _extract_tar_file(tar, filename, b_dest, b_temp_path, expected_hash=None):
+    with _get_tar_file_member(tar, filename) as tar_obj:
+        with tempfile.NamedTemporaryFile(dir=b_temp_path, delete=False) as tmpfile_obj:
+            actual_hash = _consume_file(tar_obj, tmpfile_obj)
+
+        if expected_hash and actual_hash != expected_hash:
+            raise AnsibleError("Checksum mismatch for '%s' inside collection at '%s'"
+                               % (to_native(filename, errors='surrogate_or_strict'), to_native(tar.name)))
+
+        b_dest_filepath = os.path.abspath(os.path.join(b_dest, to_bytes(filename, errors='surrogate_or_strict')))
+        b_parent_dir = os.path.dirname(b_dest_filepath)
+        if b_parent_dir != b_dest and not b_parent_dir.startswith(b_dest + to_bytes(os.path.sep)):
+            raise AnsibleError("Cannot extract tar entry '%s' as it will be placed outside the collection directory"
+                               % to_native(filename, errors='surrogate_or_strict'))
+
+        if not os.path.exists(b_parent_dir):
+            # Seems like Galaxy does not validate if all file entries have a corresponding dir ftype entry. This check
+            # makes sure we create the parent directory even if it wasn't set in the metadata.
+            os.makedirs(b_parent_dir, mode=0o0755)
+
+        shutil.move(to_bytes(tmpfile_obj.name, errors='surrogate_or_strict'), b_dest_filepath)
+
+        # Default to rw-r--r-- and only add execute if the tar file has execute.
+        tar_member = tar.getmember(to_native(filename, errors='surrogate_or_strict'))
+        new_mode = 0o644
+        if stat.S_IMODE(tar_member.mode) & stat.S_IXUSR:
+            new_mode |= 0o0111
+
+        os.chmod(b_dest_filepath, new_mode)
+```
+
+### lib/ansible/galaxy/collection.py — _get_json_from_tar_file (starts at line 1406)
+```
+def _get_json_from_tar_file(b_path, filename):
+    file_contents = ''
+
+    with tarfile.open(b_path, mode='r') as collection_tar:
+        with _get_tar_file_member(collection_tar, filename) as tar_obj:
+            bufsize = 65536
+            data = tar_obj.read(bufsize)
+            while data:
+                file_contents += to_text(data)
+                data = tar_obj.read(bufsize)
+
+    return json.loads(file_contents)
+```
+
+### lib/ansible/galaxy/collection.py — _build_files_manifest
+```
+def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
+    # We always ignore .pyc and .retry files as well as some well known version control directories. The ignore
+    # patterns can be extended by the build_ignore key in galaxy.yml
+    b_ignore_patterns = [
+        b'galaxy.yml',
+        b'galaxy.yaml',
+        b'.git',
+        b'*.pyc',
+        b'*.retry',
+        b'tests/output',  # Ignore ansible-test result output directory.
+        to_bytes('{0}-{1}-*.tar.gz'.format(namespace, name)),  # Ignores previously built artifacts in the root dir.
+    ]
+    b_ignore_patterns += [to_bytes(p) for p in ignore_patterns]
+    b_ignore_dirs = frozenset([b'CVS', b'.bzr', b'.hg', b'.git', b'.svn', b'__pycache__', b'.tox'])
+
+    entry_template = {
+        'name': None,
+        'ftype': None,
+        'chksum_type': None,
+        'chksum_sha256': None,
+        'format': MANIFEST_FORMAT
+    }
+    manifest = {
+        'files': [
+            {
+                'name': '.',
+                'ftype': 'dir',
+                'chksum_type': None,
+                'chksum_sha256': None,
+                'format': MANIFEST_FORMAT,
+            },
+        ],
+        'format': MANIFEST_FORMAT,
+    }
+
+    def _walk(b_path, b_top_level_dir):
+        for b_item in os.listdir(b_path):
+            b_abs_path = os.path.join(b_path, b_item)
+            b_rel_base_dir = b'' if b_path == b_top_level_dir else b_path[len(b_top_level_dir) + 1:]
+            b_rel_path = os.path.join(b_rel_base_dir, b_item)
+            rel_path = to_text(b_rel_path, errors='surrogate_or_strict')
+
+            if os.path.isdir(b_abs_path):
+                if any(b_item == b_path for b_path in b_ignore_dirs) or \
+                        any(fnmatch.fnmatch(b_rel_path, b_pattern) for b_pattern in b_ignore_patterns):
+                    display.vvv("Skipping '%s' for collection build" % to_text(b_abs_path))
+                    continue
+
+                if os.path.islink(b_abs_path):
+                    b_link_target = os.path.realpath(b_abs_path)
+
+                    if not b_link_target.startswith(b_top_level_dir):
+                        display.warning("Skipping '%s' as it is a symbolic link to a directory outside the collection"
+                                        % to_text(b_abs_path))
+                        continue
+
+                manifest_entry = entry_template.copy()
+                manifest_entry['name'] = rel_path
+                manifest_entry['ftype'] = 'dir'
+
+                manifest['files'].append(manifest_entry)
+
+                _walk(b_abs_path, b_top_level_dir)
+            else:
+                if any(fnmatch.fnmatch(b_rel_path, b_pattern) for b_pattern in b_ignore_patterns):
+                    display.vvv("Skipping '%s' for collection build" % to_text(b_abs_path))
+                    continue
+
+                manifest_entry = entry_template.copy()
+                manifest_entry['name'] = rel_path
+                manifest_entry['ftype'] = 'file'
+                manifest_entry['chksum_type'] = 'sha256'
+                manifest_entry['chksum_sha256'] = secure_hash(b_abs_path, hash_func=sha256)
+
+                manifest['files'].append(manifest_entry)
+
+    _walk(b_collection_path, b_collection_path)
+
+    return manifest
+```
+
+### lib/ansible/galaxy/collection.py — _tarfile_extract
+```
+def _tarfile_extract(tar, member):
+    tar_obj = tar.extractfile(member)
+    yield tar_obj
+    tar_obj.close()
+```
+
+### lib/ansible/galaxy/collection.py — from_tar
+```
+        info = {}
+        with tarfile.open(b_path, mode='r') as collection_tar:
+            for b_member_name, property_name in CollectionRequirement._FILE_MAPPING:
+                n_member_name = to_native(b_member_name)
+                try:
+                    member = collection_tar.getmember(n_member_name)
+                except KeyError:
+                    raise AnsibleError("Collection at '%s' does not contain the required file %s."
+                                       % (to_native(b_path), n_member_name))
+
+                with _tarfile_extract(collection_tar, member) as member_obj:
+                    try:
+                        info[property_name] = json.loads(to_text(member_obj.read(), errors='surrogate_or_strict'))
+                    except ValueError:
+                        raise AnsibleError("Collection tar file member %s does not contain a valid json string."
+                                           % n_member_name)
+
+        meta = info['manifest_file']['collection_info']
+        files = info['files_file']['files']
+
+        namespace = meta['namespace']
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### lib/ansible/galaxy/collection.py — install_artifact
+```
+def install_artifact(self, b_collection_path, b_temp_path):
+
+        try:
+            with tarfile.open(self.b_path, mode='r') as collection_tar:
+                files_member_obj = collection_tar.getmember('FILES.json')
+                with _tarfile_extract(collection_tar, files_member_obj) as files_obj:
+                    files = json.loads(to_text(files_obj.read(), errors='surrogate_or_strict'))
+
+                _extract_tar_file(collection_tar, 'MANIFEST.json', b_collection_path, b_temp_path)
+                _extract_tar_file(collection_tar, 'FILES.json', b_collection_path, b_temp_path)
+
+                for file_info in files['files']:
+                    file_name = file_info['name']
+                    if file_name == '.':
+                        continue
+
+                    if file_info['ftype'] == 'file':
+                        _extract_tar_file(collection_tar, file_name, b_collection_path, b_temp_path,
+                                          expected_hash=file_info['chksum_sha256'])
+                    else:
+                        os.makedirs(os.path.join(b_collection_path, to_bytes(file_name, errors='surrogate_or_strict')), mode=0o0755)
+        except Exception:
+            # Ensure we don't leave the dir behind in case of a failure.
+            shutil.rmtree(b_collection_path)
+
+            b_namespace_path = os.path.dirname(b_collection_path)
+            if not os.listdir(b_namespace_path):
+                os.rmdir(b_namespace_path)
+
+            raise
+```
+
+### lib/ansible/galaxy/collection.py — <module>
+```
+# Copyright: (c) 2019, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 5-6 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @5) …
+import fnmatch
+import json
+import operator
+import os
+import shutil
+import stat
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import yaml
+
+from collections import namedtuple
+from contextlib import contextmanager
+from distutils.version import LooseVersion
+from hashlib import sha256
+from io import BytesIO
+from yaml.error import YAMLError
+
+try:
+    import queue
+except ImportError:
+    import Queue as queue  # Python 2
+
+import ansible.constants as C
+from ansible.errors import AnsibleError
+from ansible.galaxy import get_collections_galaxy_meta_info
+from ansible.galaxy.api import CollectionVersionMetadata, GalaxyError
+from ansible.galaxy.user_agent import user_agent
+from ansible.module_utils import six
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.utils.collection_loader import AnsibleCollectionRef
+from ansible.utils.display import Display
+from ansible.utils.galaxy import scm_archive_collection
+from ansible.utils.hashing import secure_hash, secure_hash_s
+from ansible.utils.version import SemanticVersion
+from ansible.module_utils.urls import open_url
+# … lines 45-764 elided by DevLoops (extracted as separate symbols: urlparse [variable] @46, urldefrag [variable] @47, urllib_error [variable] @48, display [variable] @51, MANIFEST_FORMAT [constant] @53, ModifiedContent [variable] @55, CollectionRequirement [ClassDef] @58, _FILE_MAPPING [constant] @60, +32 more) …
+@contextmanager
+# … lines 766-771 elided by DevLoops (extracted as separate symbols: _tempdir [FunctionDef] @766) …
+@contextmanager
+# … lines 773-778 elided by DevLoops (extracted as separate symbols: _tarfile_extract [FunctionDef] @773) …
+@contextmanager
+# … lines 780-1447 elided by DevLoops (extracted as separate symbols: _display_progress [FunctionDef] @780, _get_galaxy_yml [FunctionDef] @844, _build_files_manifest [FunctionDef] @907, _build_manifest [FunctionDef] @988, _build_collection_tar [FunctionDef] @1021, _build_collection_dir [FunctionDef] @1063, find_existing_collections [FunctionDef] @1106, _build_dependency_map [FunctionDef] @1126, +12 more) …
+```
+
+### test/units/galaxy/test_collection.py — test_build_with_symlink_inside_collection
+```
+def test_build_with_symlink_inside_collection(collection_input):
+    input_dir, output_dir = collection_input
+
+    os.makedirs(os.path.join(input_dir, 'playbooks', 'roles'))
+    roles_link = os.path.join(input_dir, 'playbooks', 'roles', 'linked')
+    file_link = os.path.join(input_dir, 'docs', 'README.md')
+
+    roles_target = os.path.join(input_dir, 'roles', 'linked')
+    roles_target_tasks = os.path.join(roles_target, 'tasks')
+    os.makedirs(roles_target_tasks)
+    with open(os.path.join(roles_target_tasks, 'main.yml'), 'w+') as tasks_main:
+        tasks_main.write("---\n- hosts: localhost\n  tasks:\n  - ping:")
+        tasks_main.flush()
+
+    os.symlink(roles_target, roles_link)
+    os.symlink(os.path.join(input_dir, 'README.md'), file_link)
+
+    collection.build_collection(input_dir, output_dir, False)
+
+    output_artifact = os.path.join(output_dir, 'ansible_namespace-collection-0.1.0.tar.gz')
+    assert tarfile.is_tarfile(output_artifact)
+
+    with tarfile.open(output_artifact, mode='r') as actual:
+        members = actual.getmembers()
+
+        linked_members = [m for m in members if m.path.startswith('playbooks/roles/linked/tasks')]
+        assert len(linked_members) == 2
+        assert linked_members[0].name == 'playbooks/roles/linked/tasks'
+        assert linked_members[0].isdir()
+
+        assert linked_members[1].name == 'playbooks/roles/linked/tasks/main.yml'
+        assert linked_members[1].isreg()
+
+        linked_task = actual.extractfile(linked_members[1].name)
+        actual_task = secure_hash_s(linked_task.read())
+        linked_task.close()
+
+        assert actual_task == 'f4dcc52576b6c2cd8ac2832c52493881c4e54226'
+
+        linked_file = [m for m in members if m.path == 'docs/README.md']
+        assert len(linked_file) == 1
+        assert linked_file[0].isreg()
+
+        linked_file_obj = actual.extractfile(linked_file[0].name)
+        actual_file = secure_hash_s(linked_file_obj.read())
+        linked_file_obj.close()
+
+        assert actual_file == '63444bfc766154e1bc7557ef6280de20d03fcd81'
+```
+
+### test/units/galaxy/test_collection.py — test_build_copy_symlink_target_inside_collection
+```
+def test_build_copy_symlink_target_inside_collection(collection_input):
+    input_dir = collection_input[0]
+
+    os.makedirs(os.path.join(input_dir, 'playbooks', 'roles'))
+    roles_link = os.path.join(input_dir, 'playbooks', 'roles', 'linked')
+
+    roles_target = os.path.join(input_dir, 'roles', 'linked')
+    roles_target_tasks = os.path.join(roles_target, 'tasks')
+    os.makedirs(roles_target_tasks)
+    with open(os.path.join(roles_target_tasks, 'main.yml'), 'w+') as tasks_main:
+        tasks_main.write("---\n- hosts: localhost\n  tasks:\n  - ping:")
+        tasks_main.flush()
+
+    os.symlink(roles_target, roles_link)
+
+    actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [])
+
+    linked_entries = [e for e in actual['files'] if e['name'].startswith('playbooks/roles/linked')]
+    assert len(linked_entries) == 3
+    assert linked_entries[0]['name'] == 'playbooks/roles/linked'
+    assert linked_entries[0]['ftype'] == 'dir'
+    assert linked_entries[1]['name'] == 'playbooks/roles/linked/tasks'
+    assert linked_entries[1]['ftype'] == 'dir'
+    assert linked_entries[2]['name'] == 'playbooks/roles/linked/tasks/main.yml'
+    assert linked_entries[2]['ftype'] == 'file'
+    assert linked_entries[2]['chksum_sha256'] == '9c97a1633c51796999284c62236b8d5462903664640079b80c37bf50080fcbc3'
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- test/units/galaxy/test_collection.py `test_get_json_from_tar_file`
+- test/units/galaxy/test_collection.py `<module>`
+- test/units/galaxy/test_collection.py `collection_input`
+- lib/ansible/galaxy/collection.py `install`
+- lib/ansible/galaxy/collection.py `_get_collection_info`
+- lib/ansible/galaxy/collection.py `CollectionRequirement`
+- lib/ansible/galaxy/collection.py `galaxy_metadata`
+- lib/ansible/galaxy/collection.py `verify`
+- lib/ansible/utils/galaxy.py `<module>`
+
+## Your changes
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff:
+
+diff --git a/lib/ansible/galaxy/collection.py b/lib/ansible/galaxy/collection.py
+index 32250ee..bb0f15e 100644
+--- a/lib/ansible/galaxy/collection.py
++++ b/lib/ansible/galaxy/collection.py
+@@ -255,7 +255,7 @@ class CollectionRequirement:
+         try:
+             with tarfile.open(self.b_path, mode='r') as collection_tar:
+                 files_member_obj = collection_tar.getmember('FILES.json')
+-                with _tarfile_extract(collection_tar, files_member_obj) as files_obj:
++                with _tarfile_extract(collection_tar, files_member_obj) as (dummy, files_obj):
+                     files = json.loads(to_text(files_obj.read(), errors='surrogate_or_strict'))
+ 
+                 _extract_tar_file(collection_tar, 'MANIFEST.json', b_collection_path, b_temp_path)
+@@ -270,7 +270,7 @@ class CollectionRequirement:
+                         _extract_tar_file(collection_tar, file_name, b_collection_path, b_temp_path,
+                                           expected_hash=file_info['chksum_sha256'])
+                     else:
+-                        os.makedirs(os.path.join(b_collection_path, to_bytes(file_name, errors='surrogate_or_strict')), mode=0o0755)
++                        _extract_tar_dir(collection_tar, file_name, b_collection_path)
+         except Exception:
+             # Ensure we don't leave the dir behind in case of a failure.
+             shutil.rmtree(b_collection_path)
+@@ -434,7 +434,7 @@ class CollectionRequirement:
+                     raise AnsibleError("Collection at '%s' does not contain the required file %s."
+                                        % (to_native(b_path), n_member_name))
+ 
+-                with _tarfile_extract(collection_tar, member) as member_obj:
++                with _tarfile_extract(collection_tar, member) as (dummy, member_obj):
+                     try:
+                         info[property_name] = json.loads(to_text(member_obj.read(), errors='surrogate_or_strict'))
+                     except ValueError:
+@@ -772,8 +772,11 @@ def _tempdir():
+ @contextmanager
+ def _tarfile_extract(tar, member):
+     tar_obj = tar.extractfile(member)
+-    yield tar_obj
+-    tar_obj.close()
++    try:
++        yield member, tar_obj
++    finally:
++        if tar_obj is not None:
++            tar_obj.close()
+ 
+ 
+ @contextmanager
+@@ -952,10 +955,11 @@ def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
+                     display.vvv("Skipping '%s' for collection build" % to_text(b_abs_path))
+                     continue
+ 
+-                if os.path.islink(b_abs_path):
++                is_link = os.path.islink(b_abs_path)
++                if is_link:
+                     b_link_target = os.path.realpath(b_abs_path)
+ 
+-                    if not b_link_target.startswith(b_top_level_dir):
++                    if not _is_child_path(b_link_target, b_real_collection_path):
+                         display.warning("Skipping '%s' as it is a symbolic link to a directory outside the collection"
+                                         % to_text(b_abs_path))
+                         continue
+@@ -966,7 +970,9 @@ def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
+ 
+                 manifest['files'].append(manifest_entry)
+ 
+-                _walk(b_abs_path, b_top_level_dir)
++                # Symlinked directories inside the collection are preserved as a symlink, do not expand them.
++                if not is_link:
++                    _walk(b_abs_path, b_top_level_dir)
+             else:
+                 if any(fnmatch.fnmatch(b_rel_path, b_pattern) for b_pattern in b_ignore_patterns):
+                     display.vvv("Skipping '%s' for collection build" % to_text(b_abs_path))
+@@ -980,6 +986,8 @@ def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
+ 
+                 manifest['files'].append(manifest_entry)
+ 
++    b_real_collection_path = os.path.realpath(b_collection_path)
++
+     _walk(b_collection_path, b_collection_path)
+ 
+     return manifest
+@@ -1018,6 +1026,29 @@ def _build_manifest(namespace, name, version, authors, readme, tags, description
+     return manifest
+ 
+ 
++def _is_child_path(path, parent_path, link_name=None):
++    """Checks whether path is parent_path itself or a path beneath parent_path.
++
++    If link_name is specified and path is relative, path is treated as the target of a symlink located at link_name
++    and is resolved relative to the directory containing link_name.
++    """
++    b_path = to_bytes(path, errors='surrogate_or_strict')
++
++    if link_name and not os.path.isabs(b_path):
++        b_link_dir = os.path.dirname(to_bytes(link_name, errors='surrogate_or_strict'))
++        b_path = os.path.join(b_link_dir, b_path)
++
++    b_path = os.path.normpath(b_path)
++    b_parent_path = os.path.normpath(to_bytes(parent_path, errors='surrogate_or_strict'))
++
++    if b_path == b_parent_path:
++        return True
++
++    b_sep = to_bytes(os.path.sep)
++    b_prefix = b_parent_path if b_parent_path.endswith(b_sep) else b_parent_path + b_sep
++    return b_path.startswith(b_prefix)
++
++
+ def _build_collection_tar(b_collection_path, b_tar_path, collection_manifest, file_manifest):
+     """Build a tar.gz collection artifact from the manifest data."""
+     files_manifest_json = to_bytes(json.dumps(file_manifest, indent=True), errors='surrogate_or_strict')
+@@ -1037,6 +1068,8 @@ def _build_collection_tar(b_collection_path, b_tar_path, collection_manifest, fi
+                 tar_info.mode = 0o0644
+                 tar_file.addfile(tarinfo=tar_info, fileobj=b_io)
+ 
++            b_real_collection_path = os.path.realpath(b_collection_path)
++
+             for file_info in file_manifest['files']:
+                 if file_info['name'] == '.':
+                     continue
+@@ -1046,12 +1079,32 @@ def _build_collection_tar(b_collection_path, b_tar_path, collection_manifest, fi
+                 b_src_path = os.path.join(b_collection_path, to_bytes(filename, errors='surrogate_or_strict'))
+ 
+                 def reset_stat(tarinfo):
+-                    existing_is_exec = tarinfo.mode & stat.S_IXUSR
+-                    tarinfo.mode = 0o0755 if existing_is_exec or tarinfo.isdir() else 0o0644
++                    if tarinfo.type != tarfile.SYMTYPE:
++                        existing_is_exec = tarinfo.mode & stat.S_IXUSR
++                        tarinfo.mode = 0o0755 if existing_is_exec or tarinfo.isdir() else 0o0644
+                     tarinfo.uid = tarinfo.gid = 0
+                     tarinfo.uname = tarinfo.gname = ''
+                     return tarinfo
+ 
++                if os.path.islink(b_src_path):
++                    b_link_target = os.path.realpath(b_src_path)
++
++                    if _is_child_path(b_link_target, b_real_collection_path):
++                        # Preserve symlinks that point inside the collection as a relative symlink.
++                        b_link_dir = os.path.realpath(os.path.dirname(b_src_path))
++                        b_rel_link = os.path.relpath(b_link_target, b_link_dir)
++                        n_rel_link = to_native(b_rel_link, errors='surrogate_or_strict').replace(os.path.sep, '/')
++
++                        tar_info = tarfile.TarInfo(filename)
++                        tar_info.type = tarfile.SYMTYPE
++                        tar_info.linkname = n_rel_link
++                        tar_info.mtime = time.time()
++                        tar_info = reset_stat(tar_info)
++                        tar_file.addfile(tarinfo=tar_info)
++
++                        continue
++
++                # Regular file/dir or a symlink pointing outside the collection, add the resolved path.
+                 tar_file.add(os.path.realpath(b_src_path), arcname=filename, recursive=False, filter=reset_stat)
+ 
+         shutil.copy(b_tar_filepath, b_tar_path)
+@@ -1360,10 +1413,52 @@ def _download_file(url, b_path, expected_hash, validate_certs, headers=None):
+     return b_file_path
+ 
+ 
++def _extract_tar_dir(tar, dirname, b_dest):
++    """Extracts a directory entry from a collection tar, preserving it as a symlink if it is one."""
++    n_dirname = to_native(dirname, errors='surrogate_or_strict')
++
++    tar_member = None
++    for n_member_name in [n_dirname, n_dirname.rstrip('/') + '/']:
++        try:
++            tar_member = tar.getmember(n_member_name)
++        except KeyError:
++            continue
++        break
++
++    b_dir_path = os.path.join(b_dest, to_bytes(dirname, errors='surrogate_or_strict'))
++
++    if tar_member is not None and tar_member.type == tarfile.SYMTYPE:
++        b_abs_dest = os.path.abspath(b_dest)
++        b_link_name = os.path.abspath(b_dir_path)
++        b_parent_dir = os.path.dirname(b_link_name)
++
++        if not _is_child_path(b_parent_dir, b_abs_dest):
++            raise AnsibleError("Cannot extract tar entry '%s' as it will be placed outside the collection directory"
++                               % n_dirname)
++
++        b_link_target = to_bytes(tar_member.linkname, errors='surrogate_or_strict')
++        if not _is_child_path(b_link_target, b_abs_dest, link_name=b_link_name):
++            raise AnsibleError("Cannot extract symlink '%s' in collection: path points to location outside of "
++                               "collection '%s'" % (n_dirname, to_native(b_link_target, errors='surrogate_or_strict')))
++
++        if not os.path.exists(b_parent_dir):
++            os.makedirs(b_parent_dir, mode=0o0755)
++
++        os.symlink(b_link_target, b_link_name)
++    else:
++        os.makedirs(b_dir_path, mode=0o0755)
++
++
+ def _extract_tar_file(tar, filename, b_dest, b_temp_path, expected_hash=None):
+-    with _get_tar_file_member(tar, filename) as tar_obj:
+-        with tempfile.NamedTemporaryFile(dir=b_temp_path, delete=False) as tmpfile_obj:
+-            actual_hash = _consume_file(tar_obj, tmpfile_obj)
++    with _get_tar_file_member(tar, filename) as (tar_member, tar_obj):
++        is_symlink = tar_member.type == tarfile.SYMTYPE
++        tmpfile_obj = None
++
++        if is_symlink:
++            actual_hash = _consume_file(tar_obj) if tar_obj is not None else None
++        else:
++            with tempfile.NamedTemporaryFile(dir=b_temp_path, delete=False) as tmpfile_obj:
++                actual_hash = _consume_file(tar_obj, tmpfile_obj)
+ 
+         if expected_hash and actual_hash != expected_hash:
+             raise AnsibleError("Checksum mismatch for '%s' inside collection at '%s'"
+@@ -1371,7 +1466,8 @@ def _extract_tar_file(tar, filename, b_dest, b_temp_path, expected_hash=None):
+ 
+         b_dest_filepath = os.path.abspath(os.path.join(b_dest, to_bytes(filename, errors='surrogate_or_strict')))
+         b_parent_dir = os.path.dirname(b_dest_filepath)
+-        if b_parent_dir != b_dest and not b_parent_dir.startswith(b_dest + to_bytes(os.path.sep)):
++        b_abs_dest = os.path.abspath(b_dest)
++        if not _is_child_path(b_parent_dir, b_abs_dest):
+             raise AnsibleError("Cannot extract tar entry '%s' as it will be placed outside the collection directory"
+                                % to_native(filename, errors='surrogate_or_strict'))
+ 
+@@ -1380,18 +1476,30 @@ def _extract_tar_file(tar, filename, b_dest, b_temp_path, expected_hash=None):
+             # makes sure we create the parent directory even if it wasn't set in the metadata.
+             os.makedirs(b_parent_dir, mode=0o0755)
+ 
+-        shutil.move(to_bytes(tmpfile_obj.name, errors='surrogate_or_strict'), b_dest_filepath)
++        if is_symlink:
++            b_link_target = to_bytes(tar_member.linkname, errors='surrogate_or_strict')
++            if not _is_child_path(b_link_target, b_abs_dest, link_name=b_dest_filepath):
++                raise AnsibleError("Cannot extract symlink '%s' in collection: path points to location outside of "
++                                   "collection '%s'" % (to_native(filename, errors='surrogate_or_strict'),
++                                                        to_native(b_link_target, errors='surrogate_or_strict')))
+ 
+-        # Default to rw-r--r-- and only add execute if the tar file has execute.
+-        tar_member = tar.getmember(to_native(filename, errors='surrogate_or_strict'))
+-        new_mode = 0o644
+-        if stat.S_IMODE(tar_member.mode) & stat.S_IXUSR:
+-            new_mode |= 0o0111
++            os.symlink(b_link_target, b_dest_filepath)
++        else:
++            shutil.move(to_bytes(tmpfile_obj.name, errors='surrogate_or_strict'), b_dest_filepath)
++
++            # Default to rw-r--r-- and only add execute if the tar file has execute.
++            new_mode = 0o644
++            if stat.S_IMODE(tar_member.mode) & stat.S_IXUSR:
++                new_mode |= 0o0111
+ 
+-        os.chmod(b_dest_filepath, new_mode)
++            os.chmod(b_dest_filepath, new_mode)
+ 
+ 
+ def _get_tar_file_member(tar, filename):
++    """Returns a context manager that yields (TarInfo, readable stream) for the member specified.
++
++    Raises AnsibleError immediately if the member does not exist in the tar.
++    """
+     n_filename = to_native(filename, errors='surrogate_or_strict')
+     try:
+         member = tar.getmember(n_filename)
+@@ -1407,7 +1515,7 @@ def _get_json_from_tar_file(b_path, filename):
+     file_contents = ''
+ 
+     with tarfile.open(b_path, mode='r') as collection_tar:
+-        with _get_tar_file_member(collection_tar, filename) as tar_obj:
++        with _get_tar_file_member(collection_tar, filename) as (dummy, tar_obj):
+             bufsize = 65536
+             data = tar_obj.read(bufsize)
+             while data:
+@@ -1419,7 +1527,7 @@ def _get_json_from_tar_file(b_path, filename):
+ 
+ def _get_tar_file_hash(b_path, filename):
+     with tarfile.open(b_path, mode='r') as collection_tar:
+-        with _get_tar_file_member(collection_tar, filename) as tar_obj:
++        with _get_tar_file_member(collection_tar, filename) as (dummy, tar_obj):
+             return _consume_file(tar_obj)
+ 
+ 
+
+
+## Tests and fixtures of the repository
+
+These pieces of the repository's own tests, fixtures and test helpers were gathered for what you changed. They show how this repository builds the objects its tests work on.
+
+### test/units/galaxy/test_collection.py — test_extract_tar_file_outside_dir (starts at line 739)
+```
+def test_extract_tar_file_outside_dir(tmp_path_factory):
+    filename = u'ÅÑŚÌβŁÈ'
+    temp_dir = to_bytes(tmp_path_factory.mktemp('test-%s Collections' % to_native(filename)))
+    tar_file = os.path.join(temp_dir, to_bytes('%s.tar.gz' % filename))
+    data = os.urandom(8)
+
+    tar_filename = '../%s.sh' % filename
+    with tarfile.open(tar_file, 'w:gz') as tfile:
+        b_io = BytesIO(data)
+        tar_info = tarfile.TarInfo(tar_filename)
+        tar_info.size = len(data)
+        tar_info.mode = 0o0644
+        tfile.addfile(tarinfo=tar_info, fileobj=b_io)
+
+    expected = re.escape("Cannot extract tar entry '%s' as it will be placed outside the collection directory"
+                         % to_native(tar_filename))
+    with tarfile.open(tar_file, 'r') as tfile:
+        with pytest.raises(AnsibleError, match=expected):
+            collection._extract_tar_file(tfile, tar_filename, os.path.join(temp_dir, to_bytes(filename)), temp_dir)
+```
+
+### test/units/galaxy/test_collection.py — test_extract_tar_file_missing_member (starts at line 722)
+```
+def test_extract_tar_file_missing_member(tmp_tarfile):
+    temp_dir, tfile, dummy, dummy = tmp_tarfile
+
+    expected = "Collection tar at '%s' does not contain the expected file 'missing'." % to_native(tfile.name)
+    with pytest.raises(AnsibleError, match=expected):
+        collection._extract_tar_file(tfile, 'missing', temp_dir, temp_dir)
+```
+
+### test/units/galaxy/test_collection.py — test_extract_tar_file_invalid_hash (starts at line 714)
+```
+def test_extract_tar_file_invalid_hash(tmp_tarfile):
+    temp_dir, tfile, filename, dummy = tmp_tarfile
+
+    expected = "Checksum mismatch for '%s' inside collection at '%s'" % (to_native(filename), to_native(tfile.name))
+    with pytest.raises(AnsibleError, match=expected):
+        collection._extract_tar_file(tfile, filename, temp_dir, temp_dir, "fakehash")
+```
+
+### test/units/galaxy/test_collection.py — test_extract_tar_file_missing_parent_dir (starts at line 730)
+```
+def test_extract_tar_file_missing_parent_dir(tmp_tarfile):
+    temp_dir, tfile, filename, checksum = tmp_tarfile
+    output_dir = os.path.join(temp_dir, b'output')
+    output_file = os.path.join(output_dir, to_bytes(filename))
+
+    collection._extract_tar_file(tfile, filename, output_dir, temp_dir, checksum)
+    os.path.isfile(output_file)
+```
+
+### test/units/galaxy/test_collection.py — tmp_tarfile (starts at line 89)
+```
+def tmp_tarfile(tmp_path_factory, manifest_info):
+    ''' Creates a temporary tar file for _extract_tar_file tests '''
+    filename = u'ÅÑŚÌβŁÈ'
+    temp_dir = to_bytes(tmp_path_factory.mktemp('test-%s Collections' % to_native(filename)))
+    tar_file = os.path.join(temp_dir, to_bytes('%s.tar.gz' % filename))
+    data = os.urandom(8)
+
+    with tarfile.open(tar_file, 'w:gz') as tfile:
+        b_io = BytesIO(data)
+        tar_info = tarfile.TarInfo(filename)
+        tar_info.size = len(data)
+        tar_info.mode = 0o0644
+        tfile.addfile(tarinfo=tar_info, fileobj=b_io)
+
+        b_data = to_bytes(json.dumps(manifest_info, indent=True), errors='surrogate_or_strict')
+        b_io = BytesIO(b_data)
+        tar_info = tarfile.TarInfo('MANIFEST.json')
+        tar_info.size = len(b_data)
+        tar_info.mode = 0o0644
+        tfile.addfile(tarinfo=tar_info, fileobj=b_io)
+
+    sha256_hash = sha256()
+    sha256_hash.update(data)
+
+    with tarfile.open(tar_file, 'r') as tfile:
+        yield temp_dir, tfile, filename, sha256_hash.hexdigest()
+```
+
+### test/units/galaxy/test_collection_install.py — collection_artifact (starts at line 122)
+```
+def collection_artifact(request, tmp_path_factory):
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+    namespace = 'ansible_namespace'
+    collection = 'collection'
+
+    skeleton_path = os.path.join(os.path.dirname(os.path.split(__file__)[0]), 'cli', 'test_data', 'collection_skeleton')
+    collection_path = os.path.join(test_dir, namespace, collection)
+
+    call_galaxy_cli(['init', '%s.%s' % (namespace, collection), '-c', '--init-path', test_dir,
+                     '--collection-skeleton', skeleton_path])
+    dependencies = getattr(request, 'param', None)
+    if dependencies:
+        galaxy_yml = os.path.join(collection_path, 'galaxy.yml')
+        with open(galaxy_yml, 'rb+') as galaxy_obj:
+            existing_yaml = yaml.safe_load(galaxy_obj)
+            existing_yaml['dependencies'] = dependencies
+
+            galaxy_obj.seek(0)
+            galaxy_obj.write(to_bytes(yaml.safe_dump(existing_yaml)))
+            galaxy_obj.truncate()
+
+    # Create a file with +x in the collection so we can test the permissions
+    execute_path = os.path.join(collection_path, 'runme.sh')
+    with open(execute_path, mode='wb') as fd:
+        fd.write(b"echo hi")
+    os.chmod(execute_path, os.stat(execute_path).st_mode | stat.S_IEXEC)
+
+    call_galaxy_cli(['build', collection_path, '--output-path', test_dir])
+
+    collection_tar = os.path.join(test_dir, '%s-%s-0.1.0.tar.gz' % (namespace, collection))
+    return to_bytes(collection_path), to_bytes(collection_tar)
+```
+
+### lib/ansible/galaxy/collection.py — _extract_tar_dir (starts at line 1416)
+```
+def _extract_tar_dir(tar, dirname, b_dest):
+    """Extracts a directory entry from a collection tar, preserving it as a symlink if it is one."""
+    n_dirname = to_native(dirname, errors='surrogate_or_strict')
+
+    tar_member = None
+    for n_member_name in [n_dirname, n_dirname.rstrip('/') + '/']:
+        try:
+            tar_member = tar.getmember(n_member_name)
+        except KeyError:
+            continue
+        break
+
+    b_dir_path = os.path.join(b_dest, to_bytes(dirname, errors='surrogate_or_strict'))
+
+    if tar_member is not None and tar_member.type == tarfile.SYMTYPE:
+        b_abs_dest = os.path.abspath(b_dest)
+        b_link_name = os.path.abspath(b_dir_path)
+        b_parent_dir = os.path.dirname(b_link_name)
+
+        if not _is_child_path(b_parent_dir, b_abs_dest):
+            raise AnsibleError("Cannot extract tar entry '%s' as it will be placed outside the collection directory"
+                               % n_dirname)
+
+        b_link_target = to_bytes(tar_member.linkname, errors='surrogate_or_strict')
+        if not _is_child_path(b_link_target, b_abs_dest, link_name=b_link_name):
+            raise AnsibleError("Cannot extract symlink '%s' in collection: path points to location outside of "
+                               "collection '%s'" % (n_dirname, to_native(b_link_target, errors='surrogate_or_strict')))
+
+        if not os.path.exists(b_parent_dir):
+            os.makedirs(b_parent_dir, mode=0o0755)
+
+        os.symlink(b_link_target, b_link_name)
+    else:
+        os.makedirs(b_dir_path, mode=0o0755)
+```
+
+### test/units/cli/test_galaxy.py — test_collection_build (starts at line 650)
+```
+def test_collection_build(collection_artifact):
+    tar_path = os.path.join(collection_artifact, 'ansible_test-build_collection-1.0.0.tar.gz')
+    assert tarfile.is_tarfile(tar_path)
+
+    with tarfile.open(tar_path, mode='r') as tar:
+        tar_members = tar.getmembers()
+
+        valid_files = ['MANIFEST.json', 'FILES.json', 'roles', 'docs', 'plugins', 'plugins/README.md', 'README.md',
+                       'runme.sh']
+        assert len(tar_members) == len(valid_files)
+
+        # Verify the uid and gid is 0 and the correct perms are set
+        for member in tar_members:
+            assert member.name in valid_files
+
+            assert member.gid == 0
+            assert member.gname == ''
+            assert member.uid == 0
+            assert member.uname == ''
+            if member.isdir() or member.name == 'runme.sh':
+                assert member.mode == 0o0755
+            else:
+                assert member.mode == 0o0644
+
+        manifest_file = tar.extractfile(tar_members[0])
+        try:
+            manifest = json.loads(to_text(manifest_file.read()))
+        finally:
+            manifest_file.close()
+
+        coll_info = manifest['collection_info']
+        file_manifest = manifest['file_manifest_file']
+        assert manifest['format'] == 1
+        assert len(manifest.keys()) == 3
+
+        assert coll_info['namespace'] == 'ansible_test'
+        assert coll_info['name'] == 'build_collection'
+        assert coll_info['version'] == '1.0.0'
+        assert coll_info['authors'] == ['your name <example@domain.com>']
+        assert coll_info['readme'] == 'README.md'
+        assert coll_info['tags'] == []
+        assert coll_info['description'] == 'your collection description'
+        assert coll_info['license'] == ['GPL-2.0-or-later']
+        assert coll_info['license_file'] is None
+        assert coll_info['dependencies'] == {}
+        assert coll_info['repository'] == 'http://example.com/repository'
+        assert coll_info['documentation'] == 'http://docs.example.com'
+        assert coll_info['homepage'] == 'http://example.com'
+        assert coll_info['issues'] == 'http://example.com/issue/tracker'
+        assert len(coll_info.keys()) == 14
+
+        assert file_manifest['name'] == 'FILES.json'
+        assert file_manifest['ftype'] == 'file'
+        assert file_manifest['chksum_type'] == 'sha256'
+        assert file_manifest['chksum_sha256'] is not None  # Order of keys makes it hard to verify the checksum
+        assert file_manifest['format'] == 1
+        assert len(file_manifest.keys()) == 5
+
+        files_file = tar.extractfile(tar_members[1])
+        try:
+            files = json.loads(to_text(files_file.read()))
+        finally:
+            files_file.close()
+
+        assert len(files['files']) == 7
+        assert files['format'] == 1
+        assert len(files.keys()) == 2
+
+        valid_files_entries = ['.', 'roles', 'docs', 'plugins', 'plugins/README.md', 'README.md', 'runme.sh']
+        for file_entry in files['files']:
+            assert file_entry['name'] in valid_files_entries
+            assert file_entry['format'] == 1
+
+            if file_entry['name'] in ['plugins/README.md', 'runme.sh']:
+                assert file_entry['ftype'] == 'file'
+                assert file_entry['chksum_type'] == 'sha256'
+                # Can't test the actual checksum as the html link changes based on the version or the file contents
+                # don't matter
+                assert file_entry['chksum_sha256'] is not None
+            elif file_entry['name'] == 'README.md':
+                assert file_entry['ftype'] == 'file'
+                assert file_entry['chksum_type'] == 'sha256'
+                assert file_entry['chksum_sha256'] == '6d8b5f9b5d53d346a8cd7638a0ec26e75e8d9773d952162779a49d25da6ef4f5'
+            else:
+                assert file_entry['ftype'] == 'dir'
+                assert file_entry['chksum_type'] is None
+                assert file_entry['chksum_sha256'] is None
+
+            assert len(file_entry.keys()) == 5
+```
+
+### test/units/galaxy/test_collection.py — collection_artifact (starts at line 56)
+```
+def collection_artifact(monkeypatch, tmp_path_factory):
+    ''' Creates a temp collection artifact and mocked open_url instance for publishing tests '''
+    mock_open = MagicMock()
+    monkeypatch.setattr(collection, 'open_url', mock_open)
+
+    mock_uuid = MagicMock()
+    mock_uuid.return_value.hex = 'uuid'
+    monkeypatch.setattr(uuid, 'uuid4', mock_uuid)
+
+    tmp_path = tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections')
+    input_file = to_text(tmp_path / 'collection.tar.gz')
+
+    with tarfile.open(input_file, 'w:gz') as tfile:
+        b_io = BytesIO(b"\x00\x01\x02\x03")
+        tar_info = tarfile.TarInfo('test')
+        tar_info.size = 4
+        tar_info.mode = 0o0644
+        tfile.addfile(tarinfo=tar_info, fileobj=b_io)
+
+    return input_file, mock_open
+```
+
+### test/units/galaxy/test_api.py — collection_artifact (starts at line 41)
+```
+def collection_artifact(tmp_path_factory):
+    ''' Creates a collection artifact tarball that is ready to be published '''
+    output_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Output'))
+
+    tar_path = os.path.join(output_dir, 'namespace-collection-v1.0.0.tar.gz')
+    with tarfile.open(tar_path, 'w:gz') as tfile:
+        b_io = BytesIO(b"\x00\x01\x02\x03")
+        tar_info = tarfile.TarInfo('test')
+        tar_info.size = 4
+        tar_info.mode = 0o0644
+        tfile.addfile(tarinfo=tar_info, fileobj=b_io)
+
+    yield tar_path
+```
+
+### lib/ansible/galaxy/collection.py — _extract_tar_file (starts at line 1452)
+```
+def _extract_tar_file(tar, filename, b_dest, b_temp_path, expected_hash=None):
+    with _get_tar_file_member(tar, filename) as (tar_member, tar_obj):
+        is_symlink = tar_member.type == tarfile.SYMTYPE
+        tmpfile_obj = None
+
+        if is_symlink:
+            actual_hash = _consume_file(tar_obj) if tar_obj is not None else None
+        else:
+            with tempfile.NamedTemporaryFile(dir=b_temp_path, delete=False) as tmpfile_obj:
+                actual_hash = _consume_file(tar_obj, tmpfile_obj)
+
+        if expected_hash and actual_hash != expected_hash:
+            raise AnsibleError("Checksum mismatch for '%s' inside collection at '%s'"
+                               % (to_native(filename, errors='surrogate_or_strict'), to_native(tar.name)))
+
+        b_dest_filepath = os.path.abspath(os.path.join(b_dest, to_bytes(filename, errors='surrogate_or_strict')))
+        b_parent_dir = os.path.dirname(b_dest_filepath)
+        b_abs_dest = os.path.abspath(b_dest)
+        if not _is_child_path(b_parent_dir, b_abs_dest):
+            raise AnsibleError("Cannot extract tar entry '%s' as it will be placed outside the collection directory"
+                               % to_native(filename, errors='surrogate_or_strict'))
+
+        if not os.path.exists(b_parent_dir):
+            # Seems like Galaxy does not validate if all file entries have a corresponding dir ftype entry. This check
+            # makes sure we create the parent directory even if it wasn't set in the metadata.
+            os.makedirs(b_parent_dir, mode=0o0755)
+
+        if is_symlink:
+            b_link_target = to_bytes(tar_member.linkname, errors='surrogate_or_strict')
+            if not _is_child_path(b_link_target, b_abs_dest, link_name=b_dest_filepath):
+                raise AnsibleError("Cannot extract symlink '%s' in collection: path points to location outside of "
+                                   "collection '%s'" % (to_native(filename, errors='surrogate_or_strict'),
+                                                        to_native(b_link_target, errors='surrogate_or_strict')))
+
+            os.symlink(b_link_target, b_dest_filepath)
+        else:
+            shutil.move(to_bytes(tmpfile_obj.name, errors='surrogate_or_strict'), b_dest_filepath)
+
+            # Default to rw-r--r-- and only add execute if the tar file has execute.
+            new_mode = 0o644
+            if stat.S_IMODE(tar_member.mode) & stat.S_IXUSR:
+                new_mode |= 0o0111
+
+            os.chmod(b_dest_filepath, new_mode)
+```
+
+### lib/ansible/galaxy/collection.py — _build_collection_tar (starts at line 1052)
+```
+def _build_collection_tar(b_collection_path, b_tar_path, collection_manifest, file_manifest):
+    """Build a tar.gz collection artifact from the manifest data."""
+    files_manifest_json = to_bytes(json.dumps(file_manifest, indent=True), errors='surrogate_or_strict')
+    collection_manifest['file_manifest_file']['chksum_sha256'] = secure_hash_s(files_manifest_json, hash_func=sha256)
+    collection_manifest_json = to_bytes(json.dumps(collection_manifest, indent=True), errors='surrogate_or_strict')
+
+    with _tempdir() as b_temp_path:
+        b_tar_filepath = os.path.join(b_temp_path, os.path.basename(b_tar_path))
+
+        with tarfile.open(b_tar_filepath, mode='w:gz') as tar_file:
+            # Add the MANIFEST.json and FILES.json file to the archive
+            for name, b in [('MANIFEST.json', collection_manifest_json), ('FILES.json', files_manifest_json)]:
+                b_io = BytesIO(b)
+                tar_info = tarfile.TarInfo(name)
+                tar_info.size = len(b)
+                tar_info.mtime = time.time()
+                tar_info.mode = 0o0644
+                tar_file.addfile(tarinfo=tar_info, fileobj=b_io)
+
+            b_real_collection_path = os.path.realpath(b_collection_path)
+
+            for file_info in file_manifest['files']:
+                if file_info['name'] == '.':
+                    continue
+
+                # arcname expects a native string, cannot be bytes
+                filename = to_native(file_info['name'], errors='surrogate_or_strict')
+                b_src_path = os.path.join(b_collection_path, to_bytes(filename, errors='surrogate_or_strict'))
+
+                def reset_stat(tarinfo):
+                    if tarinfo.type != tarfile.SYMTYPE:
+                        existing_is_exec = tarinfo.mode & stat.S_IXUSR
+                        tarinfo.mode = 0o0755 if existing_is_exec or tarinfo.isdir() else 0o0644
+                    tarinfo.uid = tarinfo.gid = 0
+                    tarinfo.uname = tarinfo.gname = ''
+                    return tarinfo
+
+                if os.path.islink(b_src_path):
+                    b_link_target = os.path.realpath(b_src_path)
+
+                    if _is_child_path(b_link_target, b_real_collection_path):
+                        # Preserve symlinks that point inside the collection as a relative symlink.
+                        b_link_dir = os.path.realpath(os.path.dirname(b_src_path))
+                        b_rel_link = os.path.relpath(b_link_target, b_link_dir)
+                        n_rel_link = to_native(b_rel_link, errors='surrogate_or_strict').replace(os.path.sep, '/')
+
+                        tar_info = tarfile.TarInfo(filename)
+                        tar_info.type = tarfile.SYMTYPE
+                        tar_info.linkname = n_rel_link
+                        tar_info.mtime = time.time()
+                        tar_info = reset_stat(tar_info)
+                        tar_file.addfile(tarinfo=tar_info)
+
+                        continue
+
+                # Regular file/dir or a symlink pointing outside the collection, add the resolved path.
+                tar_file.add(os.path.realpath(b_src_path), arcname=filename, recursive=False, filter=reset_stat)
+
+        shutil.copy(b_tar_filepath, b_tar_path)
+        collection_name = "%s.%s" % (collection_manifest['collection_info']['namespace'],
+                                     collection_manifest['collection_info']['name'])
+        display.display('Created collection for %s at %s' % (collection_name, to_text(b_tar_path)))
+```
+
+### test/units/galaxy/test_collection_install.py — test_build_requirement_from_tar_no_files (starts at line 297)
+```
+def test_build_requirement_from_tar_no_files(tmp_path_factory):
+    test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+
+    json_data = to_bytes(json.dumps(
+        {
+            'collection_info': {},
+        }
+    ))
+
+    tar_path = os.path.join(test_dir, b'ansible-collections.tar.gz')
+    with tarfile.open(tar_path, 'w:gz') as tfile:
+        b_io = BytesIO(json_data)
+        tar_info = tarfile.TarInfo('MANIFEST.json')
+        tar_info.size = len(json_data)
+        tar_info.mode = 0o0644
+        tfile.addfile(tarinfo=tar_info, fileobj=b_io)
+
+    expected = "Collection at '%s' does not contain the required file FILES.json." % to_native(tar_path)
+    with pytest.raises(AnsibleError, match=expected):
+        collection.CollectionRequirement.from_tar(tar_path, True, True)
+```
+
+### test/units/galaxy/test_collection_install.py — test_build_requirement_from_tar_no_manifest (starts at line 274)
+```
+def test_build_requirement_from_tar_no_manifest(tmp_path_factory):
+    test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+
+    json_data = to_bytes(json.dumps(
+        {
+            'files': [],
+            'format': 1,
+        }
+    ))
+
+    tar_path = os.path.join(test_dir, b'ansible-collections.tar.gz')
+    with tarfile.open(tar_path, 'w:gz') as tfile:
+        b_io = BytesIO(json_data)
+        tar_info = tarfile.TarInfo('FILES.json')
+        tar_info.size = len(json_data)
+        tar_info.mode = 0o0644
+        tfile.addfile(tarinfo=tar_info, fileobj=b_io)
+
+    expected = "Collection at '%s' does not contain the required file MANIFEST.json." % to_native(tar_path)
+    with pytest.raises(AnsibleError, match=expected):
+        collection.CollectionRequirement.from_tar(tar_path, True, True)
+```
+
+### test/units/galaxy/test_collection_install.py — test_install_collections_from_tar (starts at line 697)
+```
+def test_install_collections_from_tar(collection_artifact, monkeypatch):
+    collection_path, collection_tar = collection_artifact
+    temp_path = os.path.split(collection_tar)[0]
+    shutil.rmtree(collection_path)
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'display', mock_display)
+
+    collection.install_collections([(to_text(collection_tar), '*', None, None)], to_text(temp_path),
+                                   [u'https://galaxy.ansible.com'], True, False, False, False, False)
+
+    assert os.path.isdir(collection_path)
+
+    actual_files = os.listdir(collection_path)
+    actual_files.sort()
+    assert actual_files == [b'FILES.json', b'MANIFEST.json', b'README.md', b'docs', b'playbooks', b'plugins', b'roles',
+                            b'runme.sh']
+
+    with open(os.path.join(collection_path, b'MANIFEST.json'), 'rb') as manifest_obj:
+        actual_manifest = json.loads(to_text(manifest_obj.read()))
+
+    assert actual_manifest['collection_info']['namespace'] == 'ansible_namespace'
+    assert actual_manifest['collection_info']['name'] == 'collection'
+    assert actual_manifest['collection_info']['version'] == '0.1.0'
+
+    # Filter out the progress cursor display calls.
+    display_msgs = [m[1][0] for m in mock_display.mock_calls if 'newline' not in m[2] and len(m[1]) == 1]
+    assert len(display_msgs) == 3
+    assert display_msgs[0] == "Process install dependency map"
+    assert display_msgs[1] == "Starting collection install process"
+    assert display_msgs[2] == "Installing 'ansible_namespace.collection:0.1.0' to '%s'" % to_text(collection_path)
+```
+
+### lib/ansible/galaxy/collection.py — install_artifact (starts at line 253)
+```
+def install_artifact(self, b_collection_path, b_temp_path):
+
+        try:
+            with tarfile.open(self.b_path, mode='r') as collection_tar:
+                files_member_obj = collection_tar.getmember('FILES.json')
+                with _tarfile_extract(collection_tar, files_member_obj) as (dummy, files_obj):
+                    files = json.loads(to_text(files_obj.read(), errors='surrogate_or_strict'))
+
+                _extract_tar_file(collection_tar, 'MANIFEST.json', b_collection_path, b_temp_path)
+                _extract_tar_file(collection_tar, 'FILES.json', b_collection_path, b_temp_path)
+
+                for file_info in files['files']:
+                    file_name = file_info['name']
+                    if file_name == '.':
+                        continue
+
+                    if file_info['ftype'] == 'file':
+                        _extract_tar_file(collection_tar, file_name, b_collection_path, b_temp_path,
+                                          expected_hash=file_info['chksum_sha256'])
+                    else:
+                        _extract_tar_dir(collection_tar, file_name, b_collection_path)
+        except Exception:
+            # Ensure we don't leave the dir behind in case of a failure.
+            shutil.rmtree(b_collection_path)
+
+            b_namespace_path = os.path.dirname(b_collection_path)
+            if not os.listdir(b_namespace_path):
+                os.rmdir(b_namespace_path)
+
+            raise
+```
+
+### test/units/galaxy/test_collection.py — test_get_nonexistent_tar_file_member (starts at line 964)
+```
+def test_get_nonexistent_tar_file_member(tmp_tarfile):
+    temp_dir, tfile, filename, checksum = tmp_tarfile
+
+    file_does_not_exist = filename + 'nonexistent'
+
+    with pytest.raises(AnsibleError) as err:
+        collection._get_tar_file_member(tfile, file_does_not_exist)
+
+    assert to_text(err.value.message) == "Collection tar at '%s' does not contain the expected file '%s'." % (to_text(tfile.name), file_does_not_exist)
+```
+
+### lib/ansible/galaxy/collection.py — install
+```
+def install(self, path, b_temp_path):
+        if self.skip:
+            display.display("Skipping '%s' as it is already installed" % to_text(self))
+            return
+
+        # Install if it is not
+        collection_path = os.path.join(path, self.namespace, self.name)
+        b_collection_path = to_bytes(collection_path, errors='surrogate_or_strict')
+        display.display("Installing '%s:%s' to '%s'" % (to_text(self), self.latest_version, collection_path))
+
+        if self.b_path is None:
+            self.b_path = self.download(b_temp_path)
+
+        if os.path.exists(b_collection_path):
+            shutil.rmtree(b_collection_path)
+
+        if os.path.isfile(self.b_path):
+            self.install_artifact(b_collection_path, b_temp_path)
+        else:
+            self.install_scm(b_collection_path)
+```
+
+### test/units/galaxy/test_collection.py — test_get_tar_file_hash
+```
+def test_get_tar_file_hash(tmp_tarfile):
+    temp_dir, tfile, filename, checksum = tmp_tarfile
+
+    assert checksum == collection._get_tar_file_hash(tfile.name, filename)
+```
+
+### test/units/galaxy/test_collection.py — test_get_tar_file_member
+```
+def test_get_tar_file_member(tmp_tarfile):
+
+    temp_dir, tfile, filename, checksum = tmp_tarfile
+
+    with collection._get_tar_file_member(tfile, filename) as tar_file_obj:
+        assert isinstance(tar_file_obj, tarfile.ExFileObject)
+```
+
+### test/units/galaxy/test_collection_install.py — <module>
+```
+# -*- coding: utf-8 -*-
+# Copyright: (c) 2019, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 7-8 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @7) …
+import copy
+import json
+import os
+import pytest
+import re
+import shutil
+import stat
+import tarfile
+import yaml
+
+from io import BytesIO, StringIO
+from units.compat.mock import MagicMock
+
+import ansible.module_utils.six.moves.urllib.error as urllib_error
+
+from ansible import context
+from ansible.cli.galaxy import GalaxyCLI
+from ansible.errors import AnsibleError
+from ansible.galaxy import collection, api
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.utils import context_objects as co
+from ansible.utils.display import Display
+# … lines 31-113 elided by DevLoops (extracted as separate symbols: call_galaxy_cli [FunctionDef] @33, artifact_json [FunctionDef] @42, artifact_versions_json [FunctionDef] @60, error_json [FunctionDef] @92) …
+@pytest.fixture(autouse='function')
+# … lines 115-120 elided by DevLoops (extracted as separate symbols: reset_cli_args [FunctionDef] @115) …
+@pytest.fixture()
+# … lines 122-154 elided by DevLoops (extracted as separate symbols: collection_artifact [FunctionDef] @122) …
+@pytest.fixture()
+# … lines 156-174 elided by DevLoops (extracted as separate symbols: galaxy_server [FunctionDef] @156, test_build_requirement_from_path [FunctionDef] @162) …
+@pytest.mark.parametrize('version', ['1.1.1', '1.1.0', '1.0.0'])
+# … lines 176-526 elided by DevLoops (extracted as separate symbols: test_build_requirement_from_path_with_manifest [FunctionDef] @176, test_build_requirement_from_path_invalid_manifest [FunctionDef] @204, test_build_requirement_from_path_no_version [FunctionDef] @214, test_build_requirement_from_tar [FunctionDef] @250, test_build_requirement_from_tar_fail_not_tar [FunctionDef] @263, test_build_requirement_from_tar_no_manifest [FunctionDef] @274, test_build_requirement_from_tar_no_files [FunctionDef] @297, test_build_requirement_from_tar_invalid_manifest [FunctionDef] @319, +9 more) …
+@pytest.mark.parametrize('versions, requirement, expected_filter, expected_latest', [
+    [['1.0.0', '1.0.1'], '*', ['1.0.0', '1.0.1'], '1.0.1'],
+    [['1.0.0', '1.0.5', '1.1.0'], '>1.0.0,<1.1.0', ['1.0.5'], '1.0.5'],
+    [['1.0.0', '1.0.5', '1.1.0'], '>1.0.0,<=1.0.5', ['1.0.5'], '1.0.5'],
+    [['1.0.0', '1.0.5', '1.1.0'], '>=1.1.0', ['1.1.0'], '1.1.0'],
+    [['1.0.0', '1.0.5', '1.1.0'], '!=1.1.0', ['1.0.0', '1.0.5'], '1.0.5'],
+    [['1.0.0', '1.0.5', '1.1.0'], '==1.0.5', ['1.0.5'], '1.0.5'],
+    [['1.0.0', '1.0.5', '1.1.0'], '1.0.5', ['1.0.5'], '1.0.5'],
+    [['1.0.0', '2.0.0', '3.0.0'], '>=2', ['2.0.0', '3.0.0'], '3.0.0'],
+])
+# … lines 537-778 elided by DevLoops (extracted as separate symbols: test_add_collection_requirements [FunctionDef] @537, test_add_collection_requirement_to_unknown_installed_version [FunctionDef] @544, test_add_collection_wildcard_requirement_to_unknown_installed_version [FunctionDef] @560, test_add_collection_requirement_with_conflict [FunctionDef] @569, test_add_requirement_to_existing_collection_with_conflict [FunctionDef] @579, test_add_requirement_to_installed_collection_with_conflict [FunctionDef] @591, test_add_requirement_to_installed_collection_with_conflict_as_dep [FunctionDef] @602, test_install_skipped_collection [FunctionDef] @613, +5 more) …
+# Makes sure we don't get stuck in some recursive loop
+@pytest.mark.parametrize('collection_artifact', [
+    {'ansible_namespace.collection': '>=0.0.1'},
+], indirect=True)
+# … lines 783-813 elided by DevLoops (extracted as separate symbols: test_install_collection_with_circular_dependency [FunctionDef] @783) …
+```
+
+### test/units/galaxy/test_collection_install.py — test_build_requirement_from_tar_fail_not_tar
+```
+def test_build_requirement_from_tar_fail_not_tar(tmp_path_factory):
+    test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+    test_file = os.path.join(test_dir, b'fake.tar.gz')
+    with open(test_file, 'wb') as test_obj:
+        test_obj.write(b"\x00\x01\x02\x03")
+
+    expected = "Collection artifact at '%s' is not a valid tar file." % to_native(test_file)
+    with pytest.raises(AnsibleError, match=expected):
+        collection.CollectionRequirement.from_tar(test_file, True, True)
+```
+
+### test/units/galaxy/test_collection_install.py — test_build_requirement_from_tar_invalid_manifest
+```
+def test_build_requirement_from_tar_invalid_manifest(tmp_path_factory):
+    test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+
+    json_data = b"not a json"
+
+    tar_path = os.path.join(test_dir, b'ansible-collections.tar.gz')
+    with tarfile.open(tar_path, 'w:gz') as tfile:
+        b_io = BytesIO(json_data)
+        tar_info = tarfile.TarInfo('MANIFEST.json')
+        tar_info.size = len(json_data)
+        tar_info.mode = 0o0644
+        tfile.addfile(tarinfo=tar_info, fileobj=b_io)
+
+    expected = "Collection tar file member MANIFEST.json does not contain a valid json string."
+    with pytest.raises(AnsibleError, match=expected):
+        collection.CollectionRequirement.from_tar(tar_path, True, True)
+```
+
+### test/units/galaxy/test_api.py — <module>
+```
+# -*- coding: utf-8 -*-
+# Copyright: (c) 2019, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 7-8 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @7) …
+import json
+import os
+import re
+import pytest
+import tarfile
+import tempfile
+import time
+
+from io import BytesIO, StringIO
+from units.compat.mock import MagicMock
+
+from ansible import context
+from ansible.errors import AnsibleError
+from ansible.galaxy import api as galaxy_api
+from ansible.galaxy.api import CollectionVersionMetadata, GalaxyAPI, GalaxyError
+from ansible.galaxy.token import BasicAuthToken, GalaxyToken, KeycloakToken
+from ansible.module_utils._text import to_native, to_text
+from ansible.module_utils.six.moves.urllib import error as urllib_error
+from ansible.utils import context_objects as co
+from ansible.utils.display import Display
+
+@pytest.fixture(autouse='function')
+# … lines 32-39 elided by DevLoops (extracted as separate symbols: reset_cli_args [FunctionDef] @32) …
+@pytest.fixture()
+# … lines 41-275 elided by DevLoops (extracted as separate symbols: collection_artifact [FunctionDef] @41, get_test_galaxy_api [FunctionDef] @56, test_api_no_auth [FunctionDef] @68, test_api_no_auth_but_required [FunctionDef] @75, test_api_token_auth [FunctionDef] @82, test_api_token_auth_with_token_type [FunctionDef] @90, test_api_token_auth_with_v3_url [FunctionDef] @101, test_api_token_auth_with_v2_url [FunctionDef] @112, +11 more) …
+@pytest.mark.parametrize('api_version, collection_url', [
+    ('v2', 'collections'),
+    ('v3', 'artifacts/collections'),
+])
+# … lines 280-298 elided by DevLoops (extracted as separate symbols: test_publish_collection [FunctionDef] @280) …
+@pytest.mark.parametrize('api_version, collection_url, response, expected', [
+    ('v2', 'collections', {},
+     'Error when publishing collection to test (%s) (HTTP Code: 500, Message: msg Code: Unknown)'),
+    ('v2', 'collections', {
+        'message': u'Galaxy error messäge',
+        'code': 'GWE002',
+    }, u'Error when publishing collection to test (%s) (HTTP Code: 500, Message: Galaxy error messäge Code: GWE002)'),
+    ('v3', 'artifact/collections', {},
+     'Error when publishing collection to test (%s) (HTTP Code: 500, Message: msg Code: Unknown)'),
+    ('v3', 'artifact/collections', {
+        'errors': [
+            {
+                'code': 'conflict.collection_exists',
+                'detail': 'Collection "mynamespace-mycollection-4.1.1" already exists.',
+                'title': 'Conflict.',
+                'status': '400',
+            },
+            {
+                'code': 'quantum_improbability',
+                'title': u'Rändom(?) quantum improbability.',
+                'source': {'parameter': 'the_arrow_of_time'},
+                'meta': {'remediation': 'Try again before'},
+            },
+        ],
+    }, u'Error when publishing collection to test (%s) (HTTP Code: 500, Message: Collection '
+       u'"mynamespace-mycollection-4.1.1" already exists. Code: conflict.collection_exists), (HTTP Code: 500, '
+       u'Message: Rändom(?) quantum improbability. Code: quantum_improbability)')
+])
+# … lines 327-340 elided by DevLoops (extracted as separate symbols: test_publish_failure [FunctionDef] @327) …
+@pytest.mark.parametrize('server_url, api_version, token_type, token_ins, import_uri, full_import_uri', [
+    ('https://galaxy.server.com/api', 'v2', 'Token', GalaxyToken('my token'),
+     '1234',
+     'https://galaxy.server.com/api/v2/collection-imports/1234/'),
+    ('https://galaxy.server.com/api/automation-hub/', 'v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'),
+     '1234',
+     'https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/'),
+])
+# … lines 349-373 elided by DevLoops (extracted as separate symbols: test_wait_import_task [FunctionDef] @349) …
+@pytest.mark.parametrize('server_url, api_version, token_type, token_ins, import_uri, full_import_uri', [
+    ('https://galaxy.server.com/api/', 'v2', 'Token', GalaxyToken('my token'),
+     '1234',
+     'https://galaxy.server.com/api/v2/collection-imports/1234/'),
+    ('https://galaxy.server.com/api/automation-hub', 'v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'),
+     '1234',
+     'https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/'),
+])
+# … lines 382-420 elided by DevLoops (extracted as separate symbols: test_wait_import_task_multiple_requests [FunctionDef] @382) …
+@pytest.mark.parametrize('server_url, api_version, token_type, token_ins, import_uri, full_import_uri,', [
+    ('https://galaxy.server.com/api/', 'v2', 'Token', GalaxyToken('my token'),
+     '1234',
+     'https://galaxy.server.com/api/v2/collection-imports/1234/'),
+    ('https://galaxy.server.com/api/automation-hub/', 'v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'),
+     '1234',
+     'https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/'),
+])
+# … lines 429-497 elided by DevLoops (extracted as separate symbols: test_wait_import_task_with_failure [FunctionDef] @429) …
+@pytest.mark.parametrize('server_url, api_version, token_type, token_ins, import_uri, full_import_uri', [
+    ('https://galaxy.server.com/api/', 'v2', 'Token', GalaxyToken('my_token'),
+     '1234',
+     'https://galaxy.server.com/api/v2/collection-imports/1234/'),
+    ('https://galaxy.server.com/api/automation-hub/', 'v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'),
+     '1234',
+     'https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/'),
+])
+# … lines 506-570 elided by DevLoops (extracted as separate symbols: test_wait_import_task_with_failure_no_error [FunctionDef] @506) …
+@pytest.mark.parametrize('server_url, api_version, token_type, token_ins, import_uri, full_import_uri', [
+    ('https://galaxy.server.com/api', 'v2', 'Token', GalaxyToken('my token'),
+     '1234',
+     'https://galaxy.server.com/api/v2/collection-imports/1234/'),
+    ('https://galaxy.server.com/api/automation-hub', 'v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'),
+     '1234',
+     'https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/'),
+])
+# … lines 579-628 elided by DevLoops (extracted as separate symbols: test_wait_import_task_timeout [FunctionDef] @579) …
+@pytest.mark.parametrize('api_version, token_type, version, token_ins', [
+    ('v2', None, 'v2.1.13', None),
+    ('v3', 'Bearer', 'v1.0.0', KeycloakToken(auth_url='https://api.test/api/automation-hub/')),
+])
+# … lines 633-680 elided by DevLoops (extracted as separate symbols: test_get_collection_version_metadata_no_version [FunctionDef] @633) …
+@pytest.mark.parametrize('api_version, token_type, token_ins, response', [
+    ('v2', None, None, {
+        'count': 2,
+        'next': None,
+        'previous': None,
+        'results': [
+            {
+                'version': '1.0.0',
+                'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.0',
+            },
+            {
+                'version': '1.0.1',
+                'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.1',
+            },
+        ],
+    }),
+    # TODO: Verify this once Automation Hub is actually out
+    ('v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'), {
+        'count': 2,
+        'next': None,
+        'previous': None,
+        'data': [
+            {
+                'version': '1.0.0',
+                'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.0',
+            },
+            {
+                'version': '1.0.1',
+                'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.1',
+            },
+        ],
+    }),
+])
+# … lines 714-737 elided by DevLoops (extracted as separate symbols: test_get_collection_versions [FunctionDef] @714) …
+@pytest.mark.parametrize('api_version, token_type, token_ins, responses', [
+    ('v2', None, None, [
+        {
+            'count': 6,
+            'next': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/?page=2',
+            'previous': None,
+            'results': [
+                {
+                    'version': '1.0.0',
+                    'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.0',
+                },
+                {
+                    'version': '1.0.1',
+                    'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.1',
+                },
+            ],
+        },
+        {
+            'count': 6,
+            'next': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/?page=3',
+            'previous': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions',
+            'results': [
+                {
+                    'version': '1.0.2',
+                    'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.2',
+                },
+                {
+                    'version': '1.0.3',
+                    'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.3',
+                },
+            ],
+        },
+        {
+            'count': 6,
+            'next': None,
+            'previous': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/?page=2',
+            'results': [
+                {
+                    'version': '1.0.4',
+                    'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.4',
+                },
+                {
+                    'version': '1.0.5',
+                    'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.5',
+                },
+            ],
+        },
+    ]),
+    ('v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'), [
+        {
+            'count': 6,
+            'links': {
+                'next': '/api/v3/collections/namespace/collection/versions/?page=2',
+                'previous': None,
+            },
+            'data': [
+                {
+                    'version': '1.0.0',
+                    'href': '/api/v3/collections/namespace/collection/versions/1.0.0',
+                },
+                {
+                    'version': '1.0.1',
+                    'href': '/api/v3/collections/namespace/collection/versions/1.0.1',
+                },
+            ],
+        },
+        {
+            'count': 6,
+            'links': {
+                'next': '/api/v3/collections/namespace/collection/versions/?page=3',
+                'previous': '/api/v3/collections/namespace/collection/versions',
+            },
+            'data': [
+                {
+                    'version': '1.0.2',
+                    'href': '/api/v3/collections/namespace/collection/versions/1.0.2',
+                },
+                {
+                    'version': '1.0.3',
+                    'href': '/api/v3/collections/namespace/collection/versions/1.0.3',
+                },
+            ],
+        },
+        {
+            'count': 6,
+            'links': {
+                'next': None,
+                'previous': '/api/v3/collections/namespace/collection/versions/?page=2',
+            },
+            'data': [
+                {
+                    'version': '1.0.4',
+                    'href': '/api/v3/collections/namespace/collection/versions/1.0.4',
+                },
+                {
+                    'version': '1.0.5',
+                    'href': '/api/v3/collections/namespace/collection/versions/1.0.5',
+                },
+            ],
+        },
+    ]),
+])
+# … lines 840-868 elided by DevLoops (extracted as separate symbols: test_get_collection_versions_pagination [FunctionDef] @840) …
+@pytest.mark.parametrize('responses', [
+    [
+        {
+            'count': 2,
+            'results': [{'name': '3.5.1', }, {'name': '3.5.2'}],
+            'next_link': None,
+            'next': None,
+            'previous_link': None,
+            'previous': None
+        },
+    ],
+    [
+        {
+            'count': 2,
+            'results': [{'name': '3.5.1'}],
+            'next_link': '/api/v1/roles/432/versions/?page=2&page_size=50',
+            'next': '/roles/432/versions/?page=2&page_size=50',
+            'previous_link': None,
+            'previous': None
+        },
+        {
+            'count': 2,
+            'results': [{'name': '3.5.2'}],
+            'next_link': None,
+            'next': None,
+            'previous_link': '/api/v1/roles/432/versions/?&page_size=50',
+            'previous': '/roles/432/versions/?page_size=50',
+        },
+    ]
+])
+# … lines 899-913 elided by DevLoops (extracted as separate symbols: test_get_role_versions_pagination [FunctionDef] @899) …
+```
+
+### test/units/cli/test_galaxy.py — collection_artifact
+```
+def collection_artifact(collection_skeleton, tmp_path_factory):
+    ''' Creates a collection artifact tarball that is ready to be published and installed '''
+    output_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Output'))
+
+    # Create a file with +x in the collection so we can test the permissions
+    execute_path = os.path.join(collection_skeleton, 'runme.sh')
+    with open(execute_path, mode='wb') as fd:
+        fd.write(b"echo hi")
+
+    # S_ISUID should not be present on extraction.
+    os.chmod(execute_path, os.stat(execute_path).st_mode | stat.S_ISUID | stat.S_IEXEC)
+
+    # Because we call GalaxyCLI in collection_skeleton we need to reset the singleton back to None so it uses the new
+    # args, we reset the original args once it is done.
+    orig_cli_args = co.GlobalCLIArgs._Singleton__instance
+    try:
+        co.GlobalCLIArgs._Singleton__instance = None
+        galaxy_args = ['ansible-galaxy', 'collection', 'build', collection_skeleton, '--output-path', output_dir]
+        gc = GalaxyCLI(args=galaxy_args)
+        gc.run()
+
+        yield output_dir
+    finally:
+        co.GlobalCLIArgs._Singleton__instance = orig_cli_args
+```
+
+### test/units/galaxy/test_collection.py — test_get_json_from_tar_file
+```
+def test_get_json_from_tar_file(tmp_tarfile):
+    temp_dir, tfile, filename, checksum = tmp_tarfile
+
+    assert 'MANIFEST.json' in tfile.getnames()
+
+    data = collection._get_json_from_tar_file(tfile.name, 'MANIFEST.json')
+
+    assert isinstance(data, dict)
+```
+
+### test/units/galaxy/test_collection.py — manifest_template
+```
+def manifest_template():
+    def get_manifest_info(namespace='ansible_namespace', name='collection', version='0.1.0'):
+        return {
+            "collection_info": {
+                "namespace": namespace,
+                "name": name,
+                "version": version,
+                "authors": [
+                    "shertel"
+                ],
+                "readme": "README.md",
+                "tags": [
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### test/units/galaxy/test_collection.py — files_manifest_info
+```
+def files_manifest_info():
+    return {
+        "files": [
+            {
+                "name": ".",
+                "ftype": "dir",
+                "chksum_type": None,
+                "chksum_sha256": None,
+                "format": 1
+            },
+            {
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### test/units/cli/test_galaxy.py — <module>
+```
+# -*- coding: utf-8 -*-
+# (c) 2016, Adrian Likins <alikins@redhat.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 21-22 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @21) …
+import ansible
+import json
+import os
+import pytest
+import shutil
+import stat
+import tarfile
+import tempfile
+import yaml
+
+import ansible.constants as C
+from ansible import context
+from ansible.cli.galaxy import GalaxyCLI
+from ansible.galaxy.api import GalaxyAPI
+from ansible.errors import AnsibleError
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.utils import context_objects as co
+from ansible.utils.display import Display
+from units.compat import unittest
+from units.compat.mock import patch, MagicMock
+
+@pytest.fixture(autouse='function')
+# … lines 46-466 elided by DevLoops (extracted as separate symbols: reset_cli_args [FunctionDef] @46, TestGalaxy [ClassDef] @52, setUpClass [FunctionDef] @54, makeTar [FunctionDef] @86, tearDownClass [FunctionDef] @98, setUp [FunctionDef] @113, tearDown [FunctionDef] @118, test_init [FunctionDef] @122, +51 more) …
+@pytest.mark.parametrize('cli_args, expected', [
+    (['ansible-galaxy', 'collection', 'init', 'abc.def'], 0),
+    (['ansible-galaxy', 'collection', 'init', 'abc.def', '-vvv'], 3),
+    (['ansible-galaxy', '-vv', 'collection', 'init', 'abc.def'], 2),
+    # Due to our manual parsing we want to verify that -v set in the sub parser takes precedence. This behaviour is
+    # deprecated and tests should be removed when the code that handles it is removed
+    (['ansible-galaxy', '-vv', 'collection', 'init', 'abc.def', '-v'], 1),
+    (['ansible-galaxy', '-vv', 'collection', 'init', 'abc.def', '-vvvv'], 4),
+    (['ansible-galaxy', '-vvv', 'init', 'name'], 3),
+    (['ansible-galaxy', '-vvvvv', 'init', '-v', 'name'], 1),
+])
+# … lines 478-488 elided by DevLoops (extracted as separate symbols: test_verbosity_arguments [FunctionDef] @478) …
+@pytest.fixture()
+# … lines 490-507 elided by DevLoops (extracted as separate symbols: collection_skeleton [FunctionDef] @490) …
+@pytest.mark.parametrize('collection_skeleton', [
+    ('ansible_test.my_collection', None),
+], indirect=True)
+# … lines 511-535 elided by DevLoops (extracted as separate symbols: test_collection_default [FunctionDef] @511) …
+@pytest.mark.parametrize('collection_skeleton', [
+    ('ansible_test.delete_me_skeleton', os.path.join(os.path.split(__file__)[0], 'test_data', 'collection_skeleton')),
+], indirect=True)
+# … lines 539-578 elided by DevLoops (extracted as separate symbols: test_collection_skeleton [FunctionDef] @539) …
+@pytest.fixture()
+# … lines 580-614 elided by DevLoops (extracted as separate symbols: collection_artifact [FunctionDef] @580, test_invalid_skeleton_path [FunctionDef] @606) …
+@pytest.mark.parametrize("name", [
+    "",
+    "invalid",
+    "hypen-ns.collection",
+    "ns.hyphen-collection",
+    "ns.collection.weird",
+])
+# … lines 622-629 elided by DevLoops (extracted as separate symbols: test_invalid_collection_name_init [FunctionDef] @622) …
+@pytest.mark.parametrize("name, expected", [
+    ("", ""),
+    ("invalid", "invalid"),
+    ("invalid:1.0.0", "invalid"),
+    ("hypen-ns.collection", "hypen-ns.collection"),
+    ("ns.hyphen-collection", "ns.hyphen-collection"),
+    ("ns.collection.weird", "ns.collection.weird"),
+])
+# … lines 638-646 elided by DevLoops (extracted as separate symbols: test_invalid_collection_name_install [FunctionDef] @638) …
+@pytest.mark.parametrize('collection_skeleton', [
+    ('ansible_test.build_collection', None),
+], indirect=True)
+# … lines 650-740 elided by DevLoops (extracted as separate symbols: test_collection_build [FunctionDef] @650) …
+@pytest.fixture()
+# … lines 742-1035 elided by DevLoops (extracted as separate symbols: collection_install [FunctionDef] @742, test_collection_install_with_names [FunctionDef] @753, test_collection_install_with_requirements_file [FunctionDef] @781, test_collection_install_with_relative_path [FunctionDef] @818, test_collection_install_with_unexpanded_path [FunctionDef] @849, test_collection_install_in_collection_dir [FunctionDef] @880, test_collection_install_with_url [FunctionDef] @905, test_collection_install_name_and_requirements_fail [FunctionDef] @928, +8 more) …
+@pytest.fixture()
+# … lines 1037-1049 elided by DevLoops (extracted as separate symbols: requirements_file [FunctionDef] @1037) …
+@pytest.fixture()
+# … lines 1051-1057 elided by DevLoops (extracted as separate symbols: requirements_cli [FunctionDef] @1051) …
+@pytest.mark.parametrize('requirements_file', [None], indirect=True)
+# … lines 1059-1064 elided by DevLoops (extracted as separate symbols: test_parse_requirements_file_that_doesnt_exist [FunctionDef] @1059) …
+@pytest.mark.parametrize('requirements_file', ['not a valid yml file: hi: world'], indirect=True)
+# … lines 1066-1071 elided by DevLoops (extracted as separate symbols: test_parse_requirements_file_that_isnt_yaml [FunctionDef] @1066) …
+@pytest.mark.parametrize('requirements_file', [('''
+# Older role based requirements.yml
+- galaxy.role
+- anotherrole
+''')], indirect=True)
+# … lines 1077-1084 elided by DevLoops (extracted as separate symbols: test_parse_requirements_in_older_format_illega [FunctionDef] @1077) …
+@pytest.mark.parametrize('requirements_file', ['''
+collections:
+- version: 1.0.0
+'''], indirect=True)
+# … lines 1089-1094 elided by DevLoops (extracted as separate symbols: test_parse_requirements_without_mandatory_name_key [FunctionDef] @1089) …
+@pytest.mark.parametrize('requirements_file', [('''
+collections:
+- namespace.collection1
+- namespace.collection2
+'''), ('''
+collections:
+- name: namespace.collection1
+- name: namespace.collection2
+''')], indirect=True)
+# … lines 1104-1113 elided by DevLoops (extracted as separate symbols: test_parse_requirements [FunctionDef] @1104) …
+@pytest.mark.parametrize('requirements_file', ['''
+collections:
+- name: namespace.collection1
+  version: ">=1.0.0,<=2.0.0"
+  source: https://galaxy-dev.ansible.com
+- namespace.collection2'''], indirect=True)
+# … lines 1120-1136 elided by DevLoops (extracted as separate symbols: test_parse_requirements_with_extra_info [FunctionDef] @1120) …
+@pytest.mark.parametrize('requirements_file', ['''
+roles:
+- username.role_name
+- src: username2.role_name2
+- src: ssh://github.com/user/repo
+  scm: git
+
+collections:
+- namespace.collection2
+'''], indirect=True)
+# … lines 1147-1159 elided by DevLoops (extracted as separate symbols: test_parse_requirements_with_roles_and_collections [FunctionDef] @1147) …
+@pytest.mark.parametrize('requirements_file', ['''
+collections:
+- name: namespace.collection
+- name: namespace2.collection2
+  source: https://galaxy-dev.ansible.com/
+- name: namespace3.collection3
+  source: server
+'''], indirect=True)
+# … lines 1168-1186 elided by DevLoops (extracted as separate symbols: test_parse_requirements_with_collection_source [FunctionDef] @1168) …
+@pytest.mark.parametrize('requirements_file', ['''
+- username.included_role
+- src: https://github.com/user/repo
+'''], indirect=True)
+# … lines 1191-1209 elided by DevLoops (extracted as separate symbols: test_parse_requirements_roles_with_include [FunctionDef] @1191) …
+@pytest.mark.parametrize('requirements_file', ['''
+- username.role
+- include: missing.yml
+'''], indirect=True)
+# … lines 1214-1220 elided by DevLoops (extracted as separate symbols: test_parse_requirements_roles_with_include_missing [FunctionDef] @1214) …
+@pytest.mark.parametrize('requirements_file', ['''
+collections:
+- namespace.name
+roles:
+- namespace.name
+'''], indirect=True)
+# … lines 1227-1254 elided by DevLoops (extracted as separate symbols: test_install_implicit_role_with_collections [FunctionDef] @1227) …
+@pytest.mark.parametrize('requirements_file', ['''
+collections:
+- namespace.name
+roles:
+- namespace.name
+'''], indirect=True)
+# … lines 1261-1286 elided by DevLoops (extracted as separate symbols: test_install_explicit_role_with_collections [FunctionDef] @1261) …
+@pytest.mark.parametrize('requirements_file', ['''
+collections:
+- namespace.name
+roles:
+- namespace.name
+'''], indirect=True)
+# … lines 1293-1318 elided by DevLoops (extracted as separate symbols: test_install_role_with_collections_and_path [FunctionDef] @1293) …
+@pytest.mark.parametrize('requirements_file', ['''
+collections:
+- namespace.name
+roles:
+- namespace.name
+'''], indirect=True)
+# … lines 1325-1348 elided by DevLoops (extracted as separate symbols: test_install_collection_with_roles [FunctionDef] @1325) …
+```
+
+### test/units/galaxy/test_collection.py — collection_input
+```
+def collection_input(tmp_path_factory):
+    ''' Creates a collection skeleton directory for build tests '''
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+    namespace = 'ansible_namespace'
+    collection = 'collection'
+    skeleton = os.path.join(os.path.dirname(os.path.split(__file__)[0]), 'cli', 'test_data', 'collection_skeleton')
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'init', '%s.%s' % (namespace, collection),
+                   '-c', '--init-path', test_dir, '--collection-skeleton', skeleton]
+    GalaxyCLI(args=galaxy_args).run()
+    collection_dir = os.path.join(test_dir, namespace, collection)
+    output_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Output'))
+
+    return collection_dir, output_dir
+```
+
+### test/units/galaxy/test_collection_install.py — test_build_requirement_from_tar
+```
+def test_build_requirement_from_tar(collection_artifact):
+    actual = collection.CollectionRequirement.from_tar(collection_artifact[1], True, True)
+
+    assert actual.namespace == u'ansible_namespace'
+    assert actual.name == u'collection'
+    assert actual.b_path == collection_artifact[1]
+    assert actual.api is None
+    assert actual.skip is False
+    assert actual.versions == set([u'0.1.0'])
+    assert actual.latest_version == u'0.1.0'
+    assert actual.dependencies == {}
+```
+
+### test/units/galaxy/test_collection_install.py — test_install_collection
+```
+def test_install_collection(collection_artifact, monkeypatch):
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'display', mock_display)
+
+    collection_tar = collection_artifact[1]
+    output_path = os.path.join(os.path.split(collection_tar)[0], b'output')
+    collection_path = os.path.join(output_path, b'ansible_namespace', b'collection')
+    os.makedirs(os.path.join(collection_path, b'delete_me'))  # Create a folder to verify the install cleans out the dir
+
+    temp_path = os.path.join(os.path.split(collection_tar)[0], b'temp')
+    os.makedirs(temp_path)
+
+    req = collection.CollectionRequirement.from_tar(collection_tar, True, True)
+    req.install(to_text(output_path), temp_path)
+
+    # Ensure the temp directory is empty, nothing is left behind
+    assert os.listdir(temp_path) == []
+
+    actual_files = os.listdir(collection_path)
+    actual_files.sort()
+    assert actual_files == [b'FILES.json', b'MANIFEST.json', b'README.md', b'docs', b'playbooks', b'plugins', b'roles',
+                            b'runme.sh']
+
+    assert stat.S_IMODE(os.stat(os.path.join(collection_path, b'plugins')).st_mode) == 0o0755
+    assert stat.S_IMODE(os.stat(os.path.join(collection_path, b'README.md')).st_mode) == 0o0644
+    assert stat.S_IMODE(os.stat(os.path.join(collection_path, b'runme.sh')).st_mode) == 0o0755
+
+    assert mock_display.call_count == 1
+    assert mock_display.mock_calls[0][1][0] == "Installing 'ansible_namespace.collection:0.1.0' to '%s'" \
+        % to_text(collection_path)
+```
+
+### test/units/galaxy/test_api.py — test_publish_collection
+```
+def test_publish_collection(api_version, collection_url, collection_artifact, monkeypatch):
+    api = get_test_galaxy_api("https://galaxy.ansible.com/api/", api_version)
+
+    mock_call = MagicMock()
+    mock_call.return_value = {'task': 'http://task.url/'}
+    monkeypatch.setattr(api, '_call_galaxy', mock_call)
+
+    actual = api.publish_collection(collection_artifact)
+    assert actual == 'http://task.url/'
+    assert mock_call.call_count == 1
+    assert mock_call.mock_calls[0][1][0] == 'https://galaxy.ansible.com/api/%s/%s/' % (api_version, collection_url)
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### test/integration/targets/ansible-galaxy-collection/files/build_bad_tar.py — files
+```
+files = {
+    'files': [
+        {
+            'name': '.',
+            'ftype': 'dir',
+            'chksum_type': None,
+            'chksum_sha256': None,
+            'format': 1,
+        },
+    ],
+    'format': 1,
+}
+```
+
+### test/units/galaxy/test_collection.py — galaxy_yml
+```
+def galaxy_yml(request, tmp_path_factory):
+    b_test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections'))
+    b_galaxy_yml = os.path.join(b_test_dir, b'galaxy.yml')
+    with open(b_galaxy_yml, 'wb') as galaxy_obj:
+        galaxy_obj.write(to_bytes(request.param))
+
+    yield b_galaxy_yml
+```
+
+### lib/ansible/galaxy/collection.py — from_tar
+```
+def from_tar(b_path, force, parent=None):
+        if not tarfile.is_tarfile(b_path):
+            raise AnsibleError("Collection artifact at '%s' is not a valid tar file." % to_native(b_path))
+
+        info = {}
+        with tarfile.open(b_path, mode='r') as collection_tar:
+            for b_member_name, property_name in CollectionRequirement._FILE_MAPPING:
+                n_member_name = to_native(b_member_name)
+                try:
+                    member = collection_tar.getmember(n_member_name)
+                except KeyError:
+                    raise AnsibleError("Collection at '%s' does not contain the required file %s."
+                                       % (to_native(b_path), n_member_name))
+
+                with _tarfile_extract(collection_tar, member) as (dummy, member_obj):
+                    try:
+                        info[property_name] = json.loads(to_text(member_obj.read(), errors='surrogate_or_strict'))
+                    except ValueError:
+                        raise AnsibleError("Collection tar file member %s does not contain a valid json string."
+                                           % n_member_name)
+
+        meta = info['manifest_file']['collection_info']
+        files = info['files_file']['files']
+
+        namespace = meta['namespace']
+        name = meta['name']
+        version = meta['version']
+        meta = CollectionVersionMetadata(namespace, name, version, None, None, meta['dependencies'])
+
+        if SemanticVersion(version).is_prerelease:
+            allow_pre_release = True
+        else:
+            allow_pre_release = False
+
+        return CollectionRequirement(namespace, name, b_path, None, [version], version, force, parent=parent,
+                                     metadata=meta, files=files, allow_pre_releases=allow_pre_release)
+```
+
+### test/units/galaxy/test_collection_install.py — call_galaxy_cli
+```
+def call_galaxy_cli(args):
+    orig = co.GlobalCLIArgs._Singleton__instance
+    co.GlobalCLIArgs._Singleton__instance = None
+    try:
+        GalaxyCLI(args=['ansible-galaxy', 'collection'] + args).run()
+    finally:
+        co.GlobalCLIArgs._Singleton__instance = orig
+```
+
+### test/units/galaxy/test_collection.py — <module>
+```
+# -*- coding: utf-8 -*-
+# Copyright: (c) 2019, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 7-8 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @7) …
+import json
+import os
+import pytest
+import re
+import tarfile
+import uuid
+
+from hashlib import sha256
+from io import BytesIO
+from units.compat.mock import MagicMock, mock_open, patch
+
+from ansible import context
+from ansible.cli.galaxy import GalaxyCLI
+from ansible.errors import AnsibleError
+from ansible.galaxy import api, collection, token
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.module_utils.six.moves import builtins
+from ansible.utils import context_objects as co
+from ansible.utils.display import Display
+from ansible.utils.hashing import secure_hash_s
+
+@pytest.fixture(autouse='function')
+# … lines 32-37 elided by DevLoops (extracted as separate symbols: reset_cli_args [FunctionDef] @32) …
+@pytest.fixture()
+# … lines 39-54 elided by DevLoops (extracted as separate symbols: collection_input [FunctionDef] @39) …
+@pytest.fixture()
+# … lines 56-77 elided by DevLoops (extracted as separate symbols: collection_artifact [FunctionDef] @56) …
+@pytest.fixture()
+# … lines 79-87 elided by DevLoops (extracted as separate symbols: galaxy_yml [FunctionDef] @79) …
+@pytest.fixture()
+# … lines 89-116 elided by DevLoops (extracted as separate symbols: tmp_tarfile [FunctionDef] @89) …
+@pytest.fixture()
+# … lines 118-124 elided by DevLoops (extracted as separate symbols: galaxy_server [FunctionDef] @118) …
+@pytest.fixture()
+# … lines 126-164 elided by DevLoops (extracted as separate symbols: manifest_template [FunctionDef] @126) …
+@pytest.fixture()
+# … lines 166-169 elided by DevLoops (extracted as separate symbols: manifest_info [FunctionDef] @166) …
+@pytest.fixture()
+# … lines 171-191 elided by DevLoops (extracted as separate symbols: files_manifest_info [FunctionDef] @171) …
+@pytest.fixture()
+# … lines 193-200 elided by DevLoops (extracted as separate symbols: manifest [FunctionDef] @193) …
+@pytest.fixture()
+# … lines 202-267 elided by DevLoops (extracted as separate symbols: mock_collection [FunctionDef] @202, test_build_collection_no_galaxy_yaml [FunctionDef] @220, test_build_existing_output_file [FunctionDef] @228, test_build_existing_output_without_force [FunctionDef] @240, test_build_existing_output_with_force [FunctionDef] @254) …
+@pytest.mark.parametrize('galaxy_yml', [b'namespace: value: broken'], indirect=True)
+# … lines 269-275 elided by DevLoops (extracted as separate symbols: test_invalid_yaml_galaxy_file [FunctionDef] @269) …
+@pytest.mark.parametrize('galaxy_yml', [b'namespace: test_namespace'], indirect=True)
+# … lines 277-284 elided by DevLoops (extracted as separate symbols: test_missing_required_galaxy_key [FunctionDef] @277) …
+@pytest.mark.parametrize('galaxy_yml', [b"""
+namespace: namespace
+name: collection
+authors: Jordan
+version: 0.1.0
+readme: README.md
+invalid: value"""], indirect=True)
+# … lines 292-302 elided by DevLoops (extracted as separate symbols: test_warning_extra_keys [FunctionDef] @292) …
+@pytest.mark.parametrize('galaxy_yml', [b"""
+namespace: namespace
+name: collection
+authors: Jordan
+version: 0.1.0
+readme: README.md"""], indirect=True)
+# … lines 309-326 elided by DevLoops (extracted as separate symbols: test_defaults_galaxy_yml [FunctionDef] @309) …
+@pytest.mark.parametrize('galaxy_yml', [(b"""
+namespace: namespace
+name: collection
+authors: Jordan
+version: 0.1.0
+readme: README.md
+license: MIT"""), (b"""
+namespace: namespace
+name: collection
+authors: Jordan
+version: 0.1.0
+readme: README.md
+license:
+- MIT""")], indirect=True)
+# … lines 341-792 elided by DevLoops (extracted as separate symbols: test_galaxy_yml_list_value [FunctionDef] @341, test_build_ignore_files_and_folders [FunctionDef] @346, test_build_ignore_older_release_in_root [FunctionDef] @388, test_build_ignore_patterns [FunctionDef] @425, test_build_ignore_symlink_target_outside_collection [FunctionDef] @474, test_build_copy_symlink_target_inside_collection [FunctionDef] @492, test_build_with_symlink_inside_collection [FunctionDef] @520, test_publish_no_wait [FunctionDef] @570, +11 more) …
+@patch('ansible.cli.galaxy.GalaxyCLI._parse_requirements_file')
+# … lines 794-802 elided by DevLoops (extracted as separate symbols: test_require_one_of_collections_requirements_with_requirements [FunctionDef] @794) …
+@patch('ansible.cli.galaxy.GalaxyCLI.execute_verify', spec=True)
+# … lines 804-811 elided by DevLoops (extracted as separate symbols: test_call_GalaxyCLI [FunctionDef] @804) …
+@patch('ansible.cli.galaxy.GalaxyCLI.execute_verify')
+# … lines 813-821 elided by DevLoops (extracted as separate symbols: test_call_GalaxyCLI_with_implicit_role [FunctionDef] @813) …
+@patch('ansible.cli.galaxy.GalaxyCLI.execute_verify')
+# … lines 823-831 elided by DevLoops (extracted as separate symbols: test_call_GalaxyCLI_with_role [FunctionDef] @823) …
+@patch('ansible.cli.galaxy.verify_collections', spec=True)
+# … lines 833-848 elided by DevLoops (extracted as separate symbols: test_execute_verify_with_defaults [FunctionDef] @833) …
+@patch('ansible.cli.galaxy.verify_collections', spec=True)
+# … lines 850-1045 elided by DevLoops (extracted as separate symbols: test_execute_verify [FunctionDef] @850, test_verify_file_hash_deleted_file [FunctionDef] @868, test_verify_file_hash_matching_hash [FunctionDef] @891, test_verify_file_hash_mismatching_hash [FunctionDef] @913, test_consume_file [FunctionDef] @938, test_consume_file_and_write_contents [FunctionDef] @944, test_get_tar_file_member [FunctionDef] @956, test_get_nonexistent_tar_file_member [FunctionDef] @964, +5 more) …
+@patch.object(builtins, 'open', mock_open())
+# … lines 1047-1072 elided by DevLoops (extracted as separate symbols: test_verify_modified_manifest [FunctionDef] @1047) …
+@patch.object(builtins, 'open', mock_open())
+# … lines 1074-1099 elided by DevLoops (extracted as separate symbols: test_verify_modified_files_manifest [FunctionDef] @1074) …
+@patch.object(builtins, 'open', mock_open())
+# … lines 1101-1128 elided by DevLoops (extracted as separate symbols: test_verify_modified_files [FunctionDef] @1101) …
+@patch.object(builtins, 'open', mock_open())
+# … lines 1130-1156 elided by DevLoops (extracted as separate symbols: test_verify_identical [FunctionDef] @1130) …
+@patch.object(os.path, 'isdir', return_value=True)
+# … lines 1158-1175 elided by DevLoops (extracted as separate symbols: test_verify_collections_no_version [FunctionDef] @1158) …
+@patch.object(collection.CollectionRequirement, 'verify')
+# … lines 1177-1199 elided by DevLoops (extracted as separate symbols: test_verify_collections_not_installed [FunctionDef] @1177) …
+@patch.object(collection.CollectionRequirement, 'verify')
+# … lines 1201-1227 elided by DevLoops (extracted as separate symbols: test_verify_collections_not_installed_ignore_errors [FunctionDef] @1201) …
+@patch.object(os.path, 'isdir', return_value=True)
+@patch.object(collection.CollectionRequirement, 'verify')
+# … lines 1230-1249 elided by DevLoops (extracted as separate symbols: test_verify_collections_no_remote [FunctionDef] @1230) …
+@patch.object(os.path, 'isdir', return_value=True)
+@patch.object(collection.CollectionRequirement, 'verify')
+# … lines 1252-1317 elided by DevLoops (extracted as separate symbols: test_verify_collections_no_remote_ignore_errors [FunctionDef] @1252, test_verify_collections_tarfile [FunctionDef] @1276, test_verify_collections_path [FunctionDef] @1290, test_verify_collections_url [FunctionDef] @1304) …
+@patch.object(os.path, 'isdir', return_value=True)
+@patch.object(collection.CollectionRequirement, 'verify')
+# … lines 1320-1340 elided by DevLoops (extracted as separate symbols: test_verify_collections_name [FunctionDef] @1320) …
+```
+
+### test/units/galaxy/test_collection_install.py — test_install_collection_with_download
+```
+def test_install_collection_with_download(galaxy_server, collection_artifact, monkeypatch):
+    collection_tar = collection_artifact[1]
+    output_path = os.path.join(os.path.split(collection_tar)[0], b'output')
+    collection_path = os.path.join(output_path, b'ansible_namespace', b'collection')
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'display', mock_display)
+
+    mock_download = MagicMock()
+    mock_download.return_value = collection_tar
+    monkeypatch.setattr(collection, '_download_file', mock_download)
+
+    monkeypatch.setattr(galaxy_server, '_available_api_versions', {'v2': 'v2/'})
+    temp_path = os.path.join(os.path.split(collection_tar)[0], b'temp')
+    os.makedirs(temp_path)
+
+    meta = api.CollectionVersionMetadata('ansible_namespace', 'collection', '0.1.0', 'https://downloadme.com',
+                                         'myhash', {})
+    req = collection.CollectionRequirement('ansible_namespace', 'collection', None, galaxy_server,
+                                           ['0.1.0'], '*', False, metadata=meta)
+    req.install(to_text(output_path), temp_path)
+
+    # Ensure the temp directory is empty, nothing is left behind
+    assert os.listdir(temp_path) == []
+
+    actual_files = os.listdir(collection_path)
+    actual_files.sort()
+    assert actual_files == [b'FILES.json', b'MANIFEST.json', b'README.md', b'docs', b'playbooks', b'plugins', b'roles',
+                            b'runme.sh']
+
+    assert mock_display.call_count == 1
+    assert mock_display.mock_calls[0][1][0] == "Installing 'ansible_namespace.collection:0.1.0' to '%s'" \
+        % to_text(collection_path)
+
+    assert mock_download.call_count == 1
+    assert mock_download.mock_calls[0][1][0] == 'https://downloadme.com'
+    assert mock_download.mock_calls[0][1][1] == temp_path
+    assert mock_download.mock_calls[0][1][2] == 'myhash'
+    assert mock_download.mock_calls[0][1][3] is True
+```
+
+### test/units/galaxy/test_collection_install.py — test_install_collections_existing_without_force
+```
+def test_install_collections_existing_without_force(collection_artifact, monkeypatch):
+    collection_path, collection_tar = collection_artifact
+    temp_path = os.path.split(collection_tar)[0]
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'display', mock_display)
+
+    # If we don't delete collection_path it will think the original build skeleton is installed so we expect a skip
+    collection.install_collections([(to_text(collection_tar), '*', None, None)], to_text(temp_path),
+                                   [u'https://galaxy.ansible.com'], True, False, False, False, False)
+
+    assert os.path.isdir(collection_path)
+
+    actual_files = os.listdir(collection_path)
+    actual_files.sort()
+    assert actual_files == [b'README.md', b'docs', b'galaxy.yml', b'playbooks', b'plugins', b'roles', b'runme.sh']
+
+    # Filter out the progress cursor display calls.
+    display_msgs = [m[1][0] for m in mock_display.mock_calls if 'newline' not in m[2] and len(m[1]) == 1]
+    assert len(display_msgs) == 3
+
+    assert display_msgs[0] == "Process install dependency map"
+    assert display_msgs[1] == "Starting collection install process"
+    assert display_msgs[2] == "Skipping 'ansible_namespace.collection' as it is already installed"
+
+    for msg in display_msgs:
+        assert 'WARNING' not in msg
+```
+
+### test/units/galaxy/test_collection_install.py — test_install_missing_metadata_warning
+```
+def test_install_missing_metadata_warning(collection_artifact, monkeypatch):
+    collection_path, collection_tar = collection_artifact
+    temp_path = os.path.split(collection_tar)[0]
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'display', mock_display)
+
+    for file in [b'MANIFEST.json', b'galaxy.yml']:
+        b_path = os.path.join(collection_path, file)
+        if os.path.isfile(b_path):
+            os.unlink(b_path)
+
+    collection.install_collections([(to_text(collection_tar), '*', None, None)], to_text(temp_path),
+                                   [u'https://galaxy.ansible.com'], True, False, False, False, False)
+
+    display_msgs = [m[1][0] for m in mock_display.mock_calls if 'newline' not in m[2] and len(m[1]) == 1]
+
+    assert 'WARNING' in display_msgs[0]
+```
+
+### test/integration/targets/ansible-galaxy-collection/files/build_bad_tar.py — manifest
+```
+manifest = {
+    'collection_info': {
+        'namespace': 'suspicious',
+        'name': 'test',
+        'version': '1.0.0',
+        'dependencies': {},
+    },
+    'file_manifest_file': {
+        'name': 'FILES.json',
+        'ftype': 'file',
+        'chksum_type': 'sha256',
+        'chksum_sha256': None,
+        'format': 1
+    },
+    'format': 1,
+}
+```
+
+### test/units/galaxy/test_collection_install.py — test_build_requirement_from_path_with_manifest
+```
+def test_build_requirement_from_path_with_manifest(version, collection_artifact):
+    manifest_path = os.path.join(collection_artifact[0], b'MANIFEST.json')
+    manifest_value = json.dumps({
+        'collection_info': {
+            'namespace': 'namespace',
+            'name': 'name',
+            'version': version,
+            'dependencies': {
+                'ansible_namespace.collection': '*'
+            }
+        }
+    })
+    with open(manifest_path, 'wb') as manifest_obj:
+        manifest_obj.write(to_bytes(manifest_value))
+
+    actual = collection.CollectionRequirement.from_path(collection_artifact[0], True)
+
+    # While the folder name suggests a different collection, we treat MANIFEST.json as the source of truth.
+    assert actual.namespace == u'namespace'
+    assert actual.name == u'name'
+    assert actual.b_path == collection_artifact[0]
+    assert actual.api is None
+    assert actual.skip is True
+    assert actual.versions == set([to_text(version)])
+    assert actual.latest_version == to_text(version)
+    assert actual.dependencies == {'ansible_namespace.collection': '*'}
+```
+
+### test/units/galaxy/test_collection_install.py — test_build_requirement_from_path_invalid_manifest
+```
+def test_build_requirement_from_path_invalid_manifest(collection_artifact):
+    manifest_path = os.path.join(collection_artifact[0], b'MANIFEST.json')
+    with open(manifest_path, 'wb') as manifest_obj:
+        manifest_obj.write(b"not json")
+
+    expected = "Collection file at '%s' does not contain a valid json string." % to_native(manifest_path)
+    with pytest.raises(AnsibleError, match=expected):
+        collection.CollectionRequirement.from_path(collection_artifact[0], True)
+```
+
+### test/units/galaxy/test_collection_install.py — test_build_requirement_from_path_no_version
+```
+def test_build_requirement_from_path_no_version(collection_artifact, monkeypatch):
+    manifest_path = os.path.join(collection_artifact[0], b'MANIFEST.json')
+    manifest_value = json.dumps({
+        'collection_info': {
+            'namespace': 'namespace',
+            'name': 'name',
+            'version': '',
+            'dependencies': {}
+        }
+    })
+    with open(manifest_path, 'wb') as manifest_obj:
+        manifest_obj.write(to_bytes(manifest_value))
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'display', mock_display)
+
+    actual = collection.CollectionRequirement.from_path(collection_artifact[0], True)
+
+    # While the folder name suggests a different collection, we treat MANIFEST.json as the source of truth.
+    assert actual.namespace == u'namespace'
+    assert actual.name == u'name'
+    assert actual.b_path == collection_artifact[0]
+    assert actual.api is None
+    assert actual.skip is True
+    assert actual.versions == set(['*'])
+    assert actual.latest_version == u'*'
+    assert actual.dependencies == {}
+
+    assert mock_display.call_count == 1
+
+    actual_warn = ' '.join(mock_display.mock_calls[0][1][0].split('\n'))
+    expected_warn = "Collection at '%s' does not have a valid version set, falling back to '*'. Found version: ''" \
+        % to_text(collection_artifact[0])
+    assert expected_warn in actual_warn
+```
+
+### test/units/galaxy/test_collection_install.py — test_install_collection_with_circular_dependency
+```
+def test_install_collection_with_circular_dependency(collection_artifact, monkeypatch):
+    collection_path, collection_tar = collection_artifact
+    temp_path = os.path.split(collection_tar)[0]
+    shutil.rmtree(collection_path)
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'display', mock_display)
+
+    collection.install_collections([(to_text(collection_tar), '*', None, None)], to_text(temp_path),
+                                   [u'https://galaxy.ansible.com'], True, False, False, False, False)
+
+    assert os.path.isdir(collection_path)
+
+    actual_files = os.listdir(collection_path)
+    actual_files.sort()
+    assert actual_files == [b'FILES.json', b'MANIFEST.json', b'README.md', b'docs', b'playbooks', b'plugins', b'roles',
+                            b'runme.sh']
+
+    with open(os.path.join(collection_path, b'MANIFEST.json'), 'rb') as manifest_obj:
+        actual_manifest = json.loads(to_text(manifest_obj.read()))
+
+    assert actual_manifest['collection_info']['namespace'] == 'ansible_namespace'
+    assert actual_manifest['collection_info']['name'] == 'collection'
+    assert actual_manifest['collection_info']['version'] == '0.1.0'
+
+    # Filter out the progress cursor display calls.
+    display_msgs = [m[1][0] for m in mock_display.mock_calls if 'newline' not in m[2] and len(m[1]) == 1]
+    assert len(display_msgs) == 3
+    assert display_msgs[0] == "Process install dependency map"
+    assert display_msgs[1] == "Starting collection install process"
+    assert display_msgs[2] == "Installing 'ansible_namespace.collection:0.1.0' to '%s'" % to_text(collection_path)
+```
+
+### test/units/galaxy/test_collection.py — manifest
+```
+def manifest(manifest_info):
+    b_data = to_bytes(json.dumps(manifest_info))
+
+    with patch.object(builtins, 'open', mock_open(read_data=b_data)) as m:
+        with open('MANIFEST.json', mode='rb') as fake_file:
+            yield fake_file, sha256(b_data).hexdigest()
+```
+
+### test/units/galaxy/test_collection_install.py — test_build_requirement_from_path
+```
+def test_build_requirement_from_path(collection_artifact):
+    actual = collection.CollectionRequirement.from_path(collection_artifact[0], True)
+
+    assert actual.namespace == u'ansible_namespace'
+    assert actual.name == u'collection'
+    assert actual.b_path == collection_artifact[0]
+    assert actual.api is None
+    assert actual.skip is True
+    assert actual.versions == set([u'*'])
+    assert actual.latest_version == u'*'
+    assert actual.dependencies == {}
+```
+
+### test/units/cli/test_galaxy.py — collection_skeleton
+```
+def collection_skeleton(request, tmp_path_factory):
+    name, skeleton_path = request.param
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'init', '-c']
+
+    if skeleton_path is not None:
+        galaxy_args += ['--collection-skeleton', skeleton_path]
+
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections'))
+    galaxy_args += ['--init-path', test_dir, name]
+
+    GalaxyCLI(args=galaxy_args).run()
+    namespace_name, collection_name = name.split('.', 1)
+    collection_dir = os.path.join(test_dir, namespace_name, collection_name)
+
+    return collection_dir
+```
+
+### test/integration/targets/ansible-galaxy-collection/files/build_bad_tar.py — <module>
+```
+#!/usr/bin/env python
+
+# Copyright: (c) 2020, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 7-8 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @7) …
+import hashlib
+import io
+import json
+import os
+import sys
+import tarfile
+# … lines 15-66 elided by DevLoops (extracted as separate symbols: manifest [variable] @16, files [variable] @33, add_file [FunctionDef] @47, collection_tar [variable] @66) …
+with tarfile.open(collection_tar, mode='w:gz') as tar_file:
+    add_file(tar_file, '../../outside.sh', b"#!/usr/bin/env bash\necho \"you got pwned\"")
+
+    b_files = json.dumps(files).encode('utf-8')
+    b_files_hash = hashlib.sha256()
+    b_files_hash.update(b_files)
+    manifest['file_manifest_file']['chksum_sha256'] = b_files_hash.hexdigest()
+    add_file(tar_file, 'FILES.json', b_files)
+    add_file(tar_file, 'MANIFEST.json', json.dumps(manifest).encode('utf-8'))
+
+    b_manifest = json.dumps(manifest).encode('utf-8')
+
+    for name, b in [('MANIFEST.json', b_manifest), ('FILES.json', b_files)]:
+        b_io = io.BytesIO(b)
+        tar_info = tarfile.TarInfo(name)
+        tar_info.size = len(b)
+        tar_info.mode = 0o0644
+        tar_file.addfile(tarinfo=tar_info, fileobj=b_io)
+```
+
+### test/integration/targets/ansible-galaxy-collection/tasks/install.yml — <module>
+```
+---
+- name: create test collection install directory - {{ test_name }}
+  file:
+    path: '{{ galaxy_dir }}/ansible_collections'
+    state: directory
+
+- name: install simple collection with implicit path - {{ test_name }}
+  command: ansible-galaxy collection install namespace1.name1 -s '{{ test_server }}' {{ galaxy_verbosity }}
+  environment:
+    ANSIBLE_COLLECTIONS_PATHS: '{{ galaxy_dir }}/ansible_collections'
+  register: install_normal
+
+- name: get installed files of install simple collection with implicit path - {{ test_name }}
+  find:
+    path: '{{ galaxy_dir }}/ansible_collections/namespace1/name1'
+    file_type: file
+  register: install_normal_files
+
+- name: get the manifest of install simple collection with implicit path - {{ test_name }}
+  slurp:
+    path: '{{ galaxy_dir }}/ansible_collections/namespace1/name1/MANIFEST.json'
+  register: install_normal_manifest
+
+- name: assert install simple collection with implicit path - {{ test_name }}
+  assert:
+    that:
+    - '"Installing ''namespace1.name1:1.0.9'' to" in install_normal.stdout'
+    - install_normal_files.files | length == 3
+    - install_normal_files.files[0].path | basename in ['MANIFEST.json', 'FILES.json', 'README.md']
+    - install_normal_files.files[1].path | basename in ['MANIFEST.json', 'FILES.json', 'README.md']
+    - install_normal_files.files[2].path | basename in ['MANIFEST.json', 'FILES.json', 'README.md']
+    - (install_normal_manifest.content | b64decode | from_json).collection_info.version == '1.0.9'
+
+- name: install existing without --force - {{ test_name }}
+  command: ansible-galaxy collection install namespace1.name1 -s '{{ test_server }}' {{ galaxy_verbosity }}
+  environment:
+    ANSIBLE_COLLECTIONS_PATHS: '{{ galaxy_dir }}/ansible_collections'
+  register: install_existing_no_force
+
+- name: assert install existing without --force - {{ test_name }}
+  assert:
+    that:
+    - '"Skipping ''namespace1.name1'' as it is already installed" in install_existing_no_force.stdout'
+
+- name: install existing with --force - {{ test_name }}
+  command: ansible-galaxy collection install namespace1.name1 -s '{{ test_server }}' --force {{ galaxy_verbosity }}
+  environment:
+    ANSIBLE_COLLECTIONS_PATH: '{{ galaxy_dir }}/ansible_collections'
+  register: install_existing_force
+
+- name: assert install existing with --force - {{ test_name }}
+  assert:
+    that:
+    - '"Installing ''namespace1.name1:1.0.9'' to" in install_existing_force.stdout'
+
+- name: remove test installed collection - {{ test_name }}
+  file:
+    path: '{{ galaxy_dir }}/ansible_collections/namespace1'
+    state: absent
+
+- name: install pre-release as explicit version to custom dir - {{ test_name }}
+  command: ansible-galaxy collection install 'namespace1.name1:1.1.0-beta.1' -s '{{ test_server }}' -p '{{ galaxy_dir }}/ansible_collections' {{ galaxy_verbosity }}
+  register: install_prerelease
+
+- name: get result of install pre-release as explicit version to custom dir - {{ test_name }}
+  slurp:
+    path: '{{ galaxy_dir }}/ansible_collections/namespace1/name1/MANIFEST.json'
+  register: install_prerelease_actual
+
+- name: assert install pre-release as explicit version to custom dir - {{ test_name }}
+  assert:
+    that:
+    - '"Installing ''namespace1.name1:1.1.0-beta.1'' to" in install_prerelease.stdout'
+    - (install_prerelease_actual.content | b64decode | from_json).collection_info.version == '1.1.0-beta.1'
+
+- name: Remove beta
+  file:
+    path: '{{ galaxy_dir }}/ansible_collections/namespace1/name1'
+    state: absent
+
+- name: install pre-release version with --pre to custom dir - {{ test_name }}
+  command: ansible-galaxy collection install --pre 'namespace1.name1' -s '{{ test_server }}' -p '{{ galaxy_dir }}/ansible_collections' {{ galaxy_verbosity }}
+  register: install_prerelease
+
+- name: get result of install pre-release version with --pre to custom dir - {{ test_name }}
+  slurp:
+    path: '{{ galaxy_dir }}/ansible_collections/namespace1/name1/MANIFEST.json'
+  register: install_prerelease_actual
+
+- name: assert install pre-release version with --pre to custom dir - {{ test_name }}
+  assert:
+    that:
+    - '"Installing ''namespace1.name1:1.1.0-beta.1'' to" in install_prerelease.stdout'
+    - (install_prerelease_actual.content | b64decode | from_json).collection_info.version == '1.1.0-beta.1'
+
+- name: install multiple collections with dependencies - {{ test_name }}
+  command: ansible-galaxy collection install parent_dep.parent_collection namespace2.name -s {{ test_name }} {{ galaxy_verbosity }}
+  args:
+    chdir: '{{ galaxy_dir }}/ansible_collections'
+  environment:
+    ANSIBLE_COLLECTIONS_PATHS: '{{ galaxy_dir }}/ansible_collections'
+    ANSIBLE_CONFIG: '{{ galaxy_dir }}/ansible.cfg'
+  register: install_multiple_with_dep
+
+- name: get result of install multiple collections with dependencies - {{ test_name }}
+  slurp:
+    path: '{{ galaxy_dir }}/ansible_collections/{{ collection.namespace }}/{{ collection.name }}/MANIFEST.json'
+  register: install_multiple_with_dep_actual
+  loop_control:
+    loop_var: collection
+  loop:
+  - namespace: namespace2
+    name: name
+  - namespace: parent_dep
+    name: parent_collection
+  - namespace: child_dep
+    name: child_collection
+  - namespace: child_dep
+    name: child_dep2
+
+- name: assert install multiple collections with dependencies - {{ test_name }}
+  assert:
+    that:
+    - (install_multiple_with_dep_actual.results[0].content | b64decode | from_json).collection_info.version == '1.0.0'
+    - (install_multiple_with_dep_actual.results[1].content | b64decode | from_json).collection_info.version == '1.0.0'
+    - (install_multiple_with_dep_actual.results[2].content | b64decode | from_json).collection_info.version == '0.9.9'
+    - (install_multiple_with_dep_actual.results[3].content | b64decode | from_json).collection_info.version == '1.2.2'
+
+- name: expect failure with dep resolution failure
+  command:  ansible-galaxy collection install fail_namespace.fail_collection -s {{ test_server }} {{ galaxy_verbosity }}
+  register: fail_dep_mismatch
+  failed_when: '"Cannot meet dependency requirement ''fail_dep2.name:<0.0.5'' for collection fail_namespace.fail_collection" not in fail_dep_mismatch.stderr'
+
+- name: download a collection for an offline install - {{ test_name }}
+  get_url:
+    url: '{{ test_server }}custom/collections/namespace3-name-1.0.0.tar.gz'
+    dest: '{{ galaxy_dir }}/namespace3.tar.gz'
+
+- name: install a collection from a tarball - {{ test_name }}
+  command: ansible-galaxy collection install '{{ galaxy_dir }}/namespace3.tar.gz' {{ galaxy_verbosity }}
+  register: install_tarball
+  environment:
+    ANSIBLE_COLLECTIONS_PATHS: '{{ galaxy_dir }}/ansible_collections'
+
+- name: get result of install collection from a tarball - {{ test_name }}
+  slurp:
+    path: '{{ galaxy_dir }}/ansible_collections/namespace3/name/MANIFEST.json'
+  register: install_tarball_actual
+
+- name: assert install a collection from a tarball - {{ test_name }}
+  assert:
+    that:
+    - '"Installing ''namespace3.name:1.0.0'' to" in install_tarball.stdout'
+    - (install_tarball_actual.content | b64decode | from_json).collection_info.version == '1.0.0'
+
+- name: setup bad tarball - {{ test_name }}
+  script: build_bad_tar.py {{ galaxy_dir | quote }}
+
+- name: fail to install a collection from a bad tarball - {{ test_name }}
+  command: ansible-galaxy collection install '{{ galaxy_dir }}/suspicious-test-1.0.0.tar.gz' {{ galaxy_verbosity }}
+  register: fail_bad_tar
+  failed_when: fail_bad_tar.rc != 1 and "Cannot extract tar entry '../../outside.sh' as it will be placed outside the collection directory" not in fail_bad_tar.stderr
+  environment:
+    ANSIBLE_COLLECTIONS_PATHS: '{{ galaxy_dir }}/ansible_collections'
+
+- name: get result of failed collection install - {{ test_name }}
+  stat:
+    path: '{{ galaxy_dir }}/ansible_collections\suspicious'
+  register: fail_bad_tar_actual
+
+- name: assert result of failed collection install - {{ test_name }}
+  assert:
+    that:
+    - not fail_bad_tar_actual.stat.exists
+
+- name: install a collection from a URI - {{ test_name }}
+  command: ansible-galaxy collection install '{{ test_server }}custom/collections/namespace4-name-1.0.0.tar.gz' {{ galaxy_verbosity }}
+  register: install_uri
+  environment:
+    ANSIBLE_COLLECTIONS_PATHS: '{{ galaxy_dir }}/ansible_collections'
+
+- name: get result of install collection from a URI - {{ test_name }}
+  slurp:
+    path: '{{ galaxy_dir }}/ansible_collections/namespace4/name/MANIFEST.json'
+  register: install_uri_actual
+
+- name: assert install a collection from a URI - {{ test_name }}
+  assert:
+    that:
+    - '"Installing ''namespace4.name:1.0.0'' to" in install_uri.stdout'
+    - (install_uri_actual.content | b64decode | from_json).collection_info.version == '1.0.0'
+
+- name: fail to install a collection with an undefined URL - {{ test_name }}
+  command: ansible-galaxy collection install namespace5.name {{ galaxy_verbosity }}
+  register: fail_undefined_server
+  failed_when: '"No setting was provided for required configuration plugin_type: galaxy_server plugin: undefined" not in fail_undefined_server.stderr'
+  environment:
+    ANSIBLE_GALAXY_SERVER_LIST: undefined
+
+- name: install a collection with an empty server list - {{ test_name }}
+  command: ansible-galaxy collection install namespace5.name -s '{{ test_server }}' {{ galaxy_verbosity }}
+  register: install_empty_server_list
+  environment:
+    ANSIBLE_COLLECTIONS_PATHS: '{{ galaxy_dir }}/ansible_collections'
+    ANSIBLE_GALAXY_SERVER_LIST: ''
+
+- name: get result of a collection with an empty server list - {{ test_name }}
+  slurp:
+    path: '{{ galaxy_dir }}/ansible_collections/namespace5/name/MANIFEST.json'
+  register: install_empty_server_list_actual
+
+- name: assert install a collection with an empty server list - {{ test_name }}
+  assert:
+    that:
+    - '"Installing ''namespace5.name:1.0.0'' to" in install_empty_server_list.stdout'
+    - (install_empty_server_list_actual.content | b64decode | from_json).collection_info.version == '1.0.0'
+
+- name: create test requirements file with both roles and collections - {{ test_name }}
+  copy:
+    content: |
+      collections:
+      - namespace6.name
+      - name: namespace7.name
+      roles:
+      - skip.me
+    dest: '{{ galaxy_dir }}/ansible_collections/requirements-with-role.yml'
+
+# Need to run with -vvv to validate the roles will be skipped msg
+- name: install collections only with requirements-with-role.yml - {{ test_name }}
+  command: ansible-galaxy collection install -r '{{ galaxy_dir }}/ansible_collections/requirements-with-role.yml' -s '{{ test_server }}' -vvv
+  register: install_req_collection
+  environment:
+    ANSIBLE_COLLECTIONS_PATHS: '{{ galaxy_dir }}/ansible_collections'
+
+- name: get result of install collections only with requirements-with-roles.yml - {{ test_name }}
+  slurp:
+    path: '{{ galaxy_dir }}/ansible_collections/{{ collection }}/name/MANIFEST.json'
+  register: install_req_collection_actual
+  loop_control:
+    loop_var: collection
+  loop:
+  - namespace6
+  - namespace7
+
+- name: assert install collections only with requirements-with-role.yml - {{ test_name }}
+  assert:
+    that:
+    - '"contains roles which will be ignored" in install_req_collection.stdout'
+    - '"Installing ''namespace6.name:1.0.0'' to" in install_req_collection.stdout'
+    - '"Installing ''namespace7.name:1.0.0'' to" in install_req_collection.stdout'
+    - (install_req_collection_actual.results[0].content | b64decode | from_json).collection_info.version == '1.0.0'
+    - (install_req_collection_actual.results[1].content | b64decode | from_json).collection_info.version == '1.0.0'
+
+- name: create test requirements file with just collections - {{ test_name }}
+  copy:
+    content: |
+      collections:
+      - namespace8.name
+      - name: namespace9.name
+    dest: '{{ galaxy_dir }}/ansible_collections/requirements.yaml'
+
+- name: install collections with ansible-galaxy install - {{ test_name }}
+  command: ansible-galaxy install -r '{{ galaxy_dir }}/ansible_collections/requirements.yaml' -s '{{ test_server }}'
+  register: install_req
+  environment:
+    ANSIBLE_COLLECTIONS_PATHS: '{{ galaxy_dir }}/ansible_collections'
+
+- name: get result of install collections with ansible-galaxy install - {{ test_name }}
+  slurp:
+    path: '{{ galaxy_dir }}/ansible_collections/{{ collection }}/name/MANIFEST.json'
+  register: install_req_actual
+  loop_control:
+    loop_var: collection
+  loop:
+  - namespace8
+  - namespace9
+
+- name: assert install collections with ansible-galaxy install - {{ test_name }}
+  assert:
+    that:
+    - '"Installing ''namespace8.name:1.0.0'' to" in install_req.stdout'
+    - '"Installing ''namespace9.name:1.0.0'' to" in install_req.stdout'
+    - (install_req_actual.results[0].content | b64decode | from_json).collection_info.version == '1.0.0'
+    - (install_req_actual.results[1].content | b64decode | from_json).collection_info.version == '1.0.0'
+
+- name: remove test collection install directory - {{ test_name }}
+  file:
+    path: '{{ galaxy_dir }}/ansible_collections'
+    state: absent
+```
+
+### test/integration/targets/ansible-galaxy-collection/files/build_bad_tar.py — add_file
+```
+def add_file(tar_file, filename, b_content, update_files=True):
+    tar_info = tarfile.TarInfo(filename)
+    tar_info.size = len(b_content)
+    tar_info.mode = 0o0755
+    tar_file.addfile(tarinfo=tar_info, fileobj=io.BytesIO(b_content))
+
+    if update_files:
+        sha256 = hashlib.sha256()
+        sha256.update(b_content)
+
+        files['files'].append({
+            'name': filename,
+            'ftype': 'file',
+            'chksum_type': 'sha256',
+            'chksum_sha256': sha256.hexdigest(),
+            'format': 1
+        })
+```
+
+### test/units/galaxy/test_collection.py — test_build_ignore_files_and_folders
+```
+def test_build_ignore_files_and_folders(collection_input, monkeypatch):
+    input_dir = collection_input[0]
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'vvv', mock_display)
+
+    git_folder = os.path.join(input_dir, '.git')
+    retry_file = os.path.join(input_dir, 'ansible.retry')
+
+    tests_folder = os.path.join(input_dir, 'tests', 'output')
+    tests_output_file = os.path.join(tests_folder, 'result.txt')
+
+    os.makedirs(git_folder)
+    os.makedirs(tests_folder)
+
+    with open(retry_file, 'w+') as ignore_file:
+        ignore_file.write('random')
+        ignore_file.flush()
+
+    with open(tests_output_file, 'w+') as tests_file:
+        tests_file.write('random')
+        tests_file.flush()
+
+    actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [])
+
+    assert actual['format'] == 1
+    for manifest_entry in actual['files']:
+        assert manifest_entry['name'] not in ['.git', 'ansible.retry', 'galaxy.yml', 'tests/output', 'tests/output/result.txt']
+
+    expected_msgs = [
+        "Skipping '%s/galaxy.yml' for collection build" % to_text(input_dir),
+        "Skipping '%s' for collection build" % to_text(retry_file),
+        "Skipping '%s' for collection build" % to_text(git_folder),
+        "Skipping '%s' for collection build" % to_text(tests_folder),
+    ]
+    assert mock_display.call_count == 4
+    assert mock_display.mock_calls[0][1][0] in expected_msgs
+    assert mock_display.mock_calls[1][1][0] in expected_msgs
+    assert mock_display.mock_calls[2][1][0] in expected_msgs
+    assert mock_display.mock_calls[3][1][0] in expected_msgs
+```
+
+### test/units/galaxy/test_collection.py — mock_collection
+```
+def mock_collection(galaxy_server):
+    def create_mock_collection(namespace='ansible_namespace', name='collection', version='0.1.0', local=True, local_installed=True):
+        b_path = None
+        force = False
+
+        if local:
+            mock_collection = collection.CollectionRequirement(namespace, name, b_path, galaxy_server, [version], version, force, skip=local_installed)
+        else:
+            download_url = 'https://galaxy.ansible.com/download/{0}-{1}-{2}.tar.gz'.format(namespace, name, version)
+            digest = '19415a6a6df831df61cffde4a09d1d89ac8d8ca5c0586e85bea0b106d6dff29a'
+            dependencies = {}
+            metadata = api.CollectionVersionMetadata(namespace, name, version, download_url, digest, dependencies)
+            mock_collection = collection.CollectionRequirement(namespace, name, b_path, galaxy_server, [version], version, force, metadata=metadata)
+
+        return mock_collection
+    return create_mock_collection
+```
+
+### test/units/galaxy/test_collection.py — test_build_ignore_patterns
+```
+def test_build_ignore_patterns(collection_input, monkeypatch):
+    input_dir = collection_input[0]
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'vvv', mock_display)
+
+    actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection',
+                                              ['*.md', 'plugins/action', 'playbooks/*.j2'])
+    assert actual['format'] == 1
+
+    expected_missing = [
+        'README.md',
+        'docs/My Collection.md',
+        'plugins/action',
+        'playbooks/templates/test.conf.j2',
+        'playbooks/templates/subfolder/test.conf.j2',
+    ]
+
+    # Files or dirs that are close to a match but are not, make sure they are present
+    expected_present = [
+        'docs',
+        'roles/common/templates/test.conf.j2',
+        'roles/common/templates/subfolder/test.conf.j2',
+    ]
+
+    actual_files = [e['name'] for e in actual['files']]
+    for m in expected_missing:
+        assert m not in actual_files
+
+    for p in expected_present:
+        assert p in actual_files
+
+    expected_msgs = [
+        "Skipping '%s/galaxy.yml' for collection build" % to_text(input_dir),
+        "Skipping '%s/README.md' for collection build" % to_text(input_dir),
+        "Skipping '%s/docs/My Collection.md' for collection build" % to_text(input_dir),
+        "Skipping '%s/plugins/action' for collection build" % to_text(input_dir),
+        "Skipping '%s/playbooks/templates/test.conf.j2' for collection build" % to_text(input_dir),
+        "Skipping '%s/playbooks/templates/subfolder/test.conf.j2' for collection build" % to_text(input_dir),
+    ]
+    assert mock_display.call_count == len(expected_msgs)
+    assert mock_display.mock_calls[0][1][0] in expected_msgs
+    assert mock_display.mock_calls[1][1][0] in expected_msgs
+    assert mock_display.mock_calls[2][1][0] in expected_msgs
+    assert mock_display.mock_calls[3][1][0] in expected_msgs
+    assert mock_display.mock_calls[4][1][0] in expected_msgs
+    assert mock_display.mock_calls[5][1][0] in expected_msgs
+```
+
+### test/units/galaxy/test_collection.py — test_build_collection_no_galaxy_yaml
+```
+def test_build_collection_no_galaxy_yaml():
+    fake_path = u'/fake/ÅÑŚÌβŁÈ/path'
+    expected = to_native("The collection galaxy.yml path '%s/galaxy.yml' does not exist." % fake_path)
+
+    with pytest.raises(AnsibleError, match=expected):
+        collection.build_collection(fake_path, 'output', False)
+```
+
+### test/units/galaxy/test_collection.py — test_build_ignore_older_release_in_root
+```
+def test_build_ignore_older_release_in_root(collection_input, monkeypatch):
+    input_dir = collection_input[0]
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'vvv', mock_display)
+
+    # This is expected to be ignored because it is in the root collection dir.
+    release_file = os.path.join(input_dir, 'namespace-collection-0.0.0.tar.gz')
+
+    # This is not expected to be ignored because it is not in the root collection dir.
+    fake_release_file = os.path.join(input_dir, 'plugins', 'namespace-collection-0.0.0.tar.gz')
+
+    for filename in [release_file, fake_release_file]:
+        with open(filename, 'w+') as file_obj:
+            file_obj.write('random')
+            file_obj.flush()
+
+    actual = collection._build_files_manifest(to_bytes(input_dir), 'namespace', 'collection', [])
+    assert actual['format'] == 1
+
+    plugin_release_found = False
+    for manifest_entry in actual['files']:
+        assert manifest_entry['name'] != 'namespace-collection-0.0.0.tar.gz'
+        if manifest_entry['name'] == 'plugins/namespace-collection-0.0.0.tar.gz':
+            plugin_release_found = True
+
+    assert plugin_release_found
+
+    expected_msgs = [
+        "Skipping '%s/galaxy.yml' for collection build" % to_text(input_dir),
+        "Skipping '%s' for collection build" % to_text(release_file)
+    ]
+    assert mock_display.call_count == 2
+    assert mock_display.mock_calls[0][1][0] in expected_msgs
+    assert mock_display.mock_calls[1][1][0] in expected_msgs
+```
+
+### test/units/galaxy/test_collection.py — test_build_existing_output_file
+```
+def test_build_existing_output_file(collection_input):
+    input_dir, output_dir = collection_input
+
+    existing_output_dir = os.path.join(output_dir, 'ansible_namespace-collection-0.1.0.tar.gz')
+    os.makedirs(existing_output_dir)
+
+    expected = "The output collection artifact '%s' already exists, but is a directory - aborting" \
+               % to_native(existing_output_dir)
+    with pytest.raises(AnsibleError, match=expected):
+        collection.build_collection(input_dir, output_dir, False)
+```
+
+### test/units/galaxy/test_collection.py — test_build_existing_output_with_force
+```
+def test_build_existing_output_with_force(collection_input):
+    input_dir, output_dir = collection_input
+
+    existing_output = os.path.join(output_dir, 'ansible_namespace-collection-0.1.0.tar.gz')
+    with open(existing_output, 'w+') as out_file:
+        out_file.write("random garbage")
+        out_file.flush()
+
+    collection.build_collection(input_dir, output_dir, True)
+
+    # Verify the file was replaced with an actual tar file
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### test/units/galaxy/test_collection.py — test_build_existing_output_without_force
+```
+def test_build_existing_output_without_force(collection_input):
+    input_dir, output_dir = collection_input
+
+    existing_output = os.path.join(output_dir, 'ansible_namespace-collection-0.1.0.tar.gz')
+    with open(existing_output, 'w+') as out_file:
+        out_file.write("random garbage")
+        out_file.flush()
+
+    expected = "The file '%s' already exists. You can use --force to re-create the collection artifact." \
+               % to_native(existing_output)
+    with pytest.raises(AnsibleError, match=expected):
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### test/units/galaxy/test_api.py — test_publish_failure
+```
+def test_publish_failure(api_version, collection_url, response, expected, collection_artifact, monkeypatch):
+    api = get_test_galaxy_api('https://galaxy.server.com/api/', api_version)
+
+    expected_url = '%s/api/%s/%s' % (api.api_server, api_version, collection_url)
+
+    mock_open = MagicMock()
+    mock_open.side_effect = urllib_error.HTTPError(expected_url, 500, 'msg', {},
+                                                   StringIO(to_text(json.dumps(response))))
+    monkeypatch.setattr(galaxy_api, 'open_url', mock_open)
+
+    with pytest.raises(GalaxyError, match=re.escape(to_native(expected % api.api_server))):
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### lib/ansible/galaxy/collection.py — CollectionRequirement
+```
+class CollectionRequirement:
+    _FILE_MAPPING = [(b'MANIFEST.json', 'manifest_file'), (b'FILES.json', 'files_file')]
+    def __init__(self, namespace, name, b_path, api, versions, requirement, force, parent=None, metadata=None,
+                 files=None, skip=False, allow_pre_releases=False):
+        """Represents a collection requirement, the versions that are available to be installed as well as any
+        dependencies the collection has.
+
+        :param namespace: The collection namespace.
+        :param name: The collection name.
+        :param b_path: Byte str of the path to the collection tarball if it has already been downloaded.
+        :param api: The GalaxyAPI to use if the collection is from Galaxy.
+        :param versions: A list of versions of the collection that are available.
+        :param requirement: The version requirement string used to verify the list of versions fit the requirements.
+        :param force: Whether the force flag applied to the collection.
+        :param parent: The name of the parent the collection is a dependency of.
+        :param metadata: The galaxy.api.CollectionVersionMetadata that has already been retrieved from the Galaxy
+            server.
+        :param files: The files that exist inside the collection. This is based on the FILES.json file inside the
+            collection artifact.
+        :param skip: Whether to skip installing the collection. Should be set if the collection is already installed
+            and force is not set.
+        :param allow_pre_releases: Whether to skip pre-release versions of collections.
+        """
+        self.namespace = namespace
+        self.name = name
+        self.b_path = b_path
+        self.api = api
+        self._versions = set(versions)
+        self.force = force
+        self.skip = skip
+        self.required_by = []
+        self.allow_pre_releases = allow_pre_releases
+
+        self._metadata = metadata
+        self._files = files
+
+        self.add_requirement(parent, requirement)
+    def __str__(self):
+        ...
+    def __unicode__(self):
+        ...
+    @property
+    def metadata(self):
+        ...
+    @property
+    def versions(self):
+        ...
+    @versions.setter
+    def versions(self, value):
+        ...
+    @property
+    def pre_releases(self):
+        ...
+    @property
+    def latest_version(self):
+        ...
+    @property
+    def dependencies(self):
+        ...
+    @staticmethod
+    def artifact_info(b_path):
+        ...
+    @staticmethod
+    def galaxy_metadata(b_path):
+        ...
+    @staticmethod
+    def collection_info(b_path, fallback_metadata=False):
+        ...
+    def add_requirement(self, parent, requirement):
+        ...
+    def download(self, b_path):
+        ...
+    def install(self, path, b_temp_path):
+        ...
+    def install_artifact(self, b_collection_path, b_temp_path):
+        ...
+    def install_scm(self, b_collection_output_path):
+        ...
+    def set_latest_version(self):
+        ...
+    def verify(self, remote_collection, path, b_temp_tar_path):
+        ...
+    def _verify_file_hash(self, b_path, filename, expected_hash, error_queue):
+        ...
+    def _get_metadata(self):
+        ...
+    def _meets_requirements(self, version, requirements, parent):
+        ...
+    @staticmethod
+    def from_tar(b_path, force, parent=None):
+        ...
+    @staticmethod
+    def from_path(b_path, force, parent=None, fallback_metadata=False, skip=True):
+        ...
+    @staticmethod
+    def from_name(collection, apis, requirement, force, parent=None, allow_pre_release=False):
+        ...
+```
+
+### lib/ansible/galaxy/collection.py — _get_tar_file_member
+```
+def _get_tar_file_member(tar, filename):
+    """Returns a context manager that yields (TarInfo, readable stream) for the member specified.
+
+    Raises AnsibleError immediately if the member does not exist in the tar.
+    """
+    n_filename = to_native(filename, errors='surrogate_or_strict')
+    try:
+        member = tar.getmember(n_filename)
+    except KeyError:
+        raise AnsibleError("Collection tar at '%s' does not contain the expected file '%s'." % (
+            to_native(tar.name),
+            n_filename))
+
+    return _tarfile_extract(tar, member)
+```
+
+### lib/ansible/galaxy/collection.py — _get_json_from_tar_file
+```
+def _get_json_from_tar_file(b_path, filename):
+    file_contents = ''
+
+    with tarfile.open(b_path, mode='r') as collection_tar:
+        with _get_tar_file_member(collection_tar, filename) as (dummy, tar_obj):
+            bufsize = 65536
+            data = tar_obj.read(bufsize)
+            while data:
+                file_contents += to_text(data)
+                data = tar_obj.read(bufsize)
+
+    return json.loads(file_contents)
+```
+
+### lib/ansible/galaxy/collection.py — <module>
+```
+# Copyright: (c) 2019, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 5-6 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @5) …
+import fnmatch
+import json
+import operator
+import os
+import shutil
+import stat
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import yaml
+
+from collections import namedtuple
+from contextlib import contextmanager
+from distutils.version import LooseVersion
+from hashlib import sha256
+from io import BytesIO
+from yaml.error import YAMLError
+
+try:
+    import queue
+except ImportError:
+    import Queue as queue  # Python 2
+
+import ansible.constants as C
+from ansible.errors import AnsibleError
+from ansible.galaxy import get_collections_galaxy_meta_info
+from ansible.galaxy.api import CollectionVersionMetadata, GalaxyError
+from ansible.galaxy.user_agent import user_agent
+from ansible.module_utils import six
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.utils.collection_loader import AnsibleCollectionRef
+from ansible.utils.display import Display
+from ansible.utils.galaxy import scm_archive_collection
+from ansible.utils.hashing import secure_hash, secure_hash_s
+from ansible.utils.version import SemanticVersion
+from ansible.module_utils.urls import open_url
+# … lines 45-764 elided by DevLoops (extracted as separate symbols: urlparse [variable] @46, urldefrag [variable] @47, urllib_error [variable] @48, display [variable] @51, MANIFEST_FORMAT [constant] @53, ModifiedContent [variable] @55, CollectionRequirement [ClassDef] @58, _FILE_MAPPING [constant] @60, +32 more) …
+@contextmanager
+# … lines 766-771 elided by DevLoops (extracted as separate symbols: _tempdir [FunctionDef] @766) …
+@contextmanager
+# … lines 773-781 elided by DevLoops (extracted as separate symbols: _tarfile_extract [FunctionDef] @773) …
+@contextmanager
+# … lines 783-1555 elided by DevLoops (extracted as separate symbols: _display_progress [FunctionDef] @783, _get_galaxy_yml [FunctionDef] @847, _build_files_manifest [FunctionDef] @910, _build_manifest [FunctionDef] @996, _is_child_path [FunctionDef] @1029, _build_collection_tar [FunctionDef] @1052, _build_collection_dir [FunctionDef] @1116, find_existing_collections [FunctionDef] @1159, +14 more) …
+```
+
+### lib/ansible/galaxy/collection.py — from_path
+```
+def from_path(b_path, force, parent=None, fallback_metadata=False, skip=True):
+        info = CollectionRequirement.collection_info(b_path, fallback_metadata)
+
+        allow_pre_release = False
+        if 'manifest_file' in info:
+            manifest = info['manifest_file']['collection_info']
+            namespace = manifest['namespace']
+            name = manifest['name']
+            version = to_text(manifest['version'], errors='surrogate_or_strict')
+
+            try:
+                _v = SemanticVersion()
+                _v.parse(version)
+                if _v.is_prerelease:
+                    allow_pre_release = True
+            except ValueError:
+                display.warning("Collection at '%s' does not have a valid version set, falling back to '*'. Found "
+                                "version: '%s'" % (to_text(b_path), version))
+                version = '*'
+
+            dependencies = manifest['dependencies']
+        else:
+            if fallback_metadata:
+                warning = "Collection at '%s' does not have a galaxy.yml or a MANIFEST.json file, cannot detect version."
+            else:
+                warning = "Collection at '%s' does not have a MANIFEST.json file, cannot detect version."
+            display.warning(warning % to_text(b_path))
+            parent_dir, name = os.path.split(to_text(b_path, errors='surrogate_or_strict'))
+            namespace = os.path.split(parent_dir)[1]
+
+            version = '*'
+            dependencies = {}
+
+        meta = CollectionVersionMetadata(namespace, name, version, None, None, dependencies)
+
+        files = info.get('files_file', {}).get('files', {})
+
+        return CollectionRequirement(namespace, name, b_path, None, [version], version, force, parent=parent,
+                                     metadata=meta, files=files, skip=skip, allow_pre_releases=allow_pre_release)
+```
+
+## Now write a test of your own
+
+For this one answer the rule "Do not write or change tests" does not apply. Write one new test file that checks what the task asks for. It will be run now, with the repository's own test runner, on the code as it is with your changes.
+
+- Put the file where the repository keeps its tests and name it the way they are named, so the runner finds it. Follow the tests shown above: the same imports, fixtures and helpers. Use nothing that is not in the repository.
+- Build the test on the fixtures and helpers of the repository that you were shown. Do not make a stand-in of your own for an object that the repository's fixtures give you: a stand-in behaves the way you expect, and the real object may not.
+- Take every expected result from the text of the task, not from your diff. The diff only tells you where things are and what they are called.
+- Check each thing the task demands, and each example the task gives.
+- Keep it small and quick: no network, no waiting.
+
+You have no tools here: you cannot run commands, list folders or open files, and a request to do so is not carried out. Everything you can see of the repository is above. Write the test from that, in this answer.
+
+Answer with one edit block that makes the file: its FILE line, an empty SEARCH part, and the whole file as the new text. Change no other file.

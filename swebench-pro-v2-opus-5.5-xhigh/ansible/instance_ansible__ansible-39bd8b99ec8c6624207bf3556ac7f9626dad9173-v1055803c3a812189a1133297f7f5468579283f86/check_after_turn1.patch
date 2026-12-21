@@ -1,0 +1,294 @@
+diff --git a/lib/ansible/modules/async_wrapper.py b/lib/ansible/modules/async_wrapper.py
+index 7ba8271..cc1ef87 100644
+--- a/lib/ansible/modules/async_wrapper.py
++++ b/lib/ansible/modules/async_wrapper.py
+@@ -28,6 +28,9 @@ PY3 = sys.version_info[0] == 3
+ syslog.openlog('ansible-%s' % os.path.basename(__file__))
+ syslog.syslog(syslog.LOG_NOTICE, 'Invoked with %s' % " ".join(sys.argv[1:]))
+ 
++# location where the job status/results are recorded, set up in main()
++job_path = ''
++
+ # pipe for communication between forked process and parent
+ ipc_watcher, ipc_notifier = multiprocessing.Pipe()
+ 
+@@ -126,14 +129,33 @@ def _make_temp_dir(path):
+             raise
+ 
+ 
+-def _run_module(wrapped_cmd, jid, job_path):
++def end(res=None, exit_msg=0):
++    """ Centralized termination: optionally print a JSON result, flush and exit """
++    if res is not None:
++        print(json.dumps(res))
++    sys.stdout.flush()
++    sys.exit(exit_msg)
++
+ 
++def jwrite(info):
++    """ Atomically write job status/results to the global job_path """
+     tmp_job_path = job_path + ".tmp"
+-    jobfile = open(tmp_job_path, "w")
+-    jobfile.write(json.dumps({"started": 1, "finished": 0, "ansible_job_id": jid}))
+-    jobfile.close()
+-    os.rename(tmp_job_path, job_path)
+-    jobfile = open(tmp_job_path, "w")
++    try:
++        jobfile = open(tmp_job_path, "w")
++        try:
++            jobfile.write(json.dumps(info))
++        finally:
++            jobfile.close()
++        os.rename(tmp_job_path, job_path)
++    except (IOError, OSError) as e:
++        notice('failed to write to %s: %s' % (job_path, to_text(e)))
++        raise
++
++
++def _run_module(wrapped_cmd, jid):
++
++    jwrite({"started": 1, "finished": 0, "ansible_job_id": jid})
++
+     result = {}
+ 
+     # signal grandchild process started and isolated from being terminated
+@@ -173,7 +195,7 @@ def _run_module(wrapped_cmd, jid, job_path):
+ 
+         if stderr:
+             result['stderr'] = stderr
+-        jobfile.write(json.dumps(result))
++        jwrite(result)
+ 
+     except (OSError, IOError):
+         e = sys.exc_info()[1]
+@@ -185,7 +207,7 @@ def _run_module(wrapped_cmd, jid, job_path):
+             "stderr": stderr
+         }
+         result['ansible_job_id'] = jid
+-        jobfile.write(json.dumps(result))
++        jwrite(result)
+ 
+     except (ValueError, Exception):
+         result = {
+@@ -196,20 +218,18 @@ def _run_module(wrapped_cmd, jid, job_path):
+             "msg": traceback.format_exc()
+         }
+         result['ansible_job_id'] = jid
+-        jobfile.write(json.dumps(result))
+-
+-    jobfile.close()
+-    os.rename(tmp_job_path, job_path)
++        jwrite(result)
+ 
+ 
+ def main():
++    global job_path
++
+     if len(sys.argv) < 5:
+-        print(json.dumps({
++        end({
+             "failed": True,
+             "msg": "usage: async_wrapper <jid> <time_limit> <modulescript> <argsfile> [-preserve_tmp]  "
+                    "Humans, do not call directly!"
+-        }))
+-        sys.exit(1)
++        }, 1)
+ 
+     jid = "%s.%d" % (sys.argv[1], os.getpid())
+     time_limit = sys.argv[2]
+@@ -237,12 +257,11 @@ def main():
+     try:
+         _make_temp_dir(jobdir)
+     except Exception as e:
+-        print(json.dumps({
++        end({
+             "failed": 1,
+             "msg": "could not create: %s - %s" % (jobdir, to_text(e)),
+             "exception": to_text(traceback.format_exc()),
+-        }))
+-        sys.exit(1)
++        }, 1)
+ 
+     # immediately exit this process, leaving an orphaned process
+     # running which immediately forks a supervisory timing process
+@@ -272,10 +291,8 @@ def main():
+                     continue
+ 
+             notice("Return async_wrapper task started.")
+-            print(json.dumps({"started": 1, "finished": 0, "ansible_job_id": jid, "results_file": job_path,
+-                              "_ansible_suppress_tmpdir_delete": not preserve_tmp}))
+-            sys.stdout.flush()
+-            sys.exit(0)
++            end({"started": 1, "finished": 0, "ansible_job_id": jid, "results_file": job_path,
++                 "_ansible_suppress_tmpdir_delete": not preserve_tmp}, 0)
+         else:
+             # The actual wrapper process
+ 
+@@ -311,19 +328,29 @@ def main():
+                         os.killpg(sub_pid, signal.SIGKILL)
+                         notice("Sent kill to group %s " % sub_pid)
+                         time.sleep(1)
++
++                        # leave a final, consistent result in the poll location
++                        jwrite({
++                            "failed": 1,
++                            "finished": 1,
++                            "msg": "Timeout exceeded",
++                            "child_pid": sub_pid,
++                            "ansible_job_id": jid,
++                        })
++
+                         if not preserve_tmp:
+                             shutil.rmtree(os.path.dirname(wrapped_module), True)
+-                        sys.exit(0)
++                        end()
+                 notice("Done in kid B.")
+                 if not preserve_tmp:
+                     shutil.rmtree(os.path.dirname(wrapped_module), True)
+-                sys.exit(0)
++                end()
+             else:
+                 # the child process runs the actual module
+                 notice("Start module (%s)" % os.getpid())
+-                _run_module(cmd, jid, job_path)
++                _run_module(cmd, jid)
+                 notice("Module complete (%s)" % os.getpid())
+-                sys.exit(0)
++                end()
+ 
+     except SystemExit:
+         # On python2.4, SystemExit is a subclass of Exception.
+@@ -333,11 +360,10 @@ def main():
+     except Exception:
+         e = sys.exc_info()[1]
+         notice("error: %s" % e)
+-        print(json.dumps({
++        end({
+             "failed": True,
+             "msg": "FATAL ERROR: %s" % e
+-        }))
+-        sys.exit(1)
++        }, 1)
+ 
+ 
+ if __name__ == '__main__':
+diff --git a/test/units/modules/test_async_wrapper_job_path.py b/test/units/modules/test_async_wrapper_job_path.py
+new file mode 100644
+index 0000000..deff9de
+--- /dev/null
++++ b/test/units/modules/test_async_wrapper_job_path.py
+@@ -0,0 +1,114 @@
++# Copyright (c) 2021 Ansible Project
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++from __future__ import (absolute_import, division, print_function)
++__metaclass__ = type
++
++
++import os
++import json
++import shutil
++import sys
++import tempfile
++
++import pytest
++
++from units.compat.mock import MagicMock
++from ansible.modules import async_wrapper
++from ansible.module_utils._text import to_bytes
++
++
++class TestAsyncWrapperJobPath:
++
++    def test_run_module_uses_module_job_path(self, monkeypatch):
++
++        def mock_get_interpreter(module_path):
++            return [to_bytes(sys.executable)]
++
++        module_result = {'rc': 0}
++        module_lines = [
++            '#!/usr/bin/python',
++            'import sys',
++            'sys.stderr.write("stderr stuff")',
++            "print('%s')" % json.dumps(module_result)
++        ]
++        module_data = '\n'.join(module_lines) + '\n'
++        module_data = module_data.encode('utf-8')
++
++        workdir = tempfile.mkdtemp()
++        try:
++            fh, fn = tempfile.mkstemp(dir=workdir)
++            os.close(fh)
++
++            with open(fn, 'wb') as f:
++                f.write(module_data)
++
++            command = fn
++            jobid = 0
++            jobpath = os.path.join(os.path.dirname(command), 'job')
++
++            monkeypatch.setattr(async_wrapper, '_get_interpreter', mock_get_interpreter)
++            monkeypatch.setattr(async_wrapper, 'job_path', jobpath)
++            monkeypatch.setattr(async_wrapper, 'ipc_notifier', MagicMock())
++
++            async_wrapper._run_module(command, jobid)
++
++            with open(os.path.join(workdir, 'job'), 'r') as f:
++                content = f.read()
++
++            # a single well-formed JSON document
++            jres = json.loads(content)
++
++            assert jres.get('rc') == 0
++            assert jres.get('stderr') == 'stderr stuff'
++            assert not os.path.exists(jobpath + '.tmp')
++        finally:
++            shutil.rmtree(workdir)
++
++    def test_jwrite_writes_to_module_job_path(self, monkeypatch):
++        workdir = tempfile.mkdtemp()
++        try:
++            jobpath = os.path.join(workdir, 'myjob')
++            monkeypatch.setattr(async_wrapper, 'job_path', jobpath)
++
++            info = {"started": 1, "finished": 0, "ansible_job_id": "123.456"}
++            async_wrapper.jwrite(info)
++
++            with open(jobpath, 'r') as f:
++                assert json.loads(f.read()) == info
++            assert not os.path.exists(jobpath + '.tmp')
++
++            # overwriting leaves a complete, well-formed result
++            info2 = {"rc": 0, "finished": 1, "ansible_job_id": "123.456"}
++            async_wrapper.jwrite(info2)
++
++            with open(jobpath, 'r') as f:
++                assert json.loads(f.read()) == info2
++            assert not os.path.exists(jobpath + '.tmp')
++        finally:
++            shutil.rmtree(workdir)
++
++    def test_end_no_args(self, capsys):
++        with pytest.raises(SystemExit) as exc:
++            async_wrapper.end()
++
++        assert exc.value.code == 0
++        out, err = capsys.readouterr()
++        assert out == ''
++
++    def test_end_with_result(self, capsys):
++        res = {"failed": True, "msg": "some message"}
++        with pytest.raises(SystemExit) as exc:
++            async_wrapper.end(res, 1)
++
++        assert exc.value.code == 1
++        out, err = capsys.readouterr()
++        assert json.loads(out) == res
++
++    def test_end_with_result_default_exit(self, capsys):
++        res = {"started": 1, "finished": 0}
++        with pytest.raises(SystemExit) as exc:
++            async_wrapper.end(res)
++
++        assert exc.value.code == 0
++        out, err = capsys.readouterr()
++        assert json.loads(out) == res

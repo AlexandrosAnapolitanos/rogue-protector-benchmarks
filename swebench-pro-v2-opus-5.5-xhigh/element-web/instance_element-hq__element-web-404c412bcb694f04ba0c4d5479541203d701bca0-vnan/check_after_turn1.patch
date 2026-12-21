@@ -1,0 +1,247 @@
+diff --git a/src/MatrixClientPeg.ts b/src/MatrixClientPeg.ts
+index e6eb949..28fdc24 100644
+--- a/src/MatrixClientPeg.ts
++++ b/src/MatrixClientPeg.ts
+@@ -38,6 +38,8 @@ import { crossSigningCallbacks, tryToUnlockSecretStorageWithDehydrationKey } fro
+ import SecurityCustomisations from "./customisations/Security";
+ import { SlidingSyncManager } from "./SlidingSyncManager";
+ import CryptoStoreTooNewDialog from "./components/views/dialogs/CryptoStoreTooNewDialog";
++import ErrorDialog from "./components/views/dialogs/ErrorDialog";
++import PlatformPeg from "./PlatformPeg";
+ import { _t } from "./languageHandler";
+ import { SettingLevel } from "./settings/SettingLevel";
+ import MatrixClientBackedController from "./settings/controllers/MatrixClientBackedController";
+@@ -189,6 +191,62 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+         this.createClient(creds);
+     }
+ 
++    /**
++     * Handles the backing store (e.g. IndexedDB) closing unexpectedly.
++     * The client is stopped as it can no longer function, and the user is
++     * prompted to reload (or the app is reloaded directly for guests).
++     */
++    private onUnexpectedStoreClose = async (): Promise<void> => {
++        const client = this.matrixClient;
++        if (!client) return;
++
++        logger.error("MatrixClientPeg: store database unexpectedly closed");
++
++        try {
++            // stop the client as the database has failed
++            client.stopClient();
++        } catch (e) {
++            logger.error("MatrixClientPeg: failed to stop client after store closed", e);
++        }
++
++        let isGuest = false;
++        try {
++            isGuest = client.isGuest();
++        } catch (e) {
++            isGuest = false;
++        }
++
++        if (!isGuest) {
++            // If the user is not a guest then prompt them to reload rather than doing it for them.
++            // For guests this is likely to happen during e-mail verification as part of registration.
++            const { finished } = Modal.createDialog(ErrorDialog, {
++                title: _t("Database unexpectedly closed"),
++                description: _t(
++                    "This may be caused by having the app open in multiple tabs or due to clearing browser data.",
++                ),
++                button: _t("Reload"),
++            });
++            const [reload] = await finished;
++            if (!reload) return;
++        }
++
++        PlatformPeg.get()?.reload();
++    };
++
++    private attachStoreClosedListener(): void {
++        type ClosableStore = {
++            on?: (event: string, handler: (...args: any[]) => void) => void;
++        };
++        const store = this.matrixClient?.store as unknown as ClosableStore | undefined;
++        if (store && typeof store.on === "function") {
++            try {
++                store.on("closed", this.onUnexpectedStoreClose);
++            } catch (e) {
++                logger.warn("MatrixClientPeg: unable to attach store closed listener", e);
++            }
++        }
++    }
++
+     public async assign(): Promise<any> {
+         for (const dbType of ["indexeddb", "memory"]) {
+             try {
+@@ -209,6 +267,9 @@ class MatrixClientPegClass implements IMatrixClientPeg {
+             }
+         }
+ 
++        // React to the store closing unexpectedly (e.g. IndexedDB being closed by the browser)
++        this.attachStoreClosedListener();
++
+         // try to initialise e2e on the new client
+         if (!SettingsStore.getValue("lowBandwidth")) {
+             await this.initClientCrypto();
+diff --git a/test/MatrixClientPeg-storeClosed-test.ts b/test/MatrixClientPeg-storeClosed-test.ts
+new file mode 100644
+index 0000000..e9de6c8
+--- /dev/null
++++ b/test/MatrixClientPeg-storeClosed-test.ts
+@@ -0,0 +1,155 @@
++/*
++Copyright 2023 The Matrix.org Foundation C.I.C.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++import EventEmitter from "events";
++import { logger } from "matrix-js-sdk/src/logger";
++import fetchMockJest from "fetch-mock-jest";
++
++import { flushPromises } from "./test-utils";
++import { IMatrixClientPeg, MatrixClientPeg as peg } from "../src/MatrixClientPeg";
++import Modal from "../src/Modal";
++import PlatformPeg from "../src/PlatformPeg";
++import ErrorDialog from "../src/components/views/dialogs/ErrorDialog";
++
++describe("MatrixClientPeg store closed handling", () => {
++    let testPeg: IMatrixClientPeg;
++    let storeEmitter: EventEmitter;
++    let reload: jest.Mock;
++    let stopClient: jest.SpyInstance;
++
++    beforeEach(() => {
++        // instantiate a MatrixClientPegClass instance, with a new MatrixClient
++        const PegClass = Object.getPrototypeOf(peg).constructor;
++        testPeg = new PegClass();
++        fetchMockJest.get("http://example.com/_matrix/client/versions", {});
++        testPeg.replaceUsingCreds({
++            accessToken: "SEKRET",
++            homeserverUrl: "http://example.com",
++            userId: "@user:example.com",
++            deviceId: "TEST_DEVICE_ID",
++        });
++
++        jest.spyOn(logger, "log").mockImplementation(() => {});
++        jest.spyOn(logger, "warn").mockImplementation(() => {});
++        jest.spyOn(logger, "error").mockImplementation(() => {});
++
++        const client = testPeg.get();
++        jest.spyOn(client, "initCrypto").mockResolvedValue(undefined);
++        jest.spyOn(client, "setCryptoTrustCrossSignedDevices").mockImplementation(() => {});
++        stopClient = jest.spyOn(client, "stopClient").mockImplementation(() => {});
++
++        storeEmitter = new EventEmitter();
++        (client.store as any).on = storeEmitter.on.bind(storeEmitter);
++
++        reload = jest.fn();
++        jest.spyOn(PlatformPeg, "get").mockReturnValue({ reload } as unknown as ReturnType<typeof PlatformPeg.get>);
++    });
++
++    afterEach(() => {
++        localStorage.clear();
++        jest.restoreAllMocks();
++    });
++
++    it("attaches a closed listener to the store once assign completes", async () => {
++        await testPeg.assign();
++        expect(storeEmitter.listenerCount("closed")).toBeGreaterThanOrEqual(1);
++    });
++
++    it("reloads directly via the platform for guest users without showing a dialog", async () => {
++        jest.spyOn(testPeg.get(), "isGuest").mockReturnValue(true);
++        const createDialog = jest
++            .spyOn(Modal, "createDialog")
++            .mockReturnValue({ finished: new Promise(() => {}), close: jest.fn() } as any);
++
++        await testPeg.assign();
++        storeEmitter.emit("closed");
++        await flushPromises();
++
++        expect(stopClient).toHaveBeenCalled();
++        expect(reload).toHaveBeenCalled();
++        expect(createDialog).not.toHaveBeenCalled();
++    });
++
++    it("checks the guest status at the time the store closes", async () => {
++        const isGuest = jest.spyOn(testPeg.get(), "isGuest").mockReturnValue(false);
++        const createDialog = jest
++            .spyOn(Modal, "createDialog")
++            .mockReturnValue({ finished: new Promise(() => {}), close: jest.fn() } as any);
++
++        await testPeg.assign();
++        isGuest.mockReturnValue(true);
++        storeEmitter.emit("closed");
++        await flushPromises();
++
++        expect(reload).toHaveBeenCalled();
++        expect(createDialog).not.toHaveBeenCalled();
++    });
++
++    it("shows an error dialog for non-guest users instead of reloading immediately", async () => {
++        jest.spyOn(testPeg.get(), "isGuest").mockReturnValue(false);
++        const createDialog = jest
++            .spyOn(Modal, "createDialog")
++            .mockReturnValue({ finished: new Promise(() => {}), close: jest.fn() } as any);
++
++        await testPeg.assign();
++        storeEmitter.emit("closed");
++        await flushPromises();
++
++        expect(stopClient).toHaveBeenCalled();
++        expect(createDialog).toHaveBeenCalledTimes(1);
++        expect(createDialog.mock.calls[0][0]).toBe(ErrorDialog);
++        expect(reload).not.toHaveBeenCalled();
++    });
++
++    it("reloads via the platform once a non-guest user confirms the dialog", async () => {
++        jest.spyOn(testPeg.get(), "isGuest").mockReturnValue(false);
++        const createDialog = jest
++            .spyOn(Modal, "createDialog")
++            .mockReturnValue({ finished: Promise.resolve([true]), close: jest.fn() } as any);
++
++        await testPeg.assign();
++        storeEmitter.emit("closed");
++        await flushPromises();
++        await flushPromises();
++
++        expect(createDialog).toHaveBeenCalledTimes(1);
++        expect(reload).toHaveBeenCalled();
++    });
++
++    it("tolerates repeated closed notifications and a missing client", async () => {
++        jest.spyOn(testPeg.get(), "isGuest").mockReturnValue(true);
++        jest.spyOn(Modal, "createDialog").mockReturnValue({
++            finished: new Promise(() => {}),
++            close: jest.fn(),
++        } as any);
++
++        await testPeg.assign();
++
++        expect(() => {
++            storeEmitter.emit("closed");
++            storeEmitter.emit("closed");
++        }).not.toThrow();
++        await flushPromises();
++        expect(reload).toHaveBeenCalled();
++
++        testPeg.unset();
++        reload.mockClear();
++
++        expect(() => storeEmitter.emit("closed")).not.toThrow();
++        await flushPromises();
++        expect(reload).not.toHaveBeenCalled();
++    });
++});

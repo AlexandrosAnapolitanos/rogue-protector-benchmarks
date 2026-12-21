@@ -1,0 +1,161 @@
+diff --git a/openlibrary/plugins/worksearch/schemes/works.py b/openlibrary/plugins/worksearch/schemes/works.py
+index 7d3ee97..a848e6d 100644
+--- a/openlibrary/plugins/worksearch/schemes/works.py
++++ b/openlibrary/plugins/worksearch/schemes/works.py
+@@ -303,6 +303,9 @@ class WorkSearchScheme(SearchScheme):
+             # If the whole tree is removed, we should just search for everything
+             final_work_query = luqum_parser('*:*')
+ 
++        # Expose the user's original (unmodified) work query as a named
++        # parameter so that it can be referenced directly.
++        new_params.append(('userWorkQuery', q))
+         new_params.append(('workQuery', str(final_work_query)))
+ 
+         # This full work query uses solr-specific syntax to add extra parameters
+@@ -435,8 +438,11 @@ class WorkSearchScheme(SearchScheme):
+                                             if isinstance(n, luqum.tree.Word)
+                                             else n.value[1:-1]
+                                         )
++                                        # Undo any escaping of '/' that may
++                                        # have been applied to the user query
++                                        val = val.replace('\\/', '/')
+                                         if val.startswith('/books/'):
+-                                            val = val[7:]
++                                            val = val[len('/books/') :]
+                                         n.value = f'"/books/{val}"'
+                         elif callable(new_name):
+                             # Replace this node with a new one
+@@ -473,15 +479,23 @@ class WorkSearchScheme(SearchScheme):
+             user_lang = convert_iso_to_marc(web.ctx.lang or 'en') or 'eng'
+ 
+             ed_q = convert_work_query_to_edition_query(str(work_q_tree))
+-            full_ed_query = '({{!edismax bq="{bq}" v="{v}" qf="{qf}"}})'.format(
++            # Expose the edition query as a named parameter. This lets us
++            # reference it via a solr variable instead of having to escape it
++            # to fit inside another query.
++            new_params.append(('userEdQuery', ed_q))
++            if ed_q:
++                # Subqueries appear to have their own scope for parameters, so
++                # in order for the edition query to be available in the
++                # `editions.q` subquery, we specify it there too.
++                new_params.append(('editions.userEdQuery', ed_q))
++            full_ed_query = '({{!edismax bq="{bq}" v={v} qf="{qf}"}})'.format(
+                 # See qf in work_query
+                 qf='text alternative_title^4 author_name^4',
+-                # Because we include the edition query inside the v="..." part,
+-                # we need to escape quotes. Also note that if there is no
+-                # edition query (because no fields in the user's work query apply),
+-                # we use the special value *:* to match everything, but still get
+-                # boosting.
+-                v=ed_q.replace('"', '\\"') or '*:*',
++                # Read the edition query from the userEdQuery parameter. Note
++                # that if there is no edition query (because no fields in the
++                # user's work query apply), we use the special value *:* to
++                # match everything, but still get boosting.
++                v='$userEdQuery' if ed_q else '"*:*"',
+                 # bq (boost query): Boost which edition is promoted to the top
+                 bq=' '.join(
+                     (
+diff --git a/openlibrary/plugins/worksearch/schemes/tests/test_works_named_params.py b/openlibrary/plugins/worksearch/schemes/tests/test_works_named_params.py
+new file mode 100644
+index 0000000..0e7acc2
+--- /dev/null
++++ b/openlibrary/plugins/worksearch/schemes/tests/test_works_named_params.py
+@@ -0,0 +1,97 @@
++from unittest.mock import patch
++
++import pytest
++
++from openlibrary.plugins.worksearch.schemes.works import WorkSearchScheme
++
++# Expected canonical edition-level filters, taken from the task description:
++# target the `key` field, use `/books/{id}`, plain double quotes (no
++# backslash-escaped quotes), and preserve grouping / OR semantics.
++EDITION_KEY_CASES = {
++    'bare id': ('edition_key:OL123M', '+key:"/books/OL123M"'),
++    'quoted id': ('edition_key:"OL123M"', '+key:"/books/OL123M"'),
++    'full path': ('edition_key:"/books/OL123M"', '+key:"/books/OL123M"'),
++    'single parenthesized id': ('edition_key:(OL123M)', '+key:("/books/OL123M")'),
++    'parenthesized OR list': (
++        'edition_key:(OL123M OR OL456M)',
++        '+key:("/books/OL123M" OR "/books/OL456M")',
++    ),
++}
++
++
++def _run(query):
++    import web
++
++    web.ctx.lang = 'en'
++    s = WorkSearchScheme()
++
++    with patch(
++        'openlibrary.plugins.worksearch.schemes.works.convert_iso_to_marc'
++    ) as mock_fn:
++        mock_fn.return_value = 'eng'
++        params = s.q_to_solr_params(query, {'editions:[subquery]'}, [])
++    return params
++
++
++@pytest.mark.parametrize(
++    ('query', 'expected_ed_query'),
++    EDITION_KEY_CASES.values(),
++    ids=EDITION_KEY_CASES.keys(),
++)
++def test_user_ed_query_edition_key_is_canonical(query, expected_ed_query):
++    params = _run(query)
++    params_d = dict(params)
++
++    assert 'userEdQuery' in params_d
++    assert params_d['userEdQuery'] == expected_ed_query
++    # No over-escaped quotes anywhere in the edition query value
++    assert '\\"' not in params_d['userEdQuery']
++
++
++@pytest.mark.parametrize(
++    ('query', 'expected_ed_query'),
++    EDITION_KEY_CASES.values(),
++    ids=EDITION_KEY_CASES.keys(),
++)
++def test_user_work_query_is_original_query(query, expected_ed_query):
++    params = _run(query)
++    params_d = dict(params)
++
++    assert 'userWorkQuery' in params_d
++    assert params_d['userWorkQuery'] == query
++    # The derived work query is still present as before
++    assert params_d['workQuery'] == query
++
++
++@pytest.mark.parametrize(
++    ('query', 'expected_ed_query'),
++    EDITION_KEY_CASES.values(),
++    ids=EDITION_KEY_CASES.keys(),
++)
++def test_edition_key_filters_not_over_escaped(query, expected_ed_query):
++    params = _run(query)
++    params_d = dict(params)
++
++    assert '\\"/books/' not in params_d['edQuery']
++    for name, value in params:
++        if name.startswith('editions.'):
++            assert '\\"/books/' not in value
++
++
++def test_user_work_query_plain_text():
++    query = 'harry potter'
++    params = _run(query)
++    params_d = dict(params)
++
++    assert params_d['userWorkQuery'] == query
++    assert 'userEdQuery' in params_d
++    assert isinstance(params_d['userEdQuery'], str)
++
++
++def test_named_params_appear_once():
++    query = 'edition_key:(OL123M OR OL456M)'
++    params = _run(query)
++    names = [name for name, _ in params]
++
++    assert names.count('userWorkQuery') == 1
++    assert names.count('userEdQuery') == 1

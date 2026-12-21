@@ -1,0 +1,762 @@
+diff --git a/lib/ansible/modules/mount_facts.py b/lib/ansible/modules/mount_facts.py
+new file mode 100644
+index 0000000..6830206
+--- /dev/null
++++ b/lib/ansible/modules/mount_facts.py
+@@ -0,0 +1,756 @@
++# -*- coding: utf-8 -*-
++# Copyright: Contributors to the Ansible project
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++from __future__ import annotations
++
++
++DOCUMENTATION = r"""
++---
++module: mount_facts
++version_added: "2.18"
++short_description: Retrieve mount information
++description:
++  - Gather information about the filesystem mounts of a POSIX host from static configuration files,
++    the live mount table, or the output of the mount command.
++  - The mounts can be filtered by device and by filesystem type.
++options:
++  sources:
++    description:
++      - The sources to read mounts from, in order of preference.
++      - Each entry is either a file path, the literal value V(mount), or one of the aliases V(all), V(static) and V(dynamic).
++      - V(static) is V(/etc/fstab), V(/etc/vfstab) and V(/etc/filesystems).
++        V(/etc/filesystems) is only used when it is in the AIX stanza format, the Linux file with the same name is ignored.
++      - V(dynamic) is V(/etc/mtab), V(/proc/mounts) and V(/etc/mnttab).
++        When none of the dynamic files contains a mount, O(mount_binary) is executed instead, unless it is V(null).
++      - V(all) is V(dynamic) followed by V(static). This is the default.
++      - The value V(mount) always executes O(mount_binary).
++      - Missing or empty files are skipped. Repeated sources, including symlinks to a source that has already been read, are skipped.
++      - The first mount found for a mount point is returned in C(mount_points). Further mounts for the same mount point are only
++        available in C(aggregate_mounts), see O(include_aggregate_mounts).
++    type: list
++    elements: str
++    default: ~
++  mount_binary:
++    description:
++      - The executable used to list the current mounts.
++      - It is executed when O(sources) contains V(mount), or when a dynamic source was requested and no dynamic file source contained any mount.
++      - Set to V(null) to disable the fallback to the executable for dynamic sources.
++    type: raw
++    default: mount
++  devices:
++    description:
++      - A list of fnmatch patterns. Only mounts with a device matching at least one of the patterns are returned.
++    type: list
++    elements: str
++    default: ~
++  fstypes:
++    description:
++      - A list of fnmatch patterns. Only mounts with a filesystem type matching at least one of the patterns are returned.
++    type: list
++    elements: str
++    default: ~
++  timeout:
++    description:
++      - The maximum number of seconds each operation may take, such as executing O(mount_binary) or gathering the size of a mount.
++      - When V(null), wait indefinitely.
++      - Use together with O(on_timeout) to skip unresponsive mounts.
++    type: float
++  on_timeout:
++    description:
++      - What to do when an operation exceeds O(timeout).
++      - V(error) fails the module, V(warn) emits a warning and leaves out the result, V(ignore) silently leaves out the result.
++    type: str
++    choices:
++      - error
++      - warn
++      - ignore
++    default: error
++  include_aggregate_mounts:
++    description:
++      - Whether to return every mount found, including repeated mounts for the same mount point, as C(aggregate_mounts).
++      - When V(null), a warning is emitted if a source contains more than one mount for the same mount point.
++    type: bool
++    default: ~
++extends_documentation_fragment:
++  - action_common_attributes
++attributes:
++  check_mode:
++    support: full
++  diff_mode:
++    support: none
++  platform:
++    platforms: posix
++author:
++  - Ansible Core Team
++"""
++
++EXAMPLES = r"""
++- name: Gather all mounts
++  ansible.builtin.mount_facts:
++
++- name: Gather mounts of remote file systems
++  ansible.builtin.mount_facts:
++    fstypes:
++      - nfs
++      - nfs4
++      - cifs
++
++- name: Gather mounts whose device is not a local path
++  ansible.builtin.mount_facts:
++    devices:
++      - "[!/]*"
++
++- name: Gather only the mounts configured in /etc/fstab
++  ansible.builtin.mount_facts:
++    sources:
++      - /etc/fstab
++
++- name: Gather the current mounts with a specific executable
++  ansible.builtin.mount_facts:
++    sources:
++      - mount
++    mount_binary: /sbin/mount
++
++- name: Skip mounts that do not respond within 10 seconds
++  ansible.builtin.mount_facts:
++    timeout: 10
++    on_timeout: warn
++
++- name: Show the device of the root mount
++  ansible.builtin.debug:
++    msg: "{{ ansible_facts.mount_points['/'].device }}"
++"""
++
++RETURN = r"""
++ansible_facts:
++  description:
++    - Facts about the mounts found.
++  returned: on success
++  type: complex
++  contains:
++    mount_points:
++      description:
++        - A dictionary keyed by mount point. Each value describes the first mount found for that mount point.
++        - Each value contains the fields parsed from the source (always C(device), C(mount) and C(fstype)),
++          the disk usage statistics of the mount, the C(uuid) of the device (or V(null)), and C(ansible_context).
++        - C(ansible_context) contains the C(source) the mount was read from and the C(source_data) that was parsed.
++      returned: on success
++      type: dict
++      sample:
++        "/":
++          device: /dev/mapper/fedora-root
++          mount: /
++          fstype: ext4
++          options: rw,seclabel,relatime
++          dump: 0
++          passno: 0
++          size_total: 52710469632
++          size_available: 37465288704
++          block_size: 4096
++          block_total: 12868767
++          block_available: 9146799
++          block_used: 3721968
++          inode_total: 3276800
++          inode_available: 3065423
++          inode_used: 211377
++          uuid: 9b6bd2bd-4bd4-4b3a-8f5c-2b0f7a1d7a6c
++          ansible_context:
++            source: /proc/mounts
++            source_data: /dev/mapper/fedora-root / ext4 rw,seclabel,relatime 0 0
++    aggregate_mounts:
++      description:
++        - Every mount found, including repeated mounts for the same mount point, in the same format as the values of C(mount_points).
++        - Empty unless O(include_aggregate_mounts) is enabled.
++      returned: on success
++      type: list
++      elements: dict
++      sample: []
++"""
++
++import functools
++import multiprocessing
++import multiprocessing.pool
++import os
++import re
++import subprocess
++import typing as t
++
++from dataclasses import dataclass
++from fnmatch import fnmatch
++
++from ansible.module_utils.basic import AnsibleModule
++from ansible.module_utils.facts import timeout as _timeout
++from ansible.module_utils.facts.utils import get_file_content, get_mount_size
++
++
++STATIC_SOURCES = ["/etc/fstab", "/etc/vfstab", "/etc/filesystems"]
++DYNAMIC_SOURCES = ["/etc/mtab", "/proc/mounts", "/etc/mnttab"]
++MOUNT_SOURCE = "mount"
++
++# Linux, OpenBSD and NetBSD: <device> on <mount> type <fstype> (<options>)
++LINUX_MOUNT_RE = re.compile(r"^(?P<device>.+?) on (?P<mount>.+?) type (?P<fstype>\S+) \((?P<options>.*)\)$")
++# FreeBSD, DragonFlyBSD and macOS: <device> on <mount> (<fstype>, <options>)
++BSD_MOUNT_RE = re.compile(r"^(?P<device>\S+) on (?P<mount>.+?) \((?P<fstype>.+)\)$")
++# AIX: <node> <mounted> <mounted over> <vfs> <date> <options>, preceded by two header lines
++AIX_MOUNT_RE = re.compile(
++    r"^(?P<node>\S*)\s+(?P<mounted>\S+)\s+(?P<mount>\S+)\s+(?P<fstype>\S+)\s+"
++    r"(?P<time>\S+\s+\d+\s+\d+:\d+)(?:\s+(?P<options>.*))?$"
++)
++
++_OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
++
++_TIMEOUT_EXCEPTIONS = (subprocess.TimeoutExpired, _timeout.TimeoutError, multiprocessing.TimeoutError, TimeoutError)
++_COMMAND_ERRORS = (subprocess.CalledProcessError, OSError)
++_CalledProcessError = subprocess.CalledProcessError
++
++
++@dataclass
++class MountInfo:
++    mount_point: str
++    line: str
++    fields: dict[str, str | int]
++
++
++@dataclass
++class MountInfoOptions:
++    mount_point: str
++    line: str
++    fields: dict[str, str | dict[str, str]]
++
++
++class _ParseError(IndexError, ValueError):
++    """Raised by a parser when the content is not in the format handled by the parser."""
++
++
++def replace_octal_escapes(value: str) -> str:
++    """Decode three-digit octal escape sequences (such as \\040 for a space)."""
++    return _OCTAL_ESCAPE_RE.sub(lambda match: chr(int(match.group(1), 8)), value)
++
++
++def handle_timeout(module: AnsibleModule, default: t.Any = None) -> t.Callable:
++    """Decorator factory handling timeouts according to the on_timeout option."""
++    def decorator(func):
++        def wrapper(*args, **kwargs):
++            try:
++                return func(*args, **kwargs)
++            except _TIMEOUT_EXCEPTIONS as e:
++                action = module.params.get("on_timeout") or "error"
++                if action == "warn":
++                    module.warn(str(e))
++                elif action != "ignore":
++                    module.fail_json(msg=str(e))
++                return default
++        return wrapper
++    return decorator
++
++
++def _run_command(module: AnsibleModule, cmd: t.Any) -> str:
++    """Run a command with subprocess.check_output and the configured timeout, returning stdout as text."""
++    output = subprocess.check_output(cmd, text=True, timeout=module.params.get("timeout"))
++    if isinstance(output, bytes):
++        output = output.decode("utf-8", errors="surrogateescape")
++    return output or ""
++
++
++@functools.lru_cache(maxsize=None)
++def get_device_by_uuid(module: AnsibleModule, uuid: str) -> str | None:
++    """Return the device for a filesystem UUID, or None."""
++    blkid = module.get_bin_path("blkid")
++    if not blkid:
++        return None
++    try:
++        output = handle_timeout(module)(_run_command)(module, [blkid, "--uuid", uuid])
++    except _COMMAND_ERRORS:
++        return None
++    if not output:
++        return None
++    return output.strip() or None
++
++
++@functools.lru_cache(maxsize=None)
++def list_uuids_linux() -> list[str]:
++    """List the UUID entries in /dev/disk/by-uuid."""
++    try:
++        return os.listdir("/dev/disk/by-uuid")
++    except OSError:
++        return []
++
++
++@functools.lru_cache(maxsize=None)
++def run_lsblk(module: AnsibleModule) -> list[list[str]]:
++    """Return the [device, UUID] pairs reported by lsblk."""
++    lsblk = module.get_bin_path("lsblk")
++    if not lsblk:
++        return []
++    cmd = [lsblk, "--list", "--noheadings", "--paths", "--output", "NAME,UUID", "--exclude", "2"]
++    try:
++        output = _run_command(module, cmd)
++    except _COMMAND_ERRORS:
++        return []
++    pairs = []
++    for line in output.splitlines():
++        fields = line.split()
++        if len(fields) == 2:
++            pairs.append(fields)
++    return pairs
++
++
++@functools.lru_cache(maxsize=None)
++def get_udevadm_device_uuid(module: AnsibleModule, device: str) -> str | None:
++    """Return the UUID of a device from udevadm, used when lsblk is unable to report device paths."""
++    udevadm = module.get_bin_path("udevadm")
++    if not udevadm:
++        return None
++    try:
++        output = _run_command(module, [udevadm, "info", "--query", "property", "--name", device])
++    except _COMMAND_ERRORS:
++        return None
++    for line in output.splitlines():
++        if line.startswith("ID_FS_UUID="):
++            return line.split("=", 1)[1].strip() or None
++    return None
++
++
++def get_partition_uuid(module: AnsibleModule, partname: str) -> str | None:
++    """Return the UUID of a partition, or None."""
++    for uuid in list_uuids_linux():
++        target = os.path.realpath(os.path.join("/dev/disk/by-uuid", uuid))
++        if target == partname:
++            return uuid
++
++    pairs = handle_timeout(module, default=[])(run_lsblk)(module) or []
++    for pair in pairs:
++        if len(pair) >= 2 and pair[0] == partname:
++            return pair[1]
++
++    return handle_timeout(module)(get_udevadm_device_uuid)(module, partname)
++
++
++def run_mount_bin(module: AnsibleModule, mount_bin: str) -> str:
++    """Locate and execute the mount binary, returning its stdout."""
++    resolved = module.get_bin_path(mount_bin, required=True)
++    if not resolved:
++        module.fail_json(msg=f'Failed to find required executable "{mount_bin}" in paths: {os.environ.get("PATH", "")}')
++        return ""
++    try:
++        output = handle_timeout(module, default="")(_run_command)(module, resolved)
++    except _CalledProcessError as e:
++        module.fail_json(msg=f"Failed to execute {resolved}: {e}")
++        return ""
++    except OSError as e:
++        module.fail_json(msg=f"Failed to execute {resolved}: {e}")
++        return ""
++    return output or ""
++
++
++def _non_blank(lines: list[str]) -> list[str]:
++    return [line for line in lines if line.strip()]
++
++
++def _aix_body_lines(stdout: str) -> list[str]:
++    """Return the lines of AIX mount output following the two header lines."""
++    lines = stdout.splitlines()
++    while lines and not lines[0].strip():
++        lines.pop(0)
++    return lines[2:]
++
++
++def get_mount_pattern(stdout: str):
++    """Return the pattern matching the format of the mount output, or None."""
++    lines = _non_blank(stdout.splitlines())
++    if not lines:
++        return None
++
++    if all(LINUX_MOUNT_RE.match(line) for line in lines):
++        return LINUX_MOUNT_RE
++
++    # macOS "map" lines (such as "map auto_home on /System/Volumes/Data/home (autofs, ...)") are ignored
++    bsd_lines = [line for line in lines if not line.startswith("map ")]
++    if bsd_lines and all(BSD_MOUNT_RE.match(line) for line in bsd_lines):
++        return BSD_MOUNT_RE
++
++    aix_lines = _non_blank(_aix_body_lines(stdout))
++    if aix_lines and all(AIX_MOUNT_RE.match(line) for line in aix_lines):
++        return AIX_MOUNT_RE
++
++    return None
++
++
++def gen_mounts_from_stdout(stdout: str) -> t.Iterable[MountInfo]:
++    """Yield the mounts parsed from the output of the mount binary."""
++    stdout = stdout or ""
++    pattern = get_mount_pattern(stdout)
++    if pattern is None:
++        return
++
++    lines = _aix_body_lines(stdout) if pattern is AIX_MOUNT_RE else stdout.splitlines()
++    for line in lines:
++        match = pattern.match(line)
++        if not match:
++            continue
++        groups = match.groupdict()
++        mount = groups["mount"]
++
++        if pattern is LINUX_MOUNT_RE:
++            fields: dict[str, str | int] = {
++                "device": groups["device"],
++                "mount": mount,
++                "fstype": groups["fstype"],
++                "options": groups["options"],
++            }
++        elif pattern is BSD_MOUNT_RE:
++            fstype, sep, options = groups["fstype"].partition(",")
++            fields = {
++                "device": groups["device"],
++                "mount": mount,
++                "fstype": fstype.strip(),
++            }
++            if sep:
++                fields["options"] = options.strip()
++        else:
++            device = groups["mounted"]
++            if groups["node"]:
++                device = f"{groups['node']}:{device}"
++            fields = {
++                "device": device,
++                "mount": mount,
++                "fstype": groups["fstype"],
++                "time": groups["time"],
++                "options": groups["options"] or "",
++            }
++
++        yield MountInfo(mount, line, fields)
++
++
++def gen_fstab_entries(lines: list[str]) -> t.Iterable[MountInfo]:
++    """Yield the mounts parsed from /etc/fstab style lines."""
++    for line in lines:
++        line = line.strip()
++        if not line or line.startswith("#"):
++            continue
++        fields = [replace_octal_escapes(field) for field in line.split()]
++        if len(fields) < 4:
++            raise _ParseError(f"Too few fields for an fstab entry: {line}")
++        mount_info: dict[str, str | int] = {
++            "device": fields[0],
++            "mount": fields[1],
++            "fstype": fields[2],
++            "options": fields[3],
++        }
++        if len(fields) > 4:
++            mount_info["dump"] = int(fields[4])
++        if len(fields) > 5:
++            mount_info["passno"] = int(fields[5])
++        yield MountInfo(fields[1], line, mount_info)
++
++
++def gen_vfstab_entries(lines: list[str]) -> t.Iterable[MountInfo]:
++    """Yield the mounts parsed from /etc/vfstab style lines."""
++    for line in lines:
++        stripped = line.strip()
++        if not stripped or stripped.startswith("#"):
++            continue
++        fields = stripped.split()
++        if len(fields) < 7:
++            raise _ParseError(f"Too few fields for a vfstab entry: {line}")
++        passno: str | int = fields[4]
++        try:
++            passno = int(fields[4])
++        except ValueError:
++            pass
++        mount_info: dict[str, str | int] = {
++            "device": fields[0],
++            "device_to_fsck": fields[1],
++            "mount": fields[2],
++            "fstype": fields[3],
++            "passno": passno,
++            "mount_at_boot": fields[5],
++            "options": fields[6],
++        }
++        yield MountInfo(fields[2], line, mount_info)
++
++
++def gen_mnttab_entries(lines: list[str]) -> t.Iterable[MountInfo]:
++    """Yield the mounts parsed from /etc/mnttab style lines, raising if the content is not mnttab."""
++    rows = []
++    for line in lines:
++        stripped = line.strip()
++        if not stripped or stripped.startswith("#"):
++            continue
++        fields = stripped.split()
++        if len(fields) < 5:
++            raise _ParseError(f"Too few fields for an mnttab entry: {line}")
++        rows.append((line, fields))
++
++    if not any(len(fields[4]) == 10 for _line, fields in rows):
++        raise _ParseError("The content does not contain an mnttab timestamp")
++
++    for line, fields in rows:
++        mount_info: dict[str, str | int] = {
++            "device": fields[0],
++            "mount": fields[1],
++            "fstype": fields[2],
++            "options": fields[3],
++            "time": int(fields[4]),
++        }
++        yield MountInfo(fields[1], line, mount_info)
++
++
++def list_aix_filesystems_stanzas(lines: list[str]) -> list[list[str]]:
++    """Group AIX /etc/filesystems lines into stanzas, returning an empty list if the content is not AIX style."""
++    stanzas: list[list[str]] = []
++    for line in lines:
++        stripped = line.strip()
++        if not stripped or stripped.startswith("*"):
++            continue
++        if stripped.endswith(":"):
++            stanzas.append([line])
++        elif "=" in stripped and stanzas:
++            stanzas[-1].append(line)
++        else:
++            return []
++    return stanzas
++
++
++def gen_aix_filesystems_entries(lines: list[str]) -> t.Iterable[MountInfoOptions]:
++    """Yield the mounts parsed from AIX /etc/filesystems stanzas."""
++    for stanza in list_aix_filesystems_stanzas(lines):
++        original = "\n".join(stanza)
++        header = stanza[0]
++        mount = header.strip()[:-1].rstrip()
++
++        attributes: dict[str, str] = {}
++        for attr_line in stanza[1:]:
++            attr, value = attr_line.split("=", 1)
++            attributes[attr.strip()] = value.strip()
++
++        nodename = attributes.get("nodename")
++        dev = attributes.get("dev")
++        if nodename and dev:
++            device = f"{nodename}:{dev}"
++        else:
++            device = nodename or dev or ""
++
++        fields: dict[str, str | dict[str, str]] = {
++            "mount": mount,
++            "device": device or "unknown",
++            "fstype": attributes.get("vfs") or "unknown",
++            "attributes": attributes,
++        }
++        yield MountInfoOptions(mount, original, fields)
++
++
++def gen_mounts_by_file(file: str) -> t.Iterable[MountInfo | MountInfoOptions]:
++    """Yield the entries of the first parser that succeeds for the file."""
++    content = get_file_content(file, "")
++    if not content:
++        return
++    lines = content.splitlines()
++    if not lines:
++        return
++
++    for parser in (gen_vfstab_entries, gen_mnttab_entries, gen_fstab_entries, gen_aix_filesystems_entries):
++        try:
++            entries = list(parser(lines))
++        except (IndexError, ValueError):
++            continue
++        yield from entries
++        return
++
++
++def get_sources(module: AnsibleModule) -> list[str]:
++    """Return the resolved list of sources."""
++    sources: list[str] = []
++    for source in module.params.get("sources") or ["all"]:
++        if not source:
++            module.fail_json(msg="sources contains an empty string")
++            continue
++        if source == "all":
++            sources.extend(DYNAMIC_SOURCES)
++            sources.extend(STATIC_SOURCES)
++        elif source == "dynamic":
++            sources.extend(DYNAMIC_SOURCES)
++        elif source == "static":
++            sources.extend(STATIC_SOURCES)
++        else:
++            sources.append(source)
++    return sources
++
++
++def gen_mounts_by_source(module: AnsibleModule):
++    """Yield (source, mount point, line, fields) tuples for every mount from the resolved sources."""
++    sources = get_sources(module)
++
++    if len(set(sources)) != len(sources):
++        module.warn(f"mount_facts option 'sources' contains duplicate entries, repeat sources will be ignored: {sources}")
++
++    mount_binary = module.params.get("mount_binary", "mount")
++    use_fallback = bool(mount_binary) and any(source in DYNAMIC_SOURCES for source in sources)
++
++    seen: set[str] = set()
++    for source in sources:
++        if source in seen:
++            continue
++
++        if source == MOUNT_SOURCE:
++            seen.add(source)
++            stdout = run_mount_bin(module, mount_binary or MOUNT_SOURCE)
++            results = [
++                (MOUNT_SOURCE, info.mount_point, info.line, info.fields)
++                for info in gen_mounts_from_stdout(stdout)
++            ]
++        else:
++            real_source = os.path.realpath(source)
++            if real_source in seen:
++                continue
++            seen.add(source)
++            seen.add(real_source)
++            results = [
++                (source, info.mount_point, info.line, info.fields)
++                for info in gen_mounts_by_file(source)
++            ]
++
++        if results and (source == MOUNT_SOURCE or source in DYNAMIC_SOURCES):
++            use_fallback = False
++
++        yield from results
++
++    if use_fallback:
++        stdout = run_mount_bin(module, mount_binary)
++        for info in gen_mounts_from_stdout(stdout):
++            yield (MOUNT_SOURCE, info.mount_point, info.line, info.fields)
++
++
++def _get_mount_size_with_timeout(mount_point: str, seconds: float | None):
++    """Gather the size of a mount point, raising a timeout error if it takes longer than seconds."""
++    size_func = get_mount_size
++    if seconds is None:
++        return size_func(mount_point)
++
++    pool = multiprocessing.pool.ThreadPool(processes=1)
++    try:
++        result = pool.apply_async(size_func, (mount_point,))
++        pool.close()
++        return result.get(seconds)
++    except multiprocessing.TimeoutError:
++        raise _timeout.TimeoutError(f"Timer expired after {seconds} seconds") from None
++    finally:
++        pool.terminate()
++
++
++def get_mount_facts(module: AnsibleModule):
++    """List and filter the mounts from all the resolved sources."""
++    seconds = module.params.get("timeout")
++    device_patterns = module.params.get("devices") or ["*"]
++    fstype_patterns = module.params.get("fstypes") or ["*"]
++
++    mounts = []
++    for source, mount_point, line, fields in gen_mounts_by_source(module):
++        device = fields.get("device") or ""
++        fstype = fields.get("fstype") or ""
++        if not isinstance(device, str):
++            device = str(device)
++        if not isinstance(fstype, str):
++            fstype = str(fstype)
++
++        uuid = None
++        if device.startswith("UUID="):
++            uuid = device.split("=", 1)[1]
++            device = get_device_by_uuid(module, uuid) or device
++
++        if not any(fnmatch(device, pattern) for pattern in device_patterns):
++            continue
++        if not any(fnmatch(fstype, pattern) for pattern in fstype_patterns):
++            continue
++
++        result = dict(fields)
++
++        mount_size = handle_timeout(module)(_get_mount_size_with_timeout)(mount_point, seconds)
++        if mount_size:
++            result.update(mount_size)
++
++        if uuid is None:
++            try:
++                uuid = get_partition_uuid(module, device)
++            except _COMMAND_ERRORS:
++                uuid = None
++
++        result["ansible_context"] = {"source": source, "source_data": line}
++        result["uuid"] = uuid
++        mounts.append(result)
++
++    return mounts
++
++
++def handle_deduplication(module: AnsibleModule, mounts: list[dict]):
++    """Return the first mount for each mount point, and the aggregate mounts if enabled."""
++    mount_points: dict[str, dict] = {}
++    mounts_by_source: dict[str, list[str]] = {}
++    for mount in mounts:
++        mount_point = mount["mount"]
++        source = mount["ansible_context"]["source"]
++        if mount_point not in mount_points:
++            mount_points[mount_point] = mount
++        mounts_by_source.setdefault(source, []).append(mount_point)
++
++    include_aggregate_mounts = module.params.get("include_aggregate_mounts")
++
++    if include_aggregate_mounts is None:
++        repeats: dict[str, list[str]] = {}
++        for source, points in mounts_by_source.items():
++            if len(set(points)) == len(points):
++                continue
++            counted: set[str] = set()
++            repeated: list[str] = []
++            for point in points:
++                if point in counted and point not in repeated:
++                    repeated.append(point)
++                counted.add(point)
++            repeats[source] = repeated
++        if repeats:
++            details = ", ".join(f"{source} ({', '.join(points)})" for source, points in repeats.items())
++            module.warn(
++                f"mount_facts: ignoring repeat mounts in the following sources: {details}. "
++                "You can disable this warning by configuring the 'include_aggregate_mounts' option as True or False."
++            )
++
++    aggregate_mounts = mounts if include_aggregate_mounts else []
++    return mount_points, aggregate_mounts
++
++
++def get_argument_spec():
++    """Return the argument spec of the module."""
++    return dict(
++        sources=dict(type="list", elements="str", default=None),
++        mount_binary=dict(default="mount", type="raw"),
++        devices=dict(type="list", elements="str", default=None),
++        fstypes=dict(type="list", elements="str", default=None),
++        timeout=dict(type="float"),
++        on_timeout=dict(choices=["error", "warn", "ignore"], default="error"),
++        include_aggregate_mounts=dict(default=None, type="bool"),
++    )
++
++
++def main():
++    module = AnsibleModule(
++        argument_spec=get_argument_spec(),
++        supports_check_mode=True,
++    )
++
++    seconds = module.params["timeout"]
++    if seconds is not None and seconds <= 0:
++        module.fail_json(msg="argument 'timeout' must be a positive number or null")
++
++    mount_binary = module.params["mount_binary"]
++    if mount_binary is not None and not isinstance(mount_binary, str):
++        module.fail_json(msg=f"argument 'mount_binary' must be a string or null, not {mount_binary}")
++
++    mounts = get_mount_facts(module)
++    mount_points, aggregate_mounts = handle_deduplication(module, mounts)
++
++    module.exit_json(ansible_facts={"mount_points": mount_points, "aggregate_mounts": aggregate_mounts})
++
++
++if __name__ == "__main__":
++    main()

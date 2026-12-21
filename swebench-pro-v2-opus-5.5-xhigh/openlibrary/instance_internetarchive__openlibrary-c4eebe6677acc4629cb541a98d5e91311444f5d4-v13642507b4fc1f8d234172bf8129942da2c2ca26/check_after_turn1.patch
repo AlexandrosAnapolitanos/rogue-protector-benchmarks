@@ -1,0 +1,222 @@
+diff --git a/openlibrary/core/imports.py b/openlibrary/core/imports.py
+index fc96a03..c1730ab 100644
+--- a/openlibrary/core/imports.py
++++ b/openlibrary/core/imports.py
+@@ -1,7 +1,8 @@
+ """Interface to import queue.
+ """
+ from collections import defaultdict
+-from typing import Any
++from collections.abc import Iterable
++from typing import Any, TYPE_CHECKING
+ 
+ import logging
+ import datetime
+@@ -16,6 +17,13 @@ from . import db
+ import contextlib
+ from openlibrary.core import cache
+ 
++if TYPE_CHECKING:
++    from web.db import ResultSet
++
++# Sources whose staged/pending import records can be used to resolve ISBNs
++# locally, without calling upstream services.
++STAGED_SOURCES = ('amazon', 'idb')
++
+ logger = logging.getLogger("openlibrary.imports")
+ 
+ 
+@@ -119,6 +127,33 @@ class ImportItem(web.storage):
+         if result:
+             return ImportItem(result[0])
+ 
++    @staticmethod
++    def find_staged_or_pending(
++        identifiers: list[str], sources: Iterable[str] = STAGED_SOURCES
++    ) -> "ResultSet":
++        """
++        Find staged or pending import items whose `ia_id` matches any of the
++        given identifiers combined with any of the given sources, where the
++        `ia_id` is of the form `{source}:{identifier}`.
++
++        E.g. identifiers=['1234567890'], sources=['amazon', 'idb'] will search
++        for `ia_id`s 'amazon:1234567890' and 'idb:1234567890'.
++        """
++        sources_list = list(sources)
++        ia_ids = [
++            f"{source}:{identifier}"
++            for identifier in identifiers
++            for source in sources_list
++        ]
++
++        query = (
++            "SELECT * "
++            "FROM import_item "
++            "WHERE status IN ('staged', 'pending') "
++            "AND ia_id IN $ia_ids"
++        )
++        return db.get_db().query(query, vars={'ia_ids': ia_ids})
++
+     def set_status(self, status, error=None, ol_key=None):
+         id_ = self.ia_id or f"{self.batch_id}:{self.id}"
+         logger.info("set-status %s - %s %s %s", id_, status, error, ol_key)
+diff --git a/openlibrary/core/models.py b/openlibrary/core/models.py
+index 43f57d8..177f6a3 100644
+--- a/openlibrary/core/models.py
++++ b/openlibrary/core/models.py
+@@ -406,20 +406,13 @@ class Edition(Thing):
+             return web.ctx.site.get(matches[0])
+ 
+         # Attempt to fetch the book from the import_item table
+-        # TODO: Is {isbn13} correct here? Does this need more identifiers?
+-        query = (
+-            # "SELECT id, ia_id, status, data "
+-            "SELECT * "
+-            "FROM import_item "
+-            "WHERE status IN ('staged', 'pending') "
+-            "AND ia_id IN $identifiers"
++        local_identifiers = [isbn13, isbn10] if isbn10 else [isbn13]
++        result = ImportItem.find_staged_or_pending(
++            identifiers=local_identifiers, sources=('amazon', 'idb')
+         )
+-        identifiers = [f"{prefix}:{isbn13}" for prefix in ('amazon', 'idb')]
+-        result = db_query(query, vars={'identifiers': identifiers})
+         if result:
+             do_import(item=ImportItem(result[0]))
+             if matches := fetch_book_from_ol([isbn13, isbn10]):
+-                print(f"matches is: {matches}", flush=True)
+                 return web.ctx.site.get(matches[0])
+ 
+         # TODO: Final step - call affiliate server, with retry code migrated there.
+diff --git a/openlibrary/tests/core/test_imports_staged_or_pending.py b/openlibrary/tests/core/test_imports_staged_or_pending.py
+new file mode 100644
+index 0000000..1f1eab7
+--- /dev/null
++++ b/openlibrary/tests/core/test_imports_staged_or_pending.py
+@@ -0,0 +1,126 @@
++import pytest
++from typing import Final
++import web
++
++from openlibrary.core.db import get_db
++from openlibrary.core.imports import ImportItem
++
++IMPORT_ITEM_DDL: Final = """
++CREATE TABLE import_item (
++    id integer primary key,
++    batch_id integer,
++    status text default 'pending',
++    error text,
++    ia_id text,
++    data text,
++    ol_key text,
++    comments text,
++    UNIQUE (batch_id, ia_id)
++);
++"""
++
++ROWS: Final = [
++    {'id': 1, 'batch_id': 1, 'ia_id': 'amazon:9781234567897', 'status': 'staged'},
++    {'id': 2, 'batch_id': 1, 'ia_id': 'idb:9781234567897', 'status': 'pending'},
++    {'id': 3, 'batch_id': 1, 'ia_id': 'amazon:1234567890', 'status': 'failed'},
++    {'id': 4, 'batch_id': 1, 'ia_id': 'other:9781234567897', 'status': 'staged'},
++    {'id': 5, 'batch_id': 1, 'ia_id': '9781234567897', 'status': 'staged'},
++    {'id': 6, 'batch_id': 1, 'ia_id': 'amazon:B000000001', 'status': 'created'},
++    {'id': 7, 'batch_id': 1, 'ia_id': 'idb:1234567890', 'status': 'staged'},
++    {'id': 8, 'batch_id': 1, 'ia_id': 'idb:B000000001', 'status': 'modified'},
++]
++
++
++@pytest.fixture(scope="module")
++def setup_staged_item_db():
++    web.config.db_parameters = {'dbn': 'sqlite', 'db': ':memory:'}
++    db = get_db()
++    existing = list(
++        db.query(
++            "SELECT name FROM sqlite_master WHERE type='table' AND name='import_item'"
++        )
++    )
++    created = not existing
++    if created:
++        db.query(IMPORT_ITEM_DDL)
++    db.query('delete from import_item;')
++    yield db
++    db.query('delete from import_item;')
++    if created:
++        db.query('DROP TABLE import_item;')
++
++
++@pytest.fixture()
++def staged_db(setup_staged_item_db):
++    setup_staged_item_db.multiple_insert('import_item', ROWS)
++    yield setup_staged_item_db
++    setup_staged_item_db.query('delete from import_item;')
++
++
++class TestFindStagedOrPending:
++    def test_returns_staged_and_pending_for_all_sources(self, staged_db):
++        result = ImportItem.find_staged_or_pending(
++            ['9781234567897', '1234567890'], sources=['amazon', 'idb']
++        )
++        rows = list(result)
++        ia_ids = sorted(row.ia_id for row in rows)
++        assert ia_ids == sorted(
++            ['amazon:9781234567897', 'idb:9781234567897', 'idb:1234567890']
++        )
++        assert all(row.status in ('staged', 'pending') for row in rows)
++
++    def test_only_given_sources_are_used(self, staged_db):
++        result = ImportItem.find_staged_or_pending(['9781234567897'], sources=['idb'])
++        assert [row.ia_id for row in result] == ['idb:9781234567897']
++
++        result = ImportItem.find_staged_or_pending(
++            ['9781234567897'], sources=['amazon']
++        )
++        assert [row.ia_id for row in result] == ['amazon:9781234567897']
++
++    def test_sources_may_be_any_iterable(self, staged_db):
++        sources = (s for s in ['amazon', 'idb'])
++        result = ImportItem.find_staged_or_pending(['9781234567897'], sources=sources)
++        assert sorted(row.ia_id for row in result) == [
++            'amazon:9781234567897',
++            'idb:9781234567897',
++        ]
++
++        result = ImportItem.find_staged_or_pending(
++            ['1234567890'], sources=('amazon', 'idb')
++        )
++        # amazon:1234567890 is 'failed', so only the idb one is returned.
++        assert [row.ia_id for row in result] == ['idb:1234567890']
++
++    def test_excludes_other_statuses(self, staged_db):
++        result = ImportItem.find_staged_or_pending(
++            ['B000000001'], sources=['amazon', 'idb']
++        )
++        assert list(result) == []
++
++    def test_no_match_returns_empty(self, staged_db):
++        result = ImportItem.find_staged_or_pending(
++            ['9999999999999'], sources=['amazon', 'idb']
++        )
++        assert list(result) == []
++
++    def test_unlisted_source_and_bare_identifier_not_matched(self, staged_db):
++        result = ImportItem.find_staged_or_pending(
++            ['9781234567897'], sources=['amazon', 'idb']
++        )
++        ia_ids = {row.ia_id for row in result}
++        assert 'other:9781234567897' not in ia_ids
++        assert '9781234567897' not in ia_ids
++        assert ia_ids == {'amazon:9781234567897', 'idb:9781234567897'}
++
++    def test_returns_full_rows(self, staged_db):
++        result = ImportItem.find_staged_or_pending(
++            ['9781234567897'], sources=['amazon']
++        )
++        rows = list(result)
++        assert len(rows) == 1
++        row = rows[0]
++        assert row.id == 1
++        assert row.batch_id == 1
++        assert row.status == 'staged'
++        assert row.ia_id == 'amazon:9781234567897'

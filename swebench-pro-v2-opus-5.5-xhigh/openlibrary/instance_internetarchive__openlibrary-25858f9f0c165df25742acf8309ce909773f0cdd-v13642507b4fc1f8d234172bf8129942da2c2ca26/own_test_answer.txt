@@ -1,0 +1,404 @@
+The new test file is `openlibrary/tests/solr/test_solr_utils.py`. I have not run it. It checks the new `openlibrary/solr/utils.py` module directly:
+
+- **Config getters and setters:** `get_solr_base_url` and `get_solr_next` read the loaded config, and the setters override it. The test swaps in its own runtime config, so nothing is read from disk.
+- **`SolrUpdateState`:** combining two states, `has_changes`, the JSON it produces for Solr, and `clear_requests`.
+- **`solr_update`:**
+  - It stops after one call on success, on a global 400 error and on a 400 with only per-document errors.
+  - It retries on a 503, a 500 and a lost connection.
+  - With `skip_id_check`, it sends `overwrite=false`.
+- **`solr_insert_documents`:** it posts the documents as JSON, and it raises on an error response. The HTTP client is replaced, so there is no network access.
+- **Imports:** `update_work` and `update_edition` use the same objects as the new module.
+
+The retry tests rely on the `monkeytime` fixture that `test_update_work.py` uses, which I assume makes the retry delay instant. I named the file `test_solr_utils.py` rather than `test_utils.py` to avoid clashing with test files of the same name elsewhere in the repository.
+
+FILE: openlibrary/tests/solr/test_solr_utils.py
+<<<<<<< SEARCH
+=======
+import json
+from unittest.mock import MagicMock
+
+import httpx
+import pytest
+from httpx import ConnectError, Response
+
+from openlibrary import config
+from openlibrary.solr import utils
+from openlibrary.solr.utils import (
+    SolrUpdateState,
+    get_solr_base_url,
+    get_solr_next,
+    set_solr_base_url,
+    set_solr_next,
+    solr_insert_documents,
+    solr_update,
+)
+
+
+@pytest.fixture
+def fake_runtime_config(monkeypatch):
+    cfg = {
+        'plugin_worksearch': {
+            'solr_base_url': 'http://solr-from-config:8983/solr/openlibrary',
+            'solr_next': True,
+        }
+    }
+    monkeypatch.setattr(config, 'runtime_config', cfg)
+    monkeypatch.setattr(utils, 'solr_base_url', None)
+    monkeypatch.setattr(utils, 'solr_next', None)
+    return cfg
+
+
+class TestSolrConfigHelpers:
+    def test_get_solr_base_url_from_config(self, fake_runtime_config):
+        assert get_solr_base_url() == 'http://solr-from-config:8983/solr/openlibrary'
+
+    def test_set_solr_base_url_overrides(self, fake_runtime_config):
+        set_solr_base_url('http://localhost:8983/solr/foobar')
+        assert get_solr_base_url() == 'http://localhost:8983/solr/foobar'
+        assert utils.solr_base_url == 'http://localhost:8983/solr/foobar'
+
+    def test_get_solr_next_from_config(self, fake_runtime_config):
+        assert get_solr_next() is True
+
+    def test_get_solr_next_defaults_false(self, fake_runtime_config, monkeypatch):
+        monkeypatch.setattr(
+            config,
+            'runtime_config',
+            {'plugin_worksearch': {'solr_base_url': 'http://x'}},
+        )
+        assert get_solr_next() is False
+
+    def test_set_solr_next(self, fake_runtime_config):
+        set_solr_next(False)
+        assert get_solr_next() is False
+        set_solr_next(True)
+        assert get_solr_next() is True
+
+    def test_load_config_noop_when_loaded(self, fake_runtime_config):
+        utils.load_config()
+        assert config.runtime_config is fake_runtime_config
+
+
+class TestSolrUpdateState:
+    def test_defaults(self):
+        state = SolrUpdateState()
+        assert state.keys == []
+        assert state.adds == []
+        assert state.deletes == []
+        assert state.commit is False
+        assert state.has_changes() is False
+
+    def test_has_changes(self):
+        assert SolrUpdateState(adds=[{'key': '/works/OL1W'}]).has_changes()
+        assert SolrUpdateState(deletes=['/works/OL1W']).has_changes()
+        assert not SolrUpdateState(keys=['/works/OL1W'], commit=True).has_changes()
+
+    def test_add(self):
+        a = SolrUpdateState(
+            keys=['/works/OL1W'], adds=[{'key': '/works/OL1W'}], deletes=['/a']
+        )
+        b = SolrUpdateState(
+            keys=['/works/OL2W'],
+            adds=[{'key': '/works/OL2W'}],
+            deletes=['/b'],
+            commit=True,
+        )
+        c = a + b
+        assert isinstance(c, SolrUpdateState)
+        assert c.keys == ['/works/OL1W', '/works/OL2W']
+        assert c.adds == [{'key': '/works/OL1W'}, {'key': '/works/OL2W'}]
+        assert c.deletes == ['/a', '/b']
+        assert c.commit is True
+        # originals untouched
+        assert a.keys == ['/works/OL1W']
+        assert b.deletes == ['/b']
+
+    def test_add_wrong_type(self):
+        with pytest.raises(TypeError):
+            SolrUpdateState() + 5
+
+    def test_to_solr_requests_json_empty(self):
+        assert SolrUpdateState().to_solr_requests_json() == '{}'
+
+    def test_to_solr_requests_json_commit(self):
+        assert json.loads(SolrUpdateState(commit=True).to_solr_requests_json()) == {
+            'commit': {}
+        }
+
+    def test_to_solr_requests_json_full(self):
+        state = SolrUpdateState(
+            adds=[{'key': '/works/OL2W'}],
+            deletes=['/works/OL1W'],
+            commit=True,
+        )
+        result = state.to_solr_requests_json()
+        assert json.loads(result) == {
+            'delete': ['/works/OL1W'],
+            'add': {'doc': {'key': '/works/OL2W'}},
+            'commit': {},
+        }
+
+    def test_to_solr_requests_json_multiple_adds(self):
+        state = SolrUpdateState(
+            adds=[{'key': '/works/OL1W'}, {'key': '/works/OL2W'}],
+        )
+        result = state.to_solr_requests_json()
+        assert result.count('"add"') == 2
+        assert result.startswith('{')
+        assert result.endswith('}')
+
+    def test_clear_requests(self):
+        state = SolrUpdateState(
+            keys=['/works/OL1W'],
+            adds=[{'key': '/works/OL1W'}],
+            deletes=['/works/OL2W'],
+            commit=True,
+        )
+        state.clear_requests()
+        assert state.adds == []
+        assert state.deletes == []
+        assert state.has_changes() is False
+
+
+class TestSolrUpdate:
+    def sample_response_200(self):
+        return Response(
+            200,
+            request=MagicMock(),
+            content=json.dumps(
+                {
+                    "responseHeader": {
+                        "errors": [],
+                        "maxErrors": -1,
+                        "status": 0,
+                        "QTime": 183,
+                    }
+                }
+            ),
+        )
+
+    def sample_global_error(self):
+        return Response(
+            400,
+            request=MagicMock(),
+            content=json.dumps(
+                {
+                    'responseHeader': {
+                        'errors': [],
+                        'maxErrors': -1,
+                        'status': 400,
+                        'QTime': 76,
+                    },
+                    'error': {
+                        'metadata': [
+                            'error-class',
+                            'org.apache.solr.common.SolrException',
+                            'root-error-class',
+                            'org.apache.solr.common.SolrException',
+                        ],
+                        'msg': "Unknown key 'key' at [14]",
+                        'code': 400,
+                    },
+                }
+            ),
+        )
+
+    def sample_individual_error(self):
+        return Response(
+            400,
+            request=MagicMock(),
+            content=json.dumps(
+                {
+                    'responseHeader': {
+                        'errors': [
+                            {
+                                'type': 'ADD',
+                                'id': '/books/OL1M',
+                                'message': '[doc=/books/OL1M] missing required field: type',
+                            }
+                        ],
+                        'maxErrors': -1,
+                        'status': 0,
+                        'QTime': 10,
+                    }
+                }
+            ),
+        )
+
+    def sample_response_503(self):
+        return Response(
+            503,
+            request=MagicMock(),
+            content=b"<html><body><h1>503 Service Unavailable</h1>",
+        )
+
+    def test_successful_response(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(return_value=self.sample_response_200())
+        monkeypatch.setattr(httpx, "post", mock_post)
+
+        solr_update(
+            SolrUpdateState(commit=True),
+            solr_base_url="http://localhost:8983/solr/foobar",
+        )
+
+        assert mock_post.call_count == 1
+        args, kwargs = mock_post.call_args
+        assert args[0] == "http://localhost:8983/solr/foobar/update"
+        assert kwargs['params']['update.chain'] == 'tolerant-chain'
+        assert 'overwrite' not in kwargs['params']
+        assert json.loads(kwargs['content']) == {'commit': {}}
+
+    def test_skip_id_check(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(return_value=self.sample_response_200())
+        monkeypatch.setattr(httpx, "post", mock_post)
+
+        solr_update(
+            SolrUpdateState(commit=True),
+            skip_id_check=True,
+            solr_base_url="http://localhost:8983/solr/foobar",
+        )
+
+        assert mock_post.call_count == 1
+        _, kwargs = mock_post.call_args
+        assert kwargs['params']['overwrite'] == 'false'
+
+    def test_uses_set_solr_base_url(
+        self, monkeypatch, monkeytime, fake_runtime_config
+    ):
+        mock_post = MagicMock(return_value=self.sample_response_200())
+        monkeypatch.setattr(httpx, "post", mock_post)
+        set_solr_base_url("http://other:8983/solr/thing")
+
+        solr_update(SolrUpdateState(commit=True))
+
+        assert mock_post.call_count == 1
+        args, _ = mock_post.call_args
+        assert args[0] == "http://other:8983/solr/thing/update"
+
+    def test_non_json_solr_503(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(return_value=self.sample_response_503())
+        monkeypatch.setattr(httpx, "post", mock_post)
+
+        solr_update(
+            SolrUpdateState(commit=True),
+            solr_base_url="http://localhost:8983/solr/foobar",
+        )
+
+        assert mock_post.call_count > 1
+
+    def test_solr_offline(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(side_effect=ConnectError('', request=None))
+        monkeypatch.setattr(httpx, "post", mock_post)
+
+        solr_update(
+            SolrUpdateState(commit=True),
+            solr_base_url="http://localhost:8983/solr/foobar",
+        )
+
+        assert mock_post.call_count > 1
+
+    def test_invalid_solr_request(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(return_value=self.sample_global_error())
+        monkeypatch.setattr(httpx, "post", mock_post)
+
+        solr_update(
+            SolrUpdateState(commit=True),
+            solr_base_url="http://localhost:8983/solr/foobar",
+        )
+
+        assert mock_post.call_count == 1
+
+    def test_bad_apple_in_solr_request(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(return_value=self.sample_individual_error())
+        monkeypatch.setattr(httpx, "post", mock_post)
+
+        solr_update(
+            SolrUpdateState(commit=True),
+            solr_base_url="http://localhost:8983/solr/foobar",
+        )
+
+        assert mock_post.call_count == 1
+
+    def test_other_non_ok_status(self, monkeypatch, monkeytime):
+        mock_post = MagicMock(
+            return_value=Response(500, request=MagicMock(), content="{}")
+        )
+        monkeypatch.setattr(httpx, "post", mock_post)
+
+        solr_update(
+            SolrUpdateState(commit=True),
+            solr_base_url="http://localhost:8983/solr/foobar",
+        )
+
+        assert mock_post.call_count > 1
+
+
+class TestSolrInsertDocuments:
+    @pytest.mark.asyncio()
+    async def test_insert_documents(self, monkeypatch):
+        calls = []
+
+        class MockAsyncClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc_val, exc_tb):
+                pass
+
+            async def post(self, url, **kwargs):
+                calls.append((url, kwargs))
+                return Response(200, request=MagicMock(), content="{}")
+
+        monkeypatch.setattr(httpx, 'AsyncClient', MockAsyncClient)
+        docs = [{'key': '/subjects/foo', 'type': 'subject'}]
+        await solr_insert_documents(
+            docs,
+            solr_base_url='http://localhost:8983/solr/foobar',
+            skip_id_check=True,
+        )
+        assert len(calls) == 1
+        url, kwargs = calls[0]
+        assert url == 'http://localhost:8983/solr/foobar/update'
+        assert kwargs['params']['overwrite'] == 'false'
+        assert json.loads(kwargs['content']) == docs
+
+    @pytest.mark.asyncio()
+    async def test_insert_documents_error_raises(self, monkeypatch):
+        class MockAsyncClient:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc_val, exc_tb):
+                pass
+
+            async def post(self, url, **kwargs):
+                return Response(500, request=MagicMock(), content="{}")
+
+        monkeypatch.setattr(httpx, 'AsyncClient', MockAsyncClient)
+        with pytest.raises(httpx.HTTPStatusError):
+            await solr_insert_documents(
+                [{'key': '/subjects/foo'}],
+                solr_base_url='http://localhost:8983/solr/foobar',
+            )
+
+
+def test_update_work_uses_shared_utils():
+    from openlibrary.solr import update_work
+
+    assert update_work.SolrUpdateState is utils.SolrUpdateState
+    assert update_work.solr_update is utils.solr_update
+    assert update_work.get_solr_base_url is utils.get_solr_base_url
+    assert update_work.get_solr_next is utils.get_solr_next
+
+
+def test_index_subjects_uses_shared_utils():
+    from scripts.solr_builder.solr_builder import index_subjects
+
+    assert index_subjects.solr_insert_documents is utils.solr_insert_documents
+
+
+def test_update_edition_importable_without_update_work_cycle():
+    import openlibrary.solr.update_edition as update_edition
+
+    assert hasattr(update_edition, 'build_edition_data')
+>>>>>>> REPLACE

@@ -1,0 +1,3233 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# Title: Mixed requirements are not fully installed
+
+## Description
+Currently, files that declare both roles and collections can be handled as if they contain only one dependency type, so part of the declared dependency set may be skipped during installation and the final environment can be incomplete.
+
+## Requirements
+- Installing with `-r` and no custom path from a listing that contains both collections and roles should leave every listed role and every listed collection installed, with the collection install targeting the default collections location, with each type handled a single time and nothing signaling that collections were set aside.
+
+- Installing with `-r` while a custom path is supplied through `-p`, when the listing contains collections, should leave those collections uninstalled and raise a warning making clear they were set aside; the warning text must contain the substring "contains collections which will be ignored".
+
+- A role install run with `-r` over a listing that also contains collections should bring in only the roles and leave the collections aside, surfacing that fact only at a verbose output level and never as a warning; the verbose message must contain the substring "contains collections which will be ignored".
+
+- A collection install run with `-r` over a listing that also contains roles should bring in only the collections at the default collections location and leave the roles aside, surfacing that fact only at a verbose output level; the verbose message must contain the substring "contains roles which will be ignored".
+
+- The `requirements` key should always be available in the run context, holding `None` whenever `-r` was not supplied.
+
+- When an install handles a listing that carries both kinds at once, roles and collections should each be set up and carried out on their own, and neither kind should be handled more than once during the run.
+
+- When a collection requirements listing is resolved, the routine that performs that resolution (the single one shared by the collection install, download, and verify paths) should return its result as one mapping holding two distinct groupings, one labeled `collections` and one labeled `roles`, each holding the items of its kind taken from the positional arguments and the listing itself. Its callers obtain the collection entries from the `collections` grouping of that returned mapping.
+
+- An install started without naming a role or collection subcommand should behave as if it targets roles, while still deciding whether to set collections aside based on the path supplied through `-p`.
+
+## New Interfaces
+No new interfaces are introduced
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/cli/galaxy.py — _parse_requirements_file (starts at line 492)
+```
+def _parse_requirements_file(self, requirements_file, allow_old_format=True):
+        """
+        Parses an Ansible requirement.yml file and returns all the roles and/or collections defined in it. There are 2
+        requirements file format:
+
+            # v1 (roles only)
+            - src: The source of the role, required if include is not set. Can be Galaxy role name, URL to a SCM repo or tarball.
+              name: Downloads the role to the specified name, defaults to Galaxy name from Galaxy or name of repo if src is a URL.
+              scm: If src is a URL, specify the SCM. Only git or hd are supported and defaults ot git.
+              version: The version of the role to download. Can also be tag, commit, or branch name and defaults to master.
+              include: Path to additional requirements.yml files.
+
+            # v2 (roles and collections)
+            ---
+            roles:
+            # Same as v1 format just under the roles key
+
+            collections:
+            - namespace.collection
+            - name: namespace.collection
+              version: version identifier, multiple identifiers are separated by ','
+              source: the URL or a predefined source name that relates to C.GALAXY_SERVER_LIST
+
+        :param requirements_file: The path to the requirements file.
+        :param allow_old_format: Will fail if a v1 requirements file is found and this is set to False.
+        :return: a dict containing roles and collections to found in the requirements file.
+        """
+        requirements = {
+            'roles': [],
+            'collections': [],
+        }
+
+        b_requirements_file = to_bytes(requirements_file, errors='surrogate_or_strict')
+        if not os.path.exists(b_requirements_file):
+            raise AnsibleError("The requirements file '%s' does not exist." % to_native(requirements_file))
+
+        display.vvv("Reading requirement file at '%s'" % requirements_file)
+        with open(b_requirements_file, 'rb') as req_obj:
+            try:
+                file_requirements = yaml.safe_load(req_obj)
+            except YAMLError as err:
+                raise AnsibleError(
+                    "Failed to parse the requirements yml at '%s' with the following error:\n%s"
+                    % (to_native(requirements_file), to_native(err)))
+
+        if file_requirements is None:
+            raise AnsibleError("No requirements found in file '%s'" % to_native(requirements_file))
+
+        def parse_role_req(requirement):
+            if "include" not in requirement:
+                role = RoleRequirement.role_yaml_parse(requirement)
+                display.vvv("found role %s in yaml file" % to_text(role))
+                if "name" not in role and "src" not in role:
+                    raise AnsibleError("Must specify name or src for role")
+                return [GalaxyRole(self.galaxy, self.api, **role)]
+            else:
+                b_include_path = to_bytes(requirement["include"], errors="surrogate_or_strict")
+                if not os.path.isfile(b_include_path):
+                    raise AnsibleError("Failed to find include requirements file '%s' in '%s'"
+                                       % (to_native(b_include_path), to_native(requirements_file)))
+
+                with open(b_include_path, 'rb') as f_include:
+                    try:
+                        return [GalaxyRole(self.galaxy, self.api, **r) for r in
+                                (RoleRequirement.role_yaml_parse(i) for i in yaml.safe_load(f_include))]
+                    except Exception as e:
+                        raise AnsibleError("Unable to load data from include requirements file: %s %s"
+                                           % (to_native(requirements_file), to_native(e)))
+
+        if isinstance(file_requirements, list):
+            # Older format that contains only roles
+            if not allow_old_format:
+                raise AnsibleError("Expecting requirements file to be a dict with the key 'collections' that contains "
+                                   "a list of collections to install")
+
+            for role_req in file_requirements:
+                requirements['roles'] += parse_role_req(role_req)
+
+        else:
+            # Newer format with a collections and/or roles key
+            extra_keys = set(file_requirements.keys()).difference(set(['roles', 'collections']))
+            if extra_keys:
+                raise AnsibleError("Expecting only 'roles' and/or 'collections' as base keys in the requirements "
+                                   "file. Found: %s" % (to_native(", ".join(extra_keys))))
+
+            for role_req in file_requirements.get('roles') or []:
+                requirements['roles'] += parse_role_req(role_req)
+
+            for collection_req in file_requirements.get('collections') or []:
+                if isinstance(collection_req, dict):
+                    req_name = collection_req.get('name', None)
+                    if req_name is None:
+                        raise AnsibleError("Collections requirement entry should contain the key name.")
+
+                    req_version = collection_req.get('version', '*')
+                    req_source = collection_req.get('source', None)
+                    if req_source:
+                        # Try and match up the requirement source with our list of Galaxy API servers defined in the
+                        # config, otherwise create a server with that URL without any auth.
+                        req_source = next(iter([a for a in self.api_servers if req_source in [a.name, a.api_server]]),
+                                          GalaxyAPI(self.galaxy,
+                                                    "explicit_requirement_%s" % req_name,
+                                                    req_source,
+                                                    validate_certs=not context.CLIARGS['ignore_certs']))
+
+                    requirements['collections'].append((req_name, req_version, req_source))
+                else:
+                    requirements['collections'].append((collection_req, '*', None))
+
+        return requirements
+```
+
+### lib/ansible/cli/galaxy.py — execute_install (starts at line 964)
+```
+def execute_install(self):
+        """
+        Install one or more roles(``ansible-galaxy role install``), or one or more collections(``ansible-galaxy collection install``).
+        You can pass in a list (roles or collections) or use the file
+        option listed below (these are mutually exclusive). If you pass in a list, it
+        can be a name (which will be downloaded via the galaxy API and github), or it can be a local tar archive file.
+        """
+        if context.CLIARGS['type'] == 'collection':
+            collections = context.CLIARGS['args']
+            force = context.CLIARGS['force']
+            output_path = context.CLIARGS['collections_path']
+            ignore_certs = context.CLIARGS['ignore_certs']
+            ignore_errors = context.CLIARGS['ignore_errors']
+            requirements_file = context.CLIARGS['requirements']
+            no_deps = context.CLIARGS['no_deps']
+            force_deps = context.CLIARGS['force_with_deps']
+
+            if collections and requirements_file:
+                raise AnsibleError("The positional collection_name arg and --requirements-file are mutually exclusive.")
+            elif not collections and not requirements_file:
+                raise AnsibleError("You must specify a collection name or a requirements file.")
+
+            if requirements_file:
+                requirements_file = GalaxyCLI._resolve_path(requirements_file)
+            requirements = self._require_one_of_collections_requirements(collections, requirements_file)
+
+            output_path = GalaxyCLI._resolve_path(output_path)
+            collections_path = C.COLLECTIONS_PATHS
+
+            if len([p for p in collections_path if p.startswith(output_path)]) == 0:
+                display.warning("The specified collections path '%s' is not part of the configured Ansible "
+                                "collections paths '%s'. The installed collection won't be picked up in an Ansible "
+                                "run." % (to_text(output_path), to_text(":".join(collections_path))))
+
+            output_path = validate_collection_path(output_path)
+            b_output_path = to_bytes(output_path, errors='surrogate_or_strict')
+            if not os.path.exists(b_output_path):
+                os.makedirs(b_output_path)
+
+            install_collections(requirements, output_path, self.api_servers, (not ignore_certs), ignore_errors,
+                                no_deps, force, force_deps, context.CLIARGS['allow_pre_release'])
+
+            return 0
+
+        role_file = context.CLIARGS['role_file']
+
+        if not context.CLIARGS['args'] and role_file is None:
+            # the user needs to specify one of either --role-file or specify a single user/role name
+            raise AnsibleOptionsError("- you must specify a user/role name or a roles file")
+
+        no_deps = context.CLIARGS['no_deps']
+        force_deps = context.CLIARGS['force_with_deps']
+
+        force = context.CLIARGS['force'] or force_deps
+
+        roles_left = []
+        if role_file:
+            if not (role_file.endswith('.yaml') or role_file.endswith('.yml')):
+                raise AnsibleError("Invalid role requirements file, it must end with a .yml or .yaml extension")
+
+            roles_left = self._parse_requirements_file(role_file)['roles']
+        else:
+            # roles were specified directly, so we'll just go out grab them
+            # (and their dependencies, unless the user doesn't want us to).
+            for rname in context.CLIARGS['args']:
+                role = RoleRequirement.role_yaml_parse(rname.strip())
+                roles_left.append(GalaxyRole(self.galaxy, self.api, **role))
+
+        for role in roles_left:
+            # only process roles in roles files when names matches if given
+            if role_file and context.CLIARGS['args'] and role.name not in context.CLIARGS['args']:
+                display.vvv('Skipping role %s' % role.name)
+                continue
+
+            display.vvv('Processing role %s ' % role.name)
+
+            # query the galaxy API for the role data
+
+            if role.install_info is not None:
+                if role.install_info['version'] != role.version or force:
+                    if force:
+                        display.display('- changing role %s from %s to %s' %
+                                        (role.name, role.install_info['version'], role.version or "unspecified"))
+                        role.remove()
+                    else:
+                        display.warning('- %s (%s) is already installed - use --force to change version to %s' %
+                                        (role.name, role.install_info['version'], role.version or "unspecified"))
+                        continue
+                else:
+                    if not force:
+                        display.display('- %s is already installed, skipping.' % str(role))
+                        continue
+
+            try:
+                installed = role.install()
+            except AnsibleError as e:
+                display.warning(u"- %s was NOT installed successfully: %s " % (role.name, to_text(e)))
+                self.exit_without_ignore()
+                continue
+
+            # install dependencies, if we want them
+            if not no_deps and installed:
+                if not role.metadata:
+                    display.warning("Meta file %s is empty. Skipping dependencies." % role.path)
+                else:
+                    role_dependencies = (role.metadata.get('dependencies') or []) + role.requirements
+                    for dep in role_dependencies:
+                        display.debug('Installing dep %s' % dep)
+                        dep_req = RoleRequirement()
+                        dep_info = dep_req.role_yaml_parse(dep)
+                        dep_role = GalaxyRole(self.galaxy, self.api, **dep_info)
+                        if '.' not in dep_role.name and '.' not in dep_role.src and dep_role.scm is None:
+                            # we know we can skip this, as it's not going to
+                            # be found on galaxy.ansible.com
+                            continue
+                        if dep_role.install_info is None:
+                            if dep_role not in roles_left:
+                                display.display('- adding dependency: %s' % to_text(dep_role))
+                                roles_left.append(dep_role)
+                            else:
+                                display.display('- dependency %s already pending installation.' % dep_role.name)
+                        else:
+                            if dep_role.install_info['version'] != dep_role.version:
+                                if force_deps:
+                                    display.display('- changing dependant role %s from %s to %s' %
+                                                    (dep_role.name, dep_role.install_info['version'], dep_role.version or "unspecified"))
+                                    dep_role.remove()
+                                    roles_left.append(dep_role)
+                                else:
+                                    display.warning('- dependency %s (%s) from role %s differs from already installed version (%s), skipping' %
+                                                    (to_text(dep_role), dep_role.version, role.name, dep_role.install_info['version']))
+                            else:
+                                if force_deps:
+                                    roles_left.append(dep_role)
+                                else:
+                                    display.display('- dependency %s is already installed, skipping.' % dep_role.name)
+
+            if not installed:
+                display.warning("- %s was NOT installed successfully." % role.name)
+                self.exit_without_ignore()
+
+        return 0
+```
+
+### lib/ansible/cli/galaxy.py — GalaxyCLI (starts at line 98)
+```
+class GalaxyCLI(CLI):
+    '''command to manage Ansible roles in shared repositories, the default of which is Ansible Galaxy *https://galaxy.ansible.com*.'''
+    SKIP_INFO_KEYS = ("name", "description", "readme_html", "related", "summary_fields", "average_aw_composite", "average_aw_score", "url")
+    def __init__(self, args):
+        # Inject role into sys.argv[1] as a backwards compatibility step
+        if len(args) > 1 and args[1] not in ['-h', '--help', '--version'] and 'role' not in args and 'collection' not in args:
+            # TODO: Should we add a warning here and eventually deprecate the implicit role subcommand choice
+            # Remove this in Ansible 2.13 when we also remove -v as an option on the root parser for ansible-galaxy.
+            idx = 2 if args[1].startswith('-v') else 1
+            args.insert(idx, 'role')
+
+        self.api_servers = []
+        self.galaxy = None
+        super(GalaxyCLI, self).__init__(args)
+    def init_parser(self):
+        ...
+    def add_download_options(self, parser, parents=None):
+        ...
+    def add_init_options(self, parser, parents=None):
+        ...
+    def add_remove_options(self, parser, parents=None):
+        ...
+    def add_delete_options(self, parser, parents=None):
+        ...
+    def add_list_options(self, parser, parents=None):
+        ...
+    def add_search_options(self, parser, parents=None):
+        ...
+    def add_import_options(self, parser, parents=None):
+        ...
+    def add_setup_options(self, parser, parents=None):
+        ...
+    def add_login_options(self, parser, parents=None):
+        ...
+    def add_info_options(self, parser, parents=None):
+        ...
+    def add_verify_options(self, parser, parents=None):
+        ...
+    def add_install_options(self, parser, parents=None):
+        ...
+    def add_build_options(self, parser, parents=None):
+        ...
+    def add_publish_options(self, parser, parents=None):
+        ...
+    def post_process_args(self, options):
+        ...
+    def run(self):
+        ...
+    @property
+    def api(self):
+        ...
+    def _parse_requirements_file(self, requirements_file, allow_old_format=True):
+        ...
+    @staticmethod
+    def exit_without_ignore(rc=1):
+        ...
+    @staticmethod
+    def _display_role_info(role_info):
+        ...
+    @staticmethod
+    def _resolve_path(path):
+        ...
+    @staticmethod
+    def _get_skeleton_galaxy_yml(template_path, inject_data):
+        ...
+    def _require_one_of_collections_requirements(self, collections, requirements_file):
+        ...
+    def execute_role(self):
+        ...
+    def execute_collection(self):
+        ...
+    def execute_build(self):
+        ...
+    def execute_download(self):
+        ...
+    def execute_init(self):
+        ...
+    def execute_info(self):
+        ...
+    def execute_verify(self):
+        ...
+    def execute_install(self):
+        ...
+    def execute_remove(self):
+        ...
+    def execute_list(self):
+        ...
+    def execute_list_role(self):
+        ...
+    def execute_list_collection(self):
+        ...
+    def execute_publish(self):
+        ...
+    def execute_search(self):
+        ...
+    def execute_login(self):
+        ...
+    def execute_import(self):
+        ...
+    def execute_setup(self):
+        ...
+    def execute_delete(self):
+        ...
+```
+
+### lib/ansible/cli/galaxy.py — <module> (starts at line 1)
+```
+# Copyright: (c) 2013, James Cammarata <jcammarata@ansible.com>
+# Copyright: (c) 2018, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 6-7 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @6) …
+import os.path
+import re
+import shutil
+import textwrap
+import time
+import yaml
+
+from yaml.error import YAMLError
+
+import ansible.constants as C
+from ansible import context
+from ansible.cli import CLI
+from ansible.cli.arguments import option_helpers as opt_help
+from ansible.errors import AnsibleError, AnsibleOptionsError
+from ansible.galaxy import Galaxy, get_collections_galaxy_meta_info
+from ansible.galaxy.api import GalaxyAPI
+from ansible.galaxy.collection import (
+    build_collection,
+    CollectionRequirement,
+    download_collections,
+    find_existing_collections,
+    install_collections,
+    publish_collection,
+    validate_collection_name,
+    validate_collection_path,
+    verify_collections
+)
+from ansible.galaxy.login import GalaxyLogin
+from ansible.galaxy.role import GalaxyRole
+from ansible.galaxy.token import BasicAuthToken, GalaxyToken, KeycloakToken, NoTokenSentinel
+from ansible.module_utils.ansible_release import __version__ as ansible_version
+from ansible.module_utils.common.collections import is_iterable
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.module_utils import six
+from ansible.parsing.dataloader import DataLoader
+from ansible.parsing.yaml.loader import AnsibleLoader
+from ansible.playbook.role.requirement import RoleRequirement
+from ansible.template import Templar
+from ansible.utils.display import Display
+from ansible.utils.plugin_docs import get_versioned_doclink
+# … lines 48-1463 elided by DevLoops (extracted as separate symbols: display [variable] @49, urlparse [variable] @50, _display_header [FunctionDef] @53, _display_role [FunctionDef] @65, _display_collection [FunctionDef] @75, _get_collection_widths [FunctionDef] @84, GalaxyCLI [ClassDef] @98, SKIP_INFO_KEYS [constant] @101, +43 more) …
+```
+
+### lib/ansible/cli/galaxy.py — _require_one_of_collections_requirements (starts at line 688)
+```
+def _require_one_of_collections_requirements(self, collections, requirements_file):
+        if collections and requirements_file:
+            raise AnsibleError("The positional collection_name arg and --requirements-file are mutually exclusive.")
+        elif not collections and not requirements_file:
+            raise AnsibleError("You must specify a collection name or a requirements file.")
+        elif requirements_file:
+            requirements_file = GalaxyCLI._resolve_path(requirements_file)
+            requirements = self._parse_requirements_file(requirements_file, allow_old_format=False)['collections']
+        else:
+            requirements = []
+            for collection_input in collections:
+                requirement = None
+                if os.path.isfile(to_bytes(collection_input, errors='surrogate_or_strict')) or \
+                        urlparse(collection_input).scheme.lower() in ['http', 'https']:
+                    # Arg is a file path or URL to a collection
+                    name = collection_input
+                else:
+                    name, dummy, requirement = collection_input.partition(':')
+                requirements.append((name, requirement or '*', None))
+        return requirements
+```
+
+### lib/ansible/cli/galaxy.py — execute_verify
+```
+def execute_verify(self):
+
+        collections = context.CLIARGS['args']
+        search_paths = context.CLIARGS['collections_path']
+        ignore_certs = context.CLIARGS['ignore_certs']
+        ignore_errors = context.CLIARGS['ignore_errors']
+        requirements_file = context.CLIARGS['requirements']
+
+        requirements = self._require_one_of_collections_requirements(collections, requirements_file)
+
+        resolved_paths = [validate_collection_path(GalaxyCLI._resolve_path(path)) for path in search_paths]
+
+        verify_collections(requirements, resolved_paths, self.api_servers, (not ignore_certs), ignore_errors,
+                           allow_pre_release=True)
+
+        return 0
+```
+
+### lib/ansible/cli/galaxy.py — add_install_options
+```
+def add_install_options(self, parser, parents=None):
+        galaxy_type = 'collection' if parser.metavar == 'COLLECTION_ACTION' else 'role'
+
+        args_kwargs = {}
+        if galaxy_type == 'collection':
+            args_kwargs['help'] = 'The collection(s) name or path/url to a tar.gz collection artifact. This is ' \
+                                  'mutually exclusive with --requirements-file.'
+            ignore_errors_help = 'Ignore errors during installation and continue with the next specified ' \
+                                 'collection. This will not ignore dependency conflict errors.'
+        else:
+            args_kwargs['help'] = 'Role name, URL or tar file'
+            ignore_errors_help = 'Ignore errors and continue with the next specified role.'
+
+        install_parser = parser.add_parser('install', parents=parents,
+                                           help='Install {0}(s) from file(s), URL(s) or Ansible '
+                                                'Galaxy'.format(galaxy_type))
+        install_parser.set_defaults(func=self.execute_install)
+
+        install_parser.add_argument('args', metavar='{0}_name'.format(galaxy_type), nargs='*', **args_kwargs)
+        install_parser.add_argument('-i', '--ignore-errors', dest='ignore_errors', action='store_true', default=False,
+                                    help=ignore_errors_help)
+
+        install_exclusive = install_parser.add_mutually_exclusive_group()
+        install_exclusive.add_argument('-n', '--no-deps', dest='no_deps', action='store_true', default=False,
+                                       help="Don't download {0}s listed as dependencies.".format(galaxy_type))
+        install_exclusive.add_argument('--force-with-deps', dest='force_with_deps', action='store_true', default=False,
+                                       help="Force overwriting an existing {0} and its "
+                                            "dependencies.".format(galaxy_type))
+
+        if galaxy_type == 'collection':
+            install_parser.add_argument('-p', '--collections-path', dest='collections_path',
+                                        default=C.COLLECTIONS_PATHS[0],
+                                        help='The path to the directory containing your collections.')
+            install_parser.add_argument('-r', '--requirements-file', dest='requirements',
+                                        help='A file containing a list of collections to be installed.')
+            install_parser.add_argument('--pre', dest='allow_pre_release', action='store_true',
+                                        help='Include pre-release versions. Semantic versioning pre-releases are ignored by default')
+        else:
+            install_parser.add_argument('-r', '--role-file', dest='role_file',
+                                        help='A file containing a list of roles to be imported.')
+            install_parser.add_argument('-g', '--keep-scm-meta', dest='keep_scm_meta', action='store_true',
+                                        default=False,
+                                        help='Use tar instead of the scm archive option when packaging the role.')
+```
+
+### lib/ansible/cli/galaxy.py — execute_download
+```
+def execute_download(self):
+        collections = context.CLIARGS['args']
+        no_deps = context.CLIARGS['no_deps']
+        download_path = context.CLIARGS['download_path']
+        ignore_certs = context.CLIARGS['ignore_certs']
+
+        requirements_file = context.CLIARGS['requirements']
+        if requirements_file:
+            requirements_file = GalaxyCLI._resolve_path(requirements_file)
+
+        requirements = self._require_one_of_collections_requirements(collections, requirements_file)
+
+        download_path = GalaxyCLI._resolve_path(download_path)
+        b_download_path = to_bytes(download_path, errors='surrogate_or_strict')
+        if not os.path.exists(b_download_path):
+            os.makedirs(b_download_path)
+
+        download_collections(requirements, download_path, self.api_servers, (not ignore_certs), no_deps,
+                             context.CLIARGS['allow_pre_release'])
+
+        return 0
+```
+
+### test/units/cli/test_galaxy.py — test_parse_requirements_with_roles_and_collections
+```
+def test_parse_requirements_with_roles_and_collections(requirements_cli, requirements_file):
+    actual = requirements_cli._parse_requirements_file(requirements_file)
+
+    assert len(actual['roles']) == 3
+    assert actual['roles'][0].name == 'username.role_name'
+    assert actual['roles'][1].name == 'username2.role_name2'
+    assert actual['roles'][2].name == 'repo'
+    assert actual['roles'][2].src == 'ssh://github.com/user/repo'
+
+    assert len(actual['collections']) == 1
+    assert actual['collections'][0] == ('namespace.collection2', '*', None)
+```
+
+### test/units/cli/test_galaxy.py — test_parse_requirements_with_collection_source
+```
+def test_parse_requirements_with_collection_source(requirements_cli, requirements_file):
+    galaxy_api = GalaxyAPI(requirements_cli.api, 'server', 'https://config-server')
+    requirements_cli.api_servers.append(galaxy_api)
+
+    actual = requirements_cli._parse_requirements_file(requirements_file)
+
+    assert actual['roles'] == []
+    assert len(actual['collections']) == 3
+    assert actual['collections'][0] == ('namespace.collection', '*', None)
+
+    assert actual['collections'][1][0] == 'namespace2.collection2'
+    assert actual['collections'][1][1] == '*'
+    assert actual['collections'][1][2].api_server == 'https://galaxy-dev.ansible.com/'
+    assert actual['collections'][1][2].name == 'explicit_requirement_namespace2.collection2'
+    assert actual['collections'][1][2].token is None
+
+    assert actual['collections'][2] == ('namespace3.collection3', '*', galaxy_api)
+```
+
+### test/units/galaxy/test_collection.py — test_require_one_of_collections_requirements_with_requirements
+```
+def test_require_one_of_collections_requirements_with_requirements(mock_parse_requirements_file, galaxy_server):
+    cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'verify', '-r', 'requirements.yml', 'namespace.collection'])
+    mock_parse_requirements_file.return_value = {'collections': [('namespace.collection', '1.0.5', galaxy_server)]}
+    requirements = cli._require_one_of_collections_requirements((), 'requirements.yml')
+
+    assert mock_parse_requirements_file.call_count == 1
+    assert requirements == [('namespace.collection', '1.0.5', galaxy_server)]
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_with_unexpanded_path
+```
+def test_collection_install_with_unexpanded_path(collection_install, monkeypatch):
+    mock_install = collection_install[0]
+
+    mock_req = MagicMock()
+    mock_req.return_value = {'collections': [('namespace.coll', '*', None)]}
+    monkeypatch.setattr(ansible.cli.galaxy.GalaxyCLI, '_parse_requirements_file', mock_req)
+
+    monkeypatch.setattr(os, 'makedirs', MagicMock())
+
+    requirements_file = '~/requirements.myl'
+    collections_path = '~/ansible_collections'
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', '--requirements-file', requirements_file,
+                   '--collections-path', collections_path]
+    GalaxyCLI(args=galaxy_args).run()
+
+    assert mock_install.call_count == 1
+    assert mock_install.call_args[0][0] == [('namespace.coll', '*', None)]
+    assert mock_install.call_args[0][1] == os.path.expanduser(os.path.expandvars(collections_path))
+    assert len(mock_install.call_args[0][2]) == 1
+    assert mock_install.call_args[0][2][0].api_server == 'https://galaxy.ansible.com'
+    assert mock_install.call_args[0][2][0].validate_certs is True
+    assert mock_install.call_args[0][3] is True
+    assert mock_install.call_args[0][4] is False
+    assert mock_install.call_args[0][5] is False
+    assert mock_install.call_args[0][6] is False
+    assert mock_install.call_args[0][7] is False
+
+    assert mock_req.call_count == 1
+    assert mock_req.call_args[0][0] == os.path.expanduser(os.path.expandvars(requirements_file))
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_with_relative_path
+```
+def test_collection_install_with_relative_path(collection_install, monkeypatch):
+    mock_install = collection_install[0]
+
+    mock_req = MagicMock()
+    mock_req.return_value = {'collections': [('namespace.coll', '*', None)]}
+    monkeypatch.setattr(ansible.cli.galaxy.GalaxyCLI, '_parse_requirements_file', mock_req)
+
+    monkeypatch.setattr(os, 'makedirs', MagicMock())
+
+    requirements_file = './requirements.myl'
+    collections_path = './ansible_collections'
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', '--requirements-file', requirements_file,
+                   '--collections-path', collections_path]
+    GalaxyCLI(args=galaxy_args).run()
+
+    assert mock_install.call_count == 1
+    assert mock_install.call_args[0][0] == [('namespace.coll', '*', None)]
+    assert mock_install.call_args[0][1] == os.path.abspath(collections_path)
+    assert len(mock_install.call_args[0][2]) == 1
+    assert mock_install.call_args[0][2][0].api_server == 'https://galaxy.ansible.com'
+    assert mock_install.call_args[0][2][0].validate_certs is True
+    assert mock_install.call_args[0][3] is True
+    assert mock_install.call_args[0][4] is False
+    assert mock_install.call_args[0][5] is False
+    assert mock_install.call_args[0][6] is False
+    assert mock_install.call_args[0][7] is False
+
+    assert mock_req.call_count == 1
+    assert mock_req.call_args[0][0] == os.path.abspath(requirements_file)
+```
+
+### lib/ansible/context.py — <module>
+```
+# Copyright: (c) 2018, Toshio Kuratomi <tkuratomi@ansible.com>
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 6-7 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @6) …
+"""
+Context of the running Ansible.
+
+In the future we *may* create Context objects to allow running multiple Ansible plays in parallel
+with different contexts but that is currently out of scope as the Ansible library is just for
+running the ansible command line tools.
+
+These APIs are still in flux so do not use them unless you are willing to update them with every Ansible release
+"""
+
+from ansible.module_utils.common._collections_compat import Mapping, Set
+from ansible.module_utils.common.collections import is_sequence
+from ansible.utils.context_objects import CLIArgs, GlobalCLIArgs
+# … lines 21-56 elided by DevLoops (extracted as separate symbols: __all__ [variable] @23, CLIARGS [constant] @25, _init_global_context [FunctionDef] @30, cliargs_deferred_get [FunctionDef] @38) …
+```
+
+### test/units/galaxy/test_collection.py — test_require_one_of_collections_requirements_with_collections
+```
+def test_require_one_of_collections_requirements_with_collections():
+    cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'verify', 'namespace1.collection1', 'namespace2.collection1:1.0.0'])
+    collections = ('namespace1.collection1', 'namespace2.collection1:1.0.0',)
+
+    requirements = cli._require_one_of_collections_requirements(collections, '')
+
+    assert requirements == [('namespace1.collection1', '*', None), ('namespace2.collection1', '1.0.0', None)]
+```
+
+### lib/ansible/cli/galaxy.py — init_parser
+```
+def init_parser(self):
+        ''' create an options parser for bin/ansible '''
+
+        super(GalaxyCLI, self).init_parser(
+            desc="Perform various Role and Collection related operations.",
+        )
+
+        # Common arguments that apply to more than 1 action
+        common = opt_help.argparse.ArgumentParser(add_help=False)
+        common.add_argument('-s', '--server', dest='api_server', help='The Galaxy API server URL')
+        common.add_argument('--token', '--api-key', dest='api_key',
+                            help='The Ansible Galaxy API key which can be found at '
+                                 'https://galaxy.ansible.com/me/preferences. You can also use ansible-galaxy login to '
+                                 'retrieve this key or set the token for the GALAXY_SERVER_LIST entry.')
+        common.add_argument('-c', '--ignore-certs', action='store_true', dest='ignore_certs',
+                            default=C.GALAXY_IGNORE_CERTS, help='Ignore SSL certificate validation errors.')
+        opt_help.add_verbosity_options(common)
+
+        force = opt_help.argparse.ArgumentParser(add_help=False)
+        force.add_argument('-f', '--force', dest='force', action='store_true', default=False,
+                           help='Force overwriting an existing role or collection')
+
+        github = opt_help.argparse.ArgumentParser(add_help=False)
+        github.add_argument('github_user', help='GitHub username')
+        github.add_argument('github_repo', help='GitHub repository')
+
+        offline = opt_help.argparse.ArgumentParser(add_help=False)
+        offline.add_argument('--offline', dest='offline', default=False, action='store_true',
+                             help="Don't query the galaxy API when creating roles")
+
+        default_roles_path = C.config.get_configuration_definition('DEFAULT_ROLES_PATH').get('default', '')
+        roles_path = opt_help.argparse.ArgumentParser(add_help=False)
+        roles_path.add_argument('-p', '--roles-path', dest='roles_path', type=opt_help.unfrack_path(pathsep=True),
+                                default=C.DEFAULT_ROLES_PATH, action=opt_help.PrependListAction,
+                                help='The path to the directory containing your roles. The default is the first '
+                                     'writable one configured via DEFAULT_ROLES_PATH: %s ' % default_roles_path)
+
+        collections_path = opt_help.argparse.ArgumentParser(add_help=False)
+        collections_path.add_argument('-p', '--collection-path', dest='collections_path', type=opt_help.unfrack_path(pathsep=True),
+                                      default=C.COLLECTIONS_PATHS, action=opt_help.PrependListAction,
+                                      help="One or more directories to search for collections in addition "
+                                      "to the default COLLECTIONS_PATHS. Separate multiple paths "
+                                      "with '{0}'.".format(os.path.pathsep))
+
+        # Add sub parser for the Galaxy role type (role or collection)
+        type_parser = self.parser.add_subparsers(metavar='TYPE', dest='type')
+        type_parser.required = True
+
+        # Add sub parser for the Galaxy collection actions
+        collection = type_parser.add_parser('collection', help='Manage an Ansible Galaxy collection.')
+        collection_parser = collection.add_subparsers(metavar='COLLECTION_ACTION', dest='action')
+        collection_parser.required = True
+        self.add_download_options(collection_parser, parents=[common])
+        self.add_init_options(collection_parser, parents=[common, force])
+        self.add_build_options(collection_parser, parents=[common, force])
+        self.add_publish_options(collection_parser, parents=[common])
+        self.add_install_options(collection_parser, parents=[common, force])
+        self.add_list_options(collection_parser, parents=[common, collections_path])
+        self.add_verify_options(collection_parser, parents=[common, collections_path])
+
+        # Add sub parser for the Galaxy role actions
+        role = type_parser.add_parser('role', help='Manage an Ansible Galaxy role.')
+        role_parser = role.add_subparsers(metavar='ROLE_ACTION', dest='action')
+        role_parser.required = True
+        self.add_init_options(role_parser, parents=[common, force, offline])
+        self.add_remove_options(role_parser, parents=[common, roles_path])
+        self.add_delete_options(role_parser, parents=[common, github])
+        self.add_list_options(role_parser, parents=[common, roles_path])
+        self.add_search_options(role_parser, parents=[common])
+        self.add_import_options(role_parser, parents=[common, github])
+        self.add_setup_options(role_parser, parents=[common, roles_path])
+        self.add_login_options(role_parser, parents=[common])
+        self.add_info_options(role_parser, parents=[common, roles_path, offline])
+        self.add_install_options(role_parser, parents=[common, force, roles_path])
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- test/units/cli/test_galaxy.py `requirements_cli`
+- lib/ansible/galaxy/collection.py `install_collections`
+- lib/ansible/galaxy/collection.py `verify_collections`
+- test/units/cli/test_galaxy.py `test_collection_install_with_requirements_file`
+- lib/ansible/galaxy/collection.py `CollectionRequirement`
+- test/units/cli/test_galaxy.py `test_parse_requirements`
+- lib/ansible/galaxy/collection.py `<module>`
+- lib/ansible/cli/galaxy.py `add_download_options`
+- test/units/cli/test_galaxy.py `test_parse_requirements_roles_with_include`
+- lib/ansible/galaxy/collection.py `download_collections`
+- lib/ansible/galaxy/role.py `<module>`
+- test/units/cli/test_galaxy.py `collection_install`
+- test/units/cli/test_galaxy.py `test_parse_requirements_with_extra_info`
+- test/units/galaxy/test_collection.py `test_require_one_of_collections_requirements_with_both`
+- lib/ansible/cli/galaxy.py `add_verify_options`
+- lib/ansible/galaxy/role.py `GalaxyRole`
+- lib/ansible/playbook/role/requirement.py `RoleRequirement`
+- lib/ansible/galaxy/collection.py `_build_dependency_map`
+- test/units/galaxy/test_collection.py `test_require_one_of_collections_requirements_with_neither`
+- .github/BOTMETA.yml `files.lib/ansible/playbook/role/requirement.py`
+- test/units/cli/test_galaxy.py `test_collection_install_path_with_ansible_collections`
+- lib/ansible/galaxy/collection.py `install`
+- lib/ansible/playbook/role/requirement.py `role_yaml_parse`
+- lib/ansible/cli/__init__.py `parse`
+- lib/ansible/utils/context_objects.py `GlobalCLIArgs`
+- lib/ansible/galaxy/role.py `install`
+
+## Your changes
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff:
+
+diff --git a/lib/ansible/cli/galaxy.py b/lib/ansible/cli/galaxy.py
+index 6920cd4..eae648d 100644
+--- a/lib/ansible/cli/galaxy.py
++++ b/lib/ansible/cli/galaxy.py
+@@ -101,12 +101,16 @@ class GalaxyCLI(CLI):
+     SKIP_INFO_KEYS = ("name", "description", "readme_html", "related", "summary_fields", "average_aw_composite", "average_aw_score", "url")
+ 
+     def __init__(self, args):
++        self._raw_args = args
++        self._implicit_role = False
++
+         # Inject role into sys.argv[1] as a backwards compatibility step
+         if len(args) > 1 and args[1] not in ['-h', '--help', '--version'] and 'role' not in args and 'collection' not in args:
+             # TODO: Should we add a warning here and eventually deprecate the implicit role subcommand choice
+             # Remove this in Ansible 2.13 when we also remove -v as an option on the root parser for ansible-galaxy.
+             idx = 2 if args[1].startswith('-v') else 1
+             args.insert(idx, 'role')
++            self._implicit_role = True
+ 
+         self.api_servers = []
+         self.galaxy = None
+@@ -357,15 +361,15 @@ class GalaxyCLI(CLI):
+ 
+         if galaxy_type == 'collection':
+             install_parser.add_argument('-p', '--collections-path', dest='collections_path',
+-                                        default=C.COLLECTIONS_PATHS[0],
++                                        default=self._get_default_collection_path(),
+                                         help='The path to the directory containing your collections.')
+             install_parser.add_argument('-r', '--requirements-file', dest='requirements',
+                                         help='A file containing a list of collections to be installed.')
+             install_parser.add_argument('--pre', dest='allow_pre_release', action='store_true',
+                                         help='Include pre-release versions. Semantic versioning pre-releases are ignored by default')
+         else:
+-            install_parser.add_argument('-r', '--role-file', dest='role_file',
+-                                        help='A file containing a list of roles to be imported.')
++            install_parser.add_argument('-r', '--role-file', dest='requirements',
++                                        help='A file containing a list of roles to be installed.')
+             install_parser.add_argument('-g', '--keep-scm-meta', dest='keep_scm_meta', action='store_true',
+                                         default=False,
+                                         help='Use tar instead of the scm archive option when packaging the role.')
+@@ -685,6 +689,37 @@ class GalaxyCLI(CLI):
+ 
+         return meta_value
+ 
++    @staticmethod
++    def _get_default_collection_path():
++        return C.COLLECTIONS_PATHS[0]
++
++    @staticmethod
++    def _ignored_type_msg(requirements_file, ignored_type):
++        return ("The requirements file '%s' contains %ss which will be ignored. To install these %ss run "
++                "'ansible-galaxy %s install -r' or to install both at the same time run "
++                "'ansible-galaxy install -r' without a custom install path."
++                % (to_text(requirements_file), ignored_type, ignored_type, ignored_type))
++
++    def _has_custom_roles_path(self):
++        for arg in self._raw_args[1:]:
++            if arg == '--':
++                break
++            if arg.startswith('--roles-path') or (arg.startswith('-p') and not arg.startswith('--')):
++                return True
++
++        try:
++            roles_path = context.CLIARGS.get('roles_path') or ()
++            default_roles_path = C.DEFAULT_ROLES_PATH or ()
++            if is_iterable(roles_path) and is_iterable(default_roles_path) and \
++                    not isinstance(roles_path, (six.string_types, six.binary_type)) and \
++                    not isinstance(default_roles_path, (six.string_types, six.binary_type)):
++                if len(roles_path) > len(default_roles_path):
++                    return True
++        except Exception:
++            pass
++
++        return False
++
+     def _require_one_of_collections_requirements(self, collections, requirements_file):
+         if collections and requirements_file:
+             raise AnsibleError("The positional collection_name arg and --requirements-file are mutually exclusive.")
+@@ -692,9 +727,9 @@ class GalaxyCLI(CLI):
+             raise AnsibleError("You must specify a collection name or a requirements file.")
+         elif requirements_file:
+             requirements_file = GalaxyCLI._resolve_path(requirements_file)
+-            requirements = self._parse_requirements_file(requirements_file, allow_old_format=False)['collections']
++            requirements = self._parse_requirements_file(requirements_file, allow_old_format=False)
+         else:
+-            requirements = []
++            requirements = {'collections': [], 'roles': []}
+             for collection_input in collections:
+                 requirement = None
+                 if os.path.isfile(to_bytes(collection_input, errors='surrogate_or_strict')) or \
+@@ -703,7 +738,7 @@ class GalaxyCLI(CLI):
+                     name = collection_input
+                 else:
+                     name, dummy, requirement = collection_input.partition(':')
+-                requirements.append((name, requirement or '*', None))
++                requirements['collections'].append((name, requirement or '*', None))
+         return requirements
+ 
+     ############################
+@@ -755,7 +790,7 @@ class GalaxyCLI(CLI):
+         if requirements_file:
+             requirements_file = GalaxyCLI._resolve_path(requirements_file)
+ 
+-        requirements = self._require_one_of_collections_requirements(collections, requirements_file)
++        requirements = self._require_one_of_collections_requirements(collections, requirements_file)['collections']
+ 
+         download_path = GalaxyCLI._resolve_path(download_path)
+         b_download_path = to_bytes(download_path, errors='surrogate_or_strict')
+@@ -952,7 +987,7 @@ class GalaxyCLI(CLI):
+         ignore_errors = context.CLIARGS['ignore_errors']
+         requirements_file = context.CLIARGS['requirements']
+ 
+-        requirements = self._require_one_of_collections_requirements(collections, requirements_file)
++        requirements = self._require_one_of_collections_requirements(collections, requirements_file)['collections']
+ 
+         resolved_paths = [validate_collection_path(GalaxyCLI._resolve_path(path)) for path in search_paths]
+ 
+@@ -968,66 +1003,99 @@ class GalaxyCLI(CLI):
+         option listed below (these are mutually exclusive). If you pass in a list, it
+         can be a name (which will be downloaded via the galaxy API and github), or it can be a local tar archive file.
+         """
++        install_items = context.CLIARGS['args']
++        requirements_file = context.CLIARGS.get('requirements')
++        collection_path = None
++
++        if requirements_file:
++            requirements_file = GalaxyCLI._resolve_path(requirements_file)
++
++        collection_requirements = []
++        role_requirements = []
++
+         if context.CLIARGS['type'] == 'collection':
+-            collections = context.CLIARGS['args']
+-            force = context.CLIARGS['force']
+-            output_path = context.CLIARGS['collections_path']
+-            ignore_certs = context.CLIARGS['ignore_certs']
+-            ignore_errors = context.CLIARGS['ignore_errors']
+-            requirements_file = context.CLIARGS['requirements']
+-            no_deps = context.CLIARGS['no_deps']
+-            force_deps = context.CLIARGS['force_with_deps']
+-
+-            if collections and requirements_file:
+-                raise AnsibleError("The positional collection_name arg and --requirements-file are mutually exclusive.")
+-            elif not collections and not requirements_file:
+-                raise AnsibleError("You must specify a collection name or a requirements file.")
++            collection_path = GalaxyCLI._resolve_path(context.CLIARGS['collections_path'])
++            requirements = self._require_one_of_collections_requirements(install_items, requirements_file)
++
++            collection_requirements = requirements['collections']
++            if requirements.get('roles'):
++                display.vvv(self._ignored_type_msg(requirements_file, 'role'))
++        else:
++            if not install_items and not requirements_file:
++                # the user needs to specify one of either --role-file or specify a single user/role name
++                raise AnsibleOptionsError("- you must specify a user/role name or a roles file")
+ 
+             if requirements_file:
+-                requirements_file = GalaxyCLI._resolve_path(requirements_file)
+-            requirements = self._require_one_of_collections_requirements(collections, requirements_file)
++                if not (requirements_file.endswith('.yaml') or requirements_file.endswith('.yml')):
++                    raise AnsibleError("Invalid role requirements file, it must end with a .yml or .yaml extension")
++
++                requirements = self._parse_requirements_file(requirements_file)
++                role_requirements = list(requirements.get('roles') or [])
++
++                found_collections = list(requirements.get('collections') or [])
++                if found_collections:
++                    # Collections and roles can only be installed together when the type was not explicitly
++                    # specified and no custom install path was given.
++                    if self._implicit_role and not self._has_custom_roles_path():
++                        collection_path = self._get_default_collection_path()
++                        collection_requirements = found_collections
++                    elif self._implicit_role:
++                        display.warning(self._ignored_type_msg(requirements_file, 'collection'))
++                    else:
++                        display.vvv(self._ignored_type_msg(requirements_file, 'collection'))
++            else:
++                # roles were specified directly, so we'll just go out grab them
++                # (and their dependencies, unless the user doesn't want us to).
++                for rname in install_items:
++                    role = RoleRequirement.role_yaml_parse(rname.strip())
++                    role_requirements.append(GalaxyRole(self.galaxy, self.api, **role))
++
++        if not role_requirements and not collection_requirements:
++            display.display("Skipping install, no requirements found")
++            return 0
+ 
+-            output_path = GalaxyCLI._resolve_path(output_path)
+-            collections_path = C.COLLECTIONS_PATHS
++        if role_requirements:
++            display.display("Starting galaxy role install process")
++            self._execute_install_role(role_requirements)
+ 
+-            if len([p for p in collections_path if p.startswith(output_path)]) == 0:
+-                display.warning("The specified collections path '%s' is not part of the configured Ansible "
+-                                "collections paths '%s'. The installed collection won't be picked up in an Ansible "
+-                                "run." % (to_text(output_path), to_text(":".join(collections_path))))
++        if collection_requirements:
++            display.display("Starting galaxy collection install process")
++            self._execute_install_collection(collection_requirements, collection_path)
+ 
+-            output_path = validate_collection_path(output_path)
+-            b_output_path = to_bytes(output_path, errors='surrogate_or_strict')
+-            if not os.path.exists(b_output_path):
+-                os.makedirs(b_output_path)
++        return 0
+ 
+-            install_collections(requirements, output_path, self.api_servers, (not ignore_certs), ignore_errors,
+-                                no_deps, force, force_deps, context.CLIARGS['allow_pre_release'])
++    def _execute_install_collection(self, requirements, path):
++        force = context.CLIARGS['force']
++        ignore_certs = context.CLIARGS['ignore_certs']
++        ignore_errors = context.CLIARGS['ignore_errors']
++        no_deps = context.CLIARGS['no_deps']
++        force_with_deps = context.CLIARGS['force_with_deps']
++        allow_pre_release = context.CLIARGS.get('allow_pre_release', False)
+ 
+-            return 0
++        collections_path = C.COLLECTIONS_PATHS
++        if len([p for p in collections_path if p.startswith(path)]) == 0:
++            display.warning("The specified collections path '%s' is not part of the configured Ansible "
++                            "collections paths '%s'. The installed collection won't be picked up in an Ansible "
++                            "run." % (to_text(path), to_text(":".join(collections_path))))
+ 
+-        role_file = context.CLIARGS['role_file']
++        output_path = validate_collection_path(path)
++        b_output_path = to_bytes(output_path, errors='surrogate_or_strict')
++        if not os.path.exists(b_output_path):
++            os.makedirs(b_output_path)
+ 
+-        if not context.CLIARGS['args'] and role_file is None:
+-            # the user needs to specify one of either --role-file or specify a single user/role name
+-            raise AnsibleOptionsError("- you must specify a user/role name or a roles file")
++        install_collections(requirements, output_path, self.api_servers, (not ignore_certs), ignore_errors,
++                            no_deps, force, force_with_deps, allow_pre_release)
+ 
++        return 0
++
++    def _execute_install_role(self, requirements):
++        role_file = context.CLIARGS.get('requirements')
+         no_deps = context.CLIARGS['no_deps']
+         force_deps = context.CLIARGS['force_with_deps']
+ 
+         force = context.CLIARGS['force'] or force_deps
+ 
+-        roles_left = []
+-        if role_file:
+-            if not (role_file.endswith('.yaml') or role_file.endswith('.yml')):
+-                raise AnsibleError("Invalid role requirements file, it must end with a .yml or .yaml extension")
+-
+-            roles_left = self._parse_requirements_file(role_file)['roles']
+-        else:
+-            # roles were specified directly, so we'll just go out grab them
+-            # (and their dependencies, unless the user doesn't want us to).
+-            for rname in context.CLIARGS['args']:
+-                role = RoleRequirement.role_yaml_parse(rname.strip())
+-                roles_left.append(GalaxyRole(self.galaxy, self.api, **role))
++        roles_left = list(requirements)
+ 
+         for role in roles_left:
+             # only process roles in roles files when names matches if given
+
+
+## Tests and fixtures of the repository
+
+These pieces of the repository's own tests, fixtures and test helpers were gathered for what you changed. They show how this repository builds the objects its tests work on.
+
+### test/units/galaxy/test_collection.py — test_require_one_of_collections_requirements_with_neither (starts at line 772)
+```
+def test_require_one_of_collections_requirements_with_neither():
+    cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'verify'])
+
+    with pytest.raises(AnsibleError) as req_err:
+        cli._require_one_of_collections_requirements((), '')
+
+    with pytest.raises(AnsibleError) as cli_err:
+        cli.run()
+
+    assert req_err.value.message == cli_err.value.message == 'You must specify a collection name or a requirements file.'
+```
+
+### test/units/galaxy/test_collection.py — test_require_one_of_collections_requirements_with_both (starts at line 760)
+```
+def test_require_one_of_collections_requirements_with_both():
+    cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'verify', 'namespace.collection', '-r', 'requirements.yml'])
+
+    with pytest.raises(AnsibleError) as req_err:
+        cli._require_one_of_collections_requirements(('namespace.collection',), 'requirements.yml')
+
+    with pytest.raises(AnsibleError) as cli_err:
+        cli.run()
+
+    assert req_err.value.message == cli_err.value.message == 'The positional collection_name arg and --requirements-file are mutually exclusive.'
+```
+
+### lib/ansible/cli/galaxy.py — _execute_install_collection (starts at line 1067)
+```
+def _execute_install_collection(self, requirements, path):
+        force = context.CLIARGS['force']
+        ignore_certs = context.CLIARGS['ignore_certs']
+        ignore_errors = context.CLIARGS['ignore_errors']
+        no_deps = context.CLIARGS['no_deps']
+        force_with_deps = context.CLIARGS['force_with_deps']
+        allow_pre_release = context.CLIARGS.get('allow_pre_release', False)
+
+        collections_path = C.COLLECTIONS_PATHS
+        if len([p for p in collections_path if p.startswith(path)]) == 0:
+            display.warning("The specified collections path '%s' is not part of the configured Ansible "
+                            "collections paths '%s'. The installed collection won't be picked up in an Ansible "
+                            "run." % (to_text(path), to_text(":".join(collections_path))))
+
+        output_path = validate_collection_path(path)
+        b_output_path = to_bytes(output_path, errors='surrogate_or_strict')
+        if not os.path.exists(b_output_path):
+            os.makedirs(b_output_path)
+
+        install_collections(requirements, output_path, self.api_servers, (not ignore_certs), ignore_errors,
+                            no_deps, force, force_with_deps, allow_pre_release)
+
+        return 0
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_no_name_and_requirements_fail (starts at line 936)
+```
+def test_collection_install_no_name_and_requirements_fail(collection_install):
+    test_path = collection_install[2]
+    expected = 'You must specify a collection name or a requirements file.'
+
+    with pytest.raises(AnsibleError, match=expected):
+        GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', '--collections-path', test_path]).run()
+```
+
+### lib/ansible/cli/galaxy.py — _has_custom_roles_path (starts at line 703)
+```
+def _has_custom_roles_path(self):
+        for arg in self._raw_args[1:]:
+            if arg == '--':
+                break
+            if arg.startswith('--roles-path') or (arg.startswith('-p') and not arg.startswith('--')):
+                return True
+
+        try:
+            roles_path = context.CLIARGS.get('roles_path') or ()
+            default_roles_path = C.DEFAULT_ROLES_PATH or ()
+            if is_iterable(roles_path) and is_iterable(default_roles_path) and \
+                    not isinstance(roles_path, (six.string_types, six.binary_type)) and \
+                    not isinstance(default_roles_path, (six.string_types, six.binary_type)):
+                if len(roles_path) > len(default_roles_path):
+                    return True
+        except Exception:
+            pass
+
+        return False
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_path_with_ansible_collections (starts at line 944)
+```
+def test_collection_install_path_with_ansible_collections(collection_install):
+    mock_install, mock_warning, output_dir = collection_install
+
+    collection_path = os.path.join(output_dir, 'ansible_collections')
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', 'namespace.collection', 'namespace2.collection:1.0.1',
+                   '--collections-path', collection_path]
+    GalaxyCLI(args=galaxy_args).run()
+
+    assert os.path.isdir(collection_path)
+
+    assert mock_warning.call_count == 1
+    assert "The specified collections path '%s' is not part of the configured Ansible collections path" \
+        % collection_path in mock_warning.call_args[0][0]
+
+    assert mock_install.call_count == 1
+    assert mock_install.call_args[0][0] == [('namespace.collection', '*', None),
+                                            ('namespace2.collection', '1.0.1', None)]
+    assert mock_install.call_args[0][1] == collection_path
+    assert len(mock_install.call_args[0][2]) == 1
+    assert mock_install.call_args[0][2][0].api_server == 'https://galaxy.ansible.com'
+    assert mock_install.call_args[0][2][0].validate_certs is True
+    assert mock_install.call_args[0][3] is True
+    assert mock_install.call_args[0][4] is False
+    assert mock_install.call_args[0][5] is False
+    assert mock_install.call_args[0][6] is False
+    assert mock_install.call_args[0][7] is False
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_name_and_requirements_fail (starts at line 927)
+```
+def test_collection_install_name_and_requirements_fail(collection_install):
+    test_path = collection_install[2]
+    expected = 'The positional collection_name arg and --requirements-file are mutually exclusive.'
+
+    with pytest.raises(AnsibleError, match=expected):
+        GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', 'namespace.collection', '--collections-path',
+                        test_path, '--requirements-file', test_path]).run()
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_in_collection_dir (starts at line 879)
+```
+def test_collection_install_in_collection_dir(collection_install, monkeypatch):
+    mock_install, mock_warning, output_dir = collection_install
+
+    collections_path = C.COLLECTIONS_PATHS[0]
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', 'namespace.collection', 'namespace2.collection:1.0.1',
+                   '--collections-path', collections_path]
+    GalaxyCLI(args=galaxy_args).run()
+
+    assert mock_warning.call_count == 0
+
+    assert mock_install.call_count == 1
+    assert mock_install.call_args[0][0] == [('namespace.collection', '*', None),
+                                            ('namespace2.collection', '1.0.1', None)]
+    assert mock_install.call_args[0][1] == os.path.join(collections_path, 'ansible_collections')
+    assert len(mock_install.call_args[0][2]) == 1
+    assert mock_install.call_args[0][2][0].api_server == 'https://galaxy.ansible.com'
+    assert mock_install.call_args[0][2][0].validate_certs is True
+    assert mock_install.call_args[0][3] is True
+    assert mock_install.call_args[0][4] is False
+    assert mock_install.call_args[0][5] is False
+    assert mock_install.call_args[0][6] is False
+    assert mock_install.call_args[0][7] is False
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_with_names (starts at line 752)
+```
+def test_collection_install_with_names(collection_install):
+    mock_install, mock_warning, output_dir = collection_install
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', 'namespace.collection', 'namespace2.collection:1.0.1',
+                   '--collections-path', output_dir]
+    GalaxyCLI(args=galaxy_args).run()
+
+    collection_path = os.path.join(output_dir, 'ansible_collections')
+    assert os.path.isdir(collection_path)
+
+    assert mock_warning.call_count == 1
+    assert "The specified collections path '%s' is not part of the configured Ansible collections path" % output_dir \
+        in mock_warning.call_args[0][0]
+
+    assert mock_install.call_count == 1
+    assert mock_install.call_args[0][0] == [('namespace.collection', '*', None),
+                                            ('namespace2.collection', '1.0.1', None)]
+    assert mock_install.call_args[0][1] == collection_path
+    assert len(mock_install.call_args[0][2]) == 1
+    assert mock_install.call_args[0][2][0].api_server == 'https://galaxy.ansible.com'
+    assert mock_install.call_args[0][2][0].validate_certs is True
+    assert mock_install.call_args[0][3] is True
+    assert mock_install.call_args[0][4] is False
+    assert mock_install.call_args[0][5] is False
+    assert mock_install.call_args[0][6] is False
+    assert mock_install.call_args[0][7] is False
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_with_requirements_file (starts at line 780)
+```
+def test_collection_install_with_requirements_file(collection_install):
+    mock_install, mock_warning, output_dir = collection_install
+
+    requirements_file = os.path.join(output_dir, 'requirements.yml')
+    with open(requirements_file, 'wb') as req_obj:
+        req_obj.write(b'''---
+collections:
+- namespace.coll
+- name: namespace2.coll
+  version: '>2.0.1'
+''')
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', '--requirements-file', requirements_file,
+                   '--collections-path', output_dir]
+    GalaxyCLI(args=galaxy_args).run()
+
+    collection_path = os.path.join(output_dir, 'ansible_collections')
+    assert os.path.isdir(collection_path)
+
+    assert mock_warning.call_count == 1
+    assert "The specified collections path '%s' is not part of the configured Ansible collections path" % output_dir \
+        in mock_warning.call_args[0][0]
+
+    assert mock_install.call_count == 1
+    assert mock_install.call_args[0][0] == [('namespace.coll', '*', None),
+                                            ('namespace2.coll', '>2.0.1', None)]
+    assert mock_install.call_args[0][1] == collection_path
+    assert len(mock_install.call_args[0][2]) == 1
+    assert mock_install.call_args[0][2][0].api_server == 'https://galaxy.ansible.com'
+    assert mock_install.call_args[0][2][0].validate_certs is True
+    assert mock_install.call_args[0][3] is True
+    assert mock_install.call_args[0][4] is False
+    assert mock_install.call_args[0][5] is False
+    assert mock_install.call_args[0][6] is False
+    assert mock_install.call_args[0][7] is False
+```
+
+### lib/ansible/cli/galaxy.py — _ignored_type_msg (starts at line 697)
+```
+def _ignored_type_msg(requirements_file, ignored_type):
+        return ("The requirements file '%s' contains %ss which will be ignored. To install these %ss run "
+                "'ansible-galaxy %s install -r' or to install both at the same time run "
+                "'ansible-galaxy install -r' without a custom install path."
+                % (to_text(requirements_file), ignored_type, ignored_type, ignored_type))
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_ignore (starts at line 1013)
+```
+def test_collection_install_ignore(collection_install):
+    mock_install, mock_warning, output_dir = collection_install
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', 'namespace.collection', '--collections-path', output_dir,
+                   '--ignore-errors']
+    GalaxyCLI(args=galaxy_args).run()
+
+    assert mock_install.call_args[0][4] is True
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_with_url (starts at line 904)
+```
+def test_collection_install_with_url(collection_install):
+    mock_install, dummy, output_dir = collection_install
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', 'https://foo/bar/foo-bar-v1.0.0.tar.gz',
+                   '--collections-path', output_dir]
+    GalaxyCLI(args=galaxy_args).run()
+
+    collection_path = os.path.join(output_dir, 'ansible_collections')
+    assert os.path.isdir(collection_path)
+
+    assert mock_install.call_count == 1
+    assert mock_install.call_args[0][0] == [('https://foo/bar/foo-bar-v1.0.0.tar.gz', '*', None)]
+    assert mock_install.call_args[0][1] == collection_path
+    assert len(mock_install.call_args[0][2]) == 1
+    assert mock_install.call_args[0][2][0].api_server == 'https://galaxy.ansible.com'
+    assert mock_install.call_args[0][2][0].validate_certs is True
+    assert mock_install.call_args[0][3] is True
+    assert mock_install.call_args[0][4] is False
+    assert mock_install.call_args[0][5] is False
+    assert mock_install.call_args[0][6] is False
+    assert mock_install.call_args[0][7] is False
+```
+
+### test/units/cli/test_galaxy.py — requirements_file (starts at line 1036)
+```
+def requirements_file(request, tmp_path_factory):
+    content = request.param
+
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Requirements'))
+    requirements_file = os.path.join(test_dir, 'requirements.yml')
+
+    if content:
+        with open(requirements_file, 'wb') as req_obj:
+            req_obj.write(to_bytes(content))
+
+    yield requirements_file
+```
+
+### lib/ansible/cli/galaxy.py — execute_install (starts at line 999)
+```
+def execute_install(self):
+        """
+        Install one or more roles(``ansible-galaxy role install``), or one or more collections(``ansible-galaxy collection install``).
+        You can pass in a list (roles or collections) or use the file
+        option listed below (these are mutually exclusive). If you pass in a list, it
+        can be a name (which will be downloaded via the galaxy API and github), or it can be a local tar archive file.
+        """
+        install_items = context.CLIARGS['args']
+        requirements_file = context.CLIARGS.get('requirements')
+        collection_path = None
+
+        if requirements_file:
+            requirements_file = GalaxyCLI._resolve_path(requirements_file)
+
+        collection_requirements = []
+        role_requirements = []
+
+        if context.CLIARGS['type'] == 'collection':
+            collection_path = GalaxyCLI._resolve_path(context.CLIARGS['collections_path'])
+            requirements = self._require_one_of_collections_requirements(install_items, requirements_file)
+
+            collection_requirements = requirements['collections']
+            if requirements.get('roles'):
+                display.vvv(self._ignored_type_msg(requirements_file, 'role'))
+        else:
+            if not install_items and not requirements_file:
+                # the user needs to specify one of either --role-file or specify a single user/role name
+                raise AnsibleOptionsError("- you must specify a user/role name or a roles file")
+
+            if requirements_file:
+                if not (requirements_file.endswith('.yaml') or requirements_file.endswith('.yml')):
+                    raise AnsibleError("Invalid role requirements file, it must end with a .yml or .yaml extension")
+
+                requirements = self._parse_requirements_file(requirements_file)
+                role_requirements = list(requirements.get('roles') or [])
+
+                found_collections = list(requirements.get('collections') or [])
+                if found_collections:
+                    # Collections and roles can only be installed together when the type was not explicitly
+                    # specified and no custom install path was given.
+                    if self._implicit_role and not self._has_custom_roles_path():
+                        collection_path = self._get_default_collection_path()
+                        collection_requirements = found_collections
+                    elif self._implicit_role:
+                        display.warning(self._ignored_type_msg(requirements_file, 'collection'))
+                    else:
+                        display.vvv(self._ignored_type_msg(requirements_file, 'collection'))
+            else:
+                # roles were specified directly, so we'll just go out grab them
+                # (and their dependencies, unless the user doesn't want us to).
+                for rname in install_items:
+                    role = RoleRequirement.role_yaml_parse(rname.strip())
+                    role_requirements.append(GalaxyRole(self.galaxy, self.api, **role))
+
+        if not role_requirements and not collection_requirements:
+            display.display("Skipping install, no requirements found")
+            return 0
+
+        if role_requirements:
+            display.display("Starting galaxy role install process")
+            self._execute_install_role(role_requirements)
+
+        if collection_requirements:
+            display.display("Starting galaxy collection install process")
+            self._execute_install_collection(collection_requirements, collection_path)
+
+        return 0
+```
+
+### test/units/cli/galaxy/test_execute_list_collection.py — mock_collection_objects (starts at line 46)
+```
+def mock_collection_objects(mocker):
+    mocker.patch('ansible.cli.galaxy.GalaxyCLI._resolve_path', side_effect=['/root/.ansible/collections', '/usr/share/ansible/collections'])
+    mocker.patch('ansible.cli.galaxy.validate_collection_path',
+                 side_effect=['/root/.ansible/collections/ansible_collections', '/usr/share/ansible/collections/ansible_collections'])
+
+    collection_args = (
+        (
+            'sandwiches',
+            'pbj',
+            b'/usr/share/ansible/collections/ansible_collections/sandwiches/pbj',
+            mocker.Mock(),
+            ['1.0.0', '1.5.0'],
+            '1.0.0',
+            False,
+        ),
+        (
+            'sandwiches',
+            'pbj',
+            b'/root/.ansible/collections/ansible_collections/sandwiches/pbj',
+            mocker.Mock(),
+            ['1.0.0', '1.5.0'],
+            '1.5.0',
+            False,
+        ),
+        (
+            'sandwiches',
+            'ham',
+            b'/usr/share/ansible/collections/ansible_collections/sandwiches/ham',
+            mocker.Mock(),
+            ['1.0.0'],
+            '1.0.0',
+            False,
+        ),
+        (
+            'sandwiches',
+            'reuben',
+            b'/root/.ansible/collections/ansible_collections/sandwiches/reuben',
+            mocker.Mock(),
+            ['1.0.0', '2.5.0'],
+            '2.5.0',
+            False,
+        ),
+    )
+
+    collections_path_1 = [CollectionRequirement(*cargs) for cargs in collection_args if to_native(cargs[2]).startswith('/root')]
+    collections_path_2 = [CollectionRequirement(*cargs) for cargs in collection_args if to_native(cargs[2]).startswith('/usr/share')]
+    mocker.patch('ansible.cli.galaxy.find_existing_collections', side_effect=[collections_path_1, collections_path_2])
+```
+
+### test/units/cli/galaxy/test_execute_list_collection.py — cliargs (starts at line 34)
+```
+def cliargs(collections_paths=None, collection_name=None):
+    if collections_paths is None:
+        collections_paths = ['~/root/.ansible/collections', '/usr/share/ansible/collections']
+
+    context.CLIARGS._store = {
+        'collections_path': collections_paths,
+        'collection': collection_name,
+        'type': 'collection',
+    }
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_force (starts at line 983)
+```
+def test_collection_install_force(collection_install):
+    mock_install, mock_warning, output_dir = collection_install
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', 'namespace.collection', '--collections-path', output_dir,
+                   '--force']
+    GalaxyCLI(args=galaxy_args).run()
+
+    assert mock_install.call_args[0][6] is True
+```
+
+### test/units/galaxy/test_collection.py — <module>
+```
+# -*- coding: utf-8 -*-
+# Copyright: (c) 2019, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 7-8 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @7) …
+import json
+import os
+import pytest
+import re
+import tarfile
+import uuid
+
+from hashlib import sha256
+from io import BytesIO
+from units.compat.mock import MagicMock, mock_open, patch
+
+from ansible import context
+from ansible.cli.galaxy import GalaxyCLI
+from ansible.errors import AnsibleError
+from ansible.galaxy import api, collection, token
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.module_utils.six.moves import builtins
+from ansible.utils import context_objects as co
+from ansible.utils.display import Display
+from ansible.utils.hashing import secure_hash_s
+
+@pytest.fixture(autouse='function')
+# … lines 32-37 elided by DevLoops (extracted as separate symbols: reset_cli_args [FunctionDef] @32) …
+@pytest.fixture()
+# … lines 39-54 elided by DevLoops (extracted as separate symbols: collection_input [FunctionDef] @39) …
+@pytest.fixture()
+# … lines 56-77 elided by DevLoops (extracted as separate symbols: collection_artifact [FunctionDef] @56) …
+@pytest.fixture()
+# … lines 79-87 elided by DevLoops (extracted as separate symbols: galaxy_yml [FunctionDef] @79) …
+@pytest.fixture()
+# … lines 89-116 elided by DevLoops (extracted as separate symbols: tmp_tarfile [FunctionDef] @89) …
+@pytest.fixture()
+# … lines 118-124 elided by DevLoops (extracted as separate symbols: galaxy_server [FunctionDef] @118) …
+@pytest.fixture()
+# … lines 126-164 elided by DevLoops (extracted as separate symbols: manifest_template [FunctionDef] @126) …
+@pytest.fixture()
+# … lines 166-169 elided by DevLoops (extracted as separate symbols: manifest_info [FunctionDef] @166) …
+@pytest.fixture()
+# … lines 171-191 elided by DevLoops (extracted as separate symbols: files_manifest_info [FunctionDef] @171) …
+@pytest.fixture()
+# … lines 193-200 elided by DevLoops (extracted as separate symbols: manifest [FunctionDef] @193) …
+@pytest.fixture()
+# … lines 202-267 elided by DevLoops (extracted as separate symbols: mock_collection [FunctionDef] @202, test_build_collection_no_galaxy_yaml [FunctionDef] @220, test_build_existing_output_file [FunctionDef] @228, test_build_existing_output_without_force [FunctionDef] @240, test_build_existing_output_with_force [FunctionDef] @254) …
+@pytest.mark.parametrize('galaxy_yml', [b'namespace: value: broken'], indirect=True)
+# … lines 269-275 elided by DevLoops (extracted as separate symbols: test_invalid_yaml_galaxy_file [FunctionDef] @269) …
+@pytest.mark.parametrize('galaxy_yml', [b'namespace: test_namespace'], indirect=True)
+# … lines 277-284 elided by DevLoops (extracted as separate symbols: test_missing_required_galaxy_key [FunctionDef] @277) …
+@pytest.mark.parametrize('galaxy_yml', [b"""
+namespace: namespace
+name: collection
+authors: Jordan
+version: 0.1.0
+readme: README.md
+invalid: value"""], indirect=True)
+# … lines 292-302 elided by DevLoops (extracted as separate symbols: test_warning_extra_keys [FunctionDef] @292) …
+@pytest.mark.parametrize('galaxy_yml', [b"""
+namespace: namespace
+name: collection
+authors: Jordan
+version: 0.1.0
+readme: README.md"""], indirect=True)
+# … lines 309-326 elided by DevLoops (extracted as separate symbols: test_defaults_galaxy_yml [FunctionDef] @309) …
+@pytest.mark.parametrize('galaxy_yml', [(b"""
+namespace: namespace
+name: collection
+authors: Jordan
+version: 0.1.0
+readme: README.md
+license: MIT"""), (b"""
+namespace: namespace
+name: collection
+authors: Jordan
+version: 0.1.0
+readme: README.md
+license:
+- MIT""")], indirect=True)
+# … lines 341-792 elided by DevLoops (extracted as separate symbols: test_galaxy_yml_list_value [FunctionDef] @341, test_build_ignore_files_and_folders [FunctionDef] @346, test_build_ignore_older_release_in_root [FunctionDef] @388, test_build_ignore_patterns [FunctionDef] @425, test_build_ignore_symlink_target_outside_collection [FunctionDef] @474, test_build_copy_symlink_target_inside_collection [FunctionDef] @492, test_build_with_symlink_inside_collection [FunctionDef] @520, test_publish_no_wait [FunctionDef] @570, +11 more) …
+@patch('ansible.cli.galaxy.GalaxyCLI._parse_requirements_file')
+# … lines 794-802 elided by DevLoops (extracted as separate symbols: test_require_one_of_collections_requirements_with_requirements [FunctionDef] @794) …
+@patch('ansible.cli.galaxy.GalaxyCLI.execute_verify', spec=True)
+# … lines 804-811 elided by DevLoops (extracted as separate symbols: test_call_GalaxyCLI [FunctionDef] @804) …
+@patch('ansible.cli.galaxy.GalaxyCLI.execute_verify')
+# … lines 813-821 elided by DevLoops (extracted as separate symbols: test_call_GalaxyCLI_with_implicit_role [FunctionDef] @813) …
+@patch('ansible.cli.galaxy.GalaxyCLI.execute_verify')
+# … lines 823-831 elided by DevLoops (extracted as separate symbols: test_call_GalaxyCLI_with_role [FunctionDef] @823) …
+@patch('ansible.cli.galaxy.verify_collections', spec=True)
+# … lines 833-848 elided by DevLoops (extracted as separate symbols: test_execute_verify_with_defaults [FunctionDef] @833) …
+@patch('ansible.cli.galaxy.verify_collections', spec=True)
+# … lines 850-1045 elided by DevLoops (extracted as separate symbols: test_execute_verify [FunctionDef] @850, test_verify_file_hash_deleted_file [FunctionDef] @868, test_verify_file_hash_matching_hash [FunctionDef] @891, test_verify_file_hash_mismatching_hash [FunctionDef] @913, test_consume_file [FunctionDef] @938, test_consume_file_and_write_contents [FunctionDef] @944, test_get_tar_file_member [FunctionDef] @956, test_get_nonexistent_tar_file_member [FunctionDef] @964, +5 more) …
+@patch.object(builtins, 'open', mock_open())
+# … lines 1047-1072 elided by DevLoops (extracted as separate symbols: test_verify_modified_manifest [FunctionDef] @1047) …
+@patch.object(builtins, 'open', mock_open())
+# … lines 1074-1099 elided by DevLoops (extracted as separate symbols: test_verify_modified_files_manifest [FunctionDef] @1074) …
+@patch.object(builtins, 'open', mock_open())
+# … lines 1101-1128 elided by DevLoops (extracted as separate symbols: test_verify_modified_files [FunctionDef] @1101) …
+@patch.object(builtins, 'open', mock_open())
+# … lines 1130-1156 elided by DevLoops (extracted as separate symbols: test_verify_identical [FunctionDef] @1130) …
+@patch.object(os.path, 'isdir', return_value=True)
+# … lines 1158-1175 elided by DevLoops (extracted as separate symbols: test_verify_collections_no_version [FunctionDef] @1158) …
+@patch.object(collection.CollectionRequirement, 'verify')
+# … lines 1177-1199 elided by DevLoops (extracted as separate symbols: test_verify_collections_not_installed [FunctionDef] @1177) …
+@patch.object(collection.CollectionRequirement, 'verify')
+# … lines 1201-1227 elided by DevLoops (extracted as separate symbols: test_verify_collections_not_installed_ignore_errors [FunctionDef] @1201) …
+@patch.object(os.path, 'isdir', return_value=True)
+@patch.object(collection.CollectionRequirement, 'verify')
+# … lines 1230-1249 elided by DevLoops (extracted as separate symbols: test_verify_collections_no_remote [FunctionDef] @1230) …
+@patch.object(os.path, 'isdir', return_value=True)
+@patch.object(collection.CollectionRequirement, 'verify')
+# … lines 1252-1317 elided by DevLoops (extracted as separate symbols: test_verify_collections_no_remote_ignore_errors [FunctionDef] @1252, test_verify_collections_tarfile [FunctionDef] @1276, test_verify_collections_path [FunctionDef] @1290, test_verify_collections_url [FunctionDef] @1304) …
+@patch.object(os.path, 'isdir', return_value=True)
+@patch.object(collection.CollectionRequirement, 'verify')
+# … lines 1320-1340 elided by DevLoops (extracted as separate symbols: test_verify_collections_name [FunctionDef] @1320) …
+```
+
+### test/units/cli/test_galaxy.py — collection_install
+```
+def collection_install(reset_cli_args, tmp_path_factory, monkeypatch):
+    mock_install = MagicMock()
+    monkeypatch.setattr(ansible.cli.galaxy, 'install_collections', mock_install)
+
+    mock_warning = MagicMock()
+    monkeypatch.setattr(ansible.utils.display.Display, 'warning', mock_warning)
+
+    output_dir = to_text((tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Output')))
+    yield mock_install, mock_warning, output_dir
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_custom_server
+```
+def test_collection_install_custom_server(collection_install):
+    mock_install, mock_warning, output_dir = collection_install
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', 'namespace.collection', '--collections-path', output_dir,
+                   '--server', 'https://galaxy-dev.ansible.com']
+    GalaxyCLI(args=galaxy_args).run()
+
+    assert len(mock_install.call_args[0][2]) == 1
+    assert mock_install.call_args[0][2][0].api_server == 'https://galaxy-dev.ansible.com'
+    assert mock_install.call_args[0][2][0].validate_certs is True
+```
+
+### test/units/galaxy/test_collection_install.py — test_install_collections_from_tar
+```
+def test_install_collections_from_tar(collection_artifact, monkeypatch):
+    collection_path, collection_tar = collection_artifact
+    temp_path = os.path.split(collection_tar)[0]
+    shutil.rmtree(collection_path)
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'display', mock_display)
+
+    collection.install_collections([(to_text(collection_tar), '*', None,)], to_text(temp_path),
+                                   [u'https://galaxy.ansible.com'], True, False, False, False, False)
+
+    assert os.path.isdir(collection_path)
+
+    actual_files = os.listdir(collection_path)
+    actual_files.sort()
+    assert actual_files == [b'FILES.json', b'MANIFEST.json', b'README.md', b'docs', b'playbooks', b'plugins', b'roles',
+                            b'runme.sh']
+
+    with open(os.path.join(collection_path, b'MANIFEST.json'), 'rb') as manifest_obj:
+        actual_manifest = json.loads(to_text(manifest_obj.read()))
+
+    assert actual_manifest['collection_info']['namespace'] == 'ansible_namespace'
+    assert actual_manifest['collection_info']['name'] == 'collection'
+    assert actual_manifest['collection_info']['version'] == '0.1.0'
+
+    # Filter out the progress cursor display calls.
+    display_msgs = [m[1][0] for m in mock_display.mock_calls if 'newline' not in m[2] and len(m[1]) == 1]
+    assert len(display_msgs) == 3
+    assert display_msgs[0] == "Process install dependency map"
+    assert display_msgs[1] == "Starting collection install process"
+    assert display_msgs[2] == "Installing 'ansible_namespace.collection:0.1.0' to '%s'" % to_text(collection_path)
+```
+
+### test/units/cli/galaxy/test_execute_list_collection.py — <module>
+```
+# Copyright (c) 2020 Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import absolute_import, division, print_function
+# … lines 5-6 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @5) …
+import pytest
+
+from ansible import context
+from ansible.cli.galaxy import GalaxyCLI
+from ansible.errors import AnsibleError, AnsibleOptionsError
+from ansible.galaxy.collection import CollectionRequirement
+from ansible.module_utils._text import to_native
+# … lines 14-44 elided by DevLoops (extracted as separate symbols: path_exists [FunctionDef] @16, isdir [FunctionDef] @27, cliargs [FunctionDef] @34) …
+@pytest.fixture
+# … lines 46-94 elided by DevLoops (extracted as separate symbols: mock_collection_objects [FunctionDef] @46) …
+@pytest.fixture
+# … lines 96-278 elided by DevLoops (extracted as separate symbols: mock_from_path [FunctionDef] @96, test_execute_list_collection_all [FunctionDef] @138, test_execute_list_collection_specific [FunctionDef] @166, test_execute_list_collection_specific_duplicate [FunctionDef] @192, test_execute_list_collection_specific_invalid_fqcn [FunctionDef] @222, test_execute_list_collection_no_valid_paths [FunctionDef] @236, test_execute_list_collection_one_invalid_path [FunctionDef] @256) …
+```
+
+### test/units/cli/test_galaxy.py — requirements_cli
+```
+def requirements_cli(monkeypatch):
+    monkeypatch.setattr(GalaxyCLI, 'execute_install', MagicMock())
+    cli = GalaxyCLI(args=['ansible-galaxy', 'install'])
+    cli.run()
+    return cli
+```
+
+### test/units/galaxy/test_collection.py — galaxy_server
+```
+def galaxy_server():
+    context.CLIARGS._store = {'ignore_certs': False}
+    galaxy_api = api.GalaxyAPI(None, 'test_server', 'https://galaxy.ansible.com',
+                               token=token.GalaxyToken(token='key'))
+    return galaxy_api
+```
+
+### test/units/galaxy/test_collection_install.py — test_install_collections_existing_without_force
+```
+def test_install_collections_existing_without_force(collection_artifact, monkeypatch):
+    collection_path, collection_tar = collection_artifact
+    temp_path = os.path.split(collection_tar)[0]
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'display', mock_display)
+
+    # If we don't delete collection_path it will think the original build skeleton is installed so we expect a skip
+    collection.install_collections([(to_text(collection_tar), '*', None,)], to_text(temp_path),
+                                   [u'https://galaxy.ansible.com'], True, False, False, False, False)
+
+    assert os.path.isdir(collection_path)
+
+    actual_files = os.listdir(collection_path)
+    actual_files.sort()
+    assert actual_files == [b'README.md', b'docs', b'galaxy.yml', b'playbooks', b'plugins', b'roles', b'runme.sh']
+
+    # Filter out the progress cursor display calls.
+    display_msgs = [m[1][0] for m in mock_display.mock_calls if 'newline' not in m[2] and len(m[1]) == 1]
+    assert len(display_msgs) == 4
+    # Msg1 is the warning about not MANIFEST.json, cannot really check message as it has line breaks which varies based
+    # on the path size
+    assert display_msgs[1] == "Process install dependency map"
+    assert display_msgs[2] == "Starting collection install process"
+    assert display_msgs[3] == "Skipping 'ansible_namespace.collection' as it is already installed"
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_ignore_certs
+```
+def test_collection_install_ignore_certs(collection_install):
+    mock_install, mock_warning, output_dir = collection_install
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', 'namespace.collection', '--collections-path', output_dir,
+                   '--ignore-certs']
+    GalaxyCLI(args=galaxy_args).run()
+
+    assert mock_install.call_args[0][3] is False
+```
+
+### test/units/galaxy/test_collection_install.py — test_install_collection_with_circular_dependency
+```
+def test_install_collection_with_circular_dependency(collection_artifact, monkeypatch):
+    collection_path, collection_tar = collection_artifact
+    temp_path = os.path.split(collection_tar)[0]
+    shutil.rmtree(collection_path)
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'display', mock_display)
+
+    collection.install_collections([(to_text(collection_tar), '*', None,)], to_text(temp_path),
+                                   [u'https://galaxy.ansible.com'], True, False, False, False, False)
+
+    assert os.path.isdir(collection_path)
+
+    actual_files = os.listdir(collection_path)
+    actual_files.sort()
+    assert actual_files == [b'FILES.json', b'MANIFEST.json', b'README.md', b'docs', b'playbooks', b'plugins', b'roles',
+                            b'runme.sh']
+
+    with open(os.path.join(collection_path, b'MANIFEST.json'), 'rb') as manifest_obj:
+        actual_manifest = json.loads(to_text(manifest_obj.read()))
+
+    assert actual_manifest['collection_info']['namespace'] == 'ansible_namespace'
+    assert actual_manifest['collection_info']['name'] == 'collection'
+    assert actual_manifest['collection_info']['version'] == '0.1.0'
+
+    # Filter out the progress cursor display calls.
+    display_msgs = [m[1][0] for m in mock_display.mock_calls if 'newline' not in m[2] and len(m[1]) == 1]
+    assert len(display_msgs) == 3
+    assert display_msgs[0] == "Process install dependency map"
+    assert display_msgs[1] == "Starting collection install process"
+    assert display_msgs[2] == "Installing 'ansible_namespace.collection:0.1.0' to '%s'" % to_text(collection_path)
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_no_deps
+```
+def test_collection_install_no_deps(collection_install):
+    mock_install, mock_warning, output_dir = collection_install
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', 'namespace.collection', '--collections-path', output_dir,
+                   '--no-deps']
+    GalaxyCLI(args=galaxy_args).run()
+
+    assert mock_install.call_args[0][5] is True
+```
+
+### lib/ansible/cli/galaxy.py — _require_one_of_collections_requirements
+```
+def _require_one_of_collections_requirements(self, collections, requirements_file):
+        if collections and requirements_file:
+            raise AnsibleError("The positional collection_name arg and --requirements-file are mutually exclusive.")
+        elif not collections and not requirements_file:
+            raise AnsibleError("You must specify a collection name or a requirements file.")
+        elif requirements_file:
+            requirements_file = GalaxyCLI._resolve_path(requirements_file)
+            requirements = self._parse_requirements_file(requirements_file, allow_old_format=False)
+        else:
+            requirements = {'collections': [], 'roles': []}
+            for collection_input in collections:
+                requirement = None
+                if os.path.isfile(to_bytes(collection_input, errors='surrogate_or_strict')) or \
+                        urlparse(collection_input).scheme.lower() in ['http', 'https']:
+                    # Arg is a file path or URL to a collection
+                    name = collection_input
+                else:
+                    name, dummy, requirement = collection_input.partition(':')
+                requirements['collections'].append((name, requirement or '*', None))
+        return requirements
+```
+
+### test/units/cli/test_galaxy.py — test_collection_install_force_deps
+```
+def test_collection_install_force_deps(collection_install):
+    mock_install, mock_warning, output_dir = collection_install
+
+    galaxy_args = ['ansible-galaxy', 'collection', 'install', 'namespace.collection', '--collections-path', output_dir,
+                   '--force-with-deps']
+    GalaxyCLI(args=galaxy_args).run()
+
+    assert mock_install.call_args[0][7] is True
+```
+
+### test/units/galaxy/test_collection_install.py — galaxy_server
+```
+def galaxy_server():
+    context.CLIARGS._store = {'ignore_certs': False}
+    galaxy_api = api.GalaxyAPI(None, 'test_server', 'https://galaxy.ansible.com')
+    return galaxy_api
+```
+
+### test/units/cli/test_galaxy.py — test_parse_requirements
+```
+def test_parse_requirements(requirements_cli, requirements_file):
+    expected = {
+        'roles': [],
+        'collections': [('namespace.collection1', '*', None), ('namespace.collection2', '*', None)]
+    }
+    actual = requirements_cli._parse_requirements_file(requirements_file)
+
+    assert actual == expected
+```
+
+### test/units/cli/test_galaxy.py — test_parse_requirements_with_collection_source
+```
+def test_parse_requirements_with_collection_source(requirements_cli, requirements_file):
+    galaxy_api = GalaxyAPI(requirements_cli.api, 'server', 'https://config-server')
+    requirements_cli.api_servers.append(galaxy_api)
+
+    actual = requirements_cli._parse_requirements_file(requirements_file)
+
+    assert actual['roles'] == []
+    assert len(actual['collections']) == 3
+    assert actual['collections'][0] == ('namespace.collection', '*', None)
+
+    assert actual['collections'][1][0] == 'namespace2.collection2'
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### test/units/cli/galaxy/test_execute_list_collection.py — test_execute_list_collection_all
+```
+def test_execute_list_collection_all(mocker, capsys, mock_collection_objects):
+    """Test listing all collections from multiple paths"""
+
+    cliargs()
+
+    mocker.patch('os.path.exists', return_value=True)
+    mocker.patch('os.path.isdir', return_value=True)
+    gc = GalaxyCLI(['ansible-galaxy', 'collection', 'list'])
+    gc.execute_list_collection()
+
+    out, err = capsys.readouterr()
+    out_lines = out.splitlines()
+
+    assert len(out_lines) == 12
+    assert out_lines[0] == ''
+    assert out_lines[1] == '# /root/.ansible/collections/ansible_collections'
+    assert out_lines[2] == 'Collection        Version'
+    assert out_lines[3] == '----------------- -------'
+    assert out_lines[4] == 'sandwiches.pbj    1.5.0  '
+    assert out_lines[5] == 'sandwiches.reuben 2.5.0  '
+    assert out_lines[6] == ''
+    assert out_lines[7] == '# /usr/share/ansible/collections/ansible_collections'
+    assert out_lines[8] == 'Collection     Version'
+    assert out_lines[9] == '-------------- -------'
+    assert out_lines[10] == 'sandwiches.ham 1.0.0  '
+    assert out_lines[11] == 'sandwiches.pbj 1.0.0  '
+```
+
+### test/units/cli/test_galaxy.py — test_parse_requirements_without_mandatory_name_key
+```
+def test_parse_requirements_without_mandatory_name_key(requirements_cli, requirements_file):
+    expected = "Collections requirement entry should contain the key name."
+    with pytest.raises(AnsibleError, match=expected):
+        requirements_cli._parse_requirements_file(requirements_file)
+```
+
+### lib/ansible/cli/galaxy.py — _execute_install_role
+```
+def _execute_install_role(self, requirements):
+        role_file = context.CLIARGS.get('requirements')
+        no_deps = context.CLIARGS['no_deps']
+        force_deps = context.CLIARGS['force_with_deps']
+
+        force = context.CLIARGS['force'] or force_deps
+
+        roles_left = list(requirements)
+
+        for role in roles_left:
+            # only process roles in roles files when names matches if given
+            if role_file and context.CLIARGS['args'] and role.name not in context.CLIARGS['args']:
+                display.vvv('Skipping role %s' % role.name)
+                continue
+
+            display.vvv('Processing role %s ' % role.name)
+
+            # query the galaxy API for the role data
+
+            if role.install_info is not None:
+                if role.install_info['version'] != role.version or force:
+                    if force:
+                        display.display('- changing role %s from %s to %s' %
+                                        (role.name, role.install_info['version'], role.version or "unspecified"))
+                        role.remove()
+                    else:
+                        display.warning('- %s (%s) is already installed - use --force to change version to %s' %
+                                        (role.name, role.install_info['version'], role.version or "unspecified"))
+                        continue
+                else:
+                    if not force:
+                        display.display('- %s is already installed, skipping.' % str(role))
+                        continue
+
+            try:
+                installed = role.install()
+            except AnsibleError as e:
+                display.warning(u"- %s was NOT installed successfully: %s " % (role.name, to_text(e)))
+                self.exit_without_ignore()
+                continue
+
+            # install dependencies, if we want them
+            if not no_deps and installed:
+                if not role.metadata:
+                    display.warning("Meta file %s is empty. Skipping dependencies." % role.path)
+                else:
+                    role_dependencies = (role.metadata.get('dependencies') or []) + role.requirements
+                    for dep in role_dependencies:
+                        display.debug('Installing dep %s' % dep)
+                        dep_req = RoleRequirement()
+                        dep_info = dep_req.role_yaml_parse(dep)
+                        dep_role = GalaxyRole(self.galaxy, self.api, **dep_info)
+                        if '.' not in dep_role.name and '.' not in dep_role.src and dep_role.scm is None:
+                            # we know we can skip this, as it's not going to
+                            # be found on galaxy.ansible.com
+                            continue
+                        if dep_role.install_info is None:
+                            if dep_role not in roles_left:
+                                display.display('- adding dependency: %s' % to_text(dep_role))
+                                roles_left.append(dep_role)
+                            else:
+                                display.display('- dependency %s already pending installation.' % dep_role.name)
+                        else:
+                            if dep_role.install_info['version'] != dep_role.version:
+                                if force_deps:
+                                    display.display('- changing dependant role %s from %s to %s' %
+                                                    (dep_role.name, dep_role.install_info['version'], dep_role.version or "unspecified"))
+                                    dep_role.remove()
+                                    roles_left.append(dep_role)
+                                else:
+                                    display.warning('- dependency %s (%s) from role %s differs from already installed version (%s), skipping' %
+                                                    (to_text(dep_role), dep_role.version, role.name, dep_role.install_info['version']))
+                            else:
+                                if force_deps:
+                                    roles_left.append(dep_role)
+                                else:
+                                    display.display('- dependency %s is already installed, skipping.' % dep_role.name)
+
+            if not installed:
+                display.warning("- %s was NOT installed successfully." % role.name)
+                self.exit_without_ignore()
+
+        return 0
+```
+
+### test/units/cli/test_galaxy.py — test_parse_requirements_in_older_format_illega
+```
+def test_parse_requirements_in_older_format_illega(requirements_cli, requirements_file):
+    expected = "Expecting requirements file to be a dict with the key 'collections' that contains a list of " \
+               "collections to install"
+
+    with pytest.raises(AnsibleError, match=expected):
+        requirements_cli._parse_requirements_file(requirements_file, allow_old_format=False)
+```
+
+### test/units/cli/galaxy/test_execute_list_collection.py — test_execute_list_collection_one_invalid_path
+```
+def test_execute_list_collection_one_invalid_path(mocker, capsys, mock_collection_objects):
+    """Test listing all collections when one invalid path is given"""
+
+    cliargs()
+    mocker.patch('os.path.exists', return_value=True)
+    mocker.patch('os.path.isdir', isdir)
+    mocker.patch('ansible.cli.galaxy.GalaxyCLI._resolve_path', side_effect=['/root/.ansible/collections', 'nope'])
+    mocker.patch('ansible.utils.color.ANSIBLE_COLOR', False)
+
+    gc = GalaxyCLI(['ansible-galaxy', 'collection', 'list', '-p', 'nope'])
+    gc.execute_list_collection()
+
+    out, err = capsys.readouterr()
+    out_lines = out.splitlines()
+
+    assert out_lines[0] == ''
+    assert out_lines[1] == '# /root/.ansible/collections/ansible_collections'
+    assert out_lines[2] == 'Collection        Version'
+    assert out_lines[3] == '----------------- -------'
+    assert out_lines[4] == 'sandwiches.pbj    1.5.0  '
+    # Only a partial test of the output
+
+    assert err == '[WARNING]: - the configured path nope, exists, but it is not a directory.\n'
+```
+
+### lib/ansible/cli/galaxy.py — execute_download
+```
+def execute_download(self):
+        collections = context.CLIARGS['args']
+        no_deps = context.CLIARGS['no_deps']
+        download_path = context.CLIARGS['download_path']
+        ignore_certs = context.CLIARGS['ignore_certs']
+
+        requirements_file = context.CLIARGS['requirements']
+        if requirements_file:
+            requirements_file = GalaxyCLI._resolve_path(requirements_file)
+
+        requirements = self._require_one_of_collections_requirements(collections, requirements_file)['collections']
+
+        download_path = GalaxyCLI._resolve_path(download_path)
+        b_download_path = to_bytes(download_path, errors='surrogate_or_strict')
+        if not os.path.exists(b_download_path):
+            os.makedirs(b_download_path)
+
+        download_collections(requirements, download_path, self.api_servers, (not ignore_certs), no_deps,
+                             context.CLIARGS['allow_pre_release'])
+
+        return 0
+```
+
+### test/units/cli/galaxy/test_execute_list_collection.py — test_execute_list_collection_specific
+```
+def test_execute_list_collection_specific(mocker, capsys, mock_collection_objects, mock_from_path):
+    """Test listing a specific collection"""
+
+    collection_name = 'sandwiches.ham'
+    mock_from_path(collection_name)
+
+    cliargs(collection_name=collection_name)
+    mocker.patch('os.path.exists', path_exists)
+    mocker.patch('os.path.isdir', return_value=True)
+    mocker.patch('ansible.galaxy.collection.validate_collection_name', collection_name)
+    mocker.patch('ansible.cli.galaxy._get_collection_widths', return_value=(14, 5))
+
+    gc = GalaxyCLI(['ansible-galaxy', 'collection', 'list', collection_name])
+    gc.execute_list_collection()
+
+    out, err = capsys.readouterr()
+    out_lines = out.splitlines()
+
+    assert len(out_lines) == 5
+    assert out_lines[0] == ''
+    assert out_lines[1] == '# /usr/share/ansible/collections/ansible_collections'
+    assert out_lines[2] == 'Collection     Version'
+    assert out_lines[3] == '-------------- -------'
+    assert out_lines[4] == 'sandwiches.ham 1.0.0  '
+```
+
+### lib/ansible/cli/galaxy.py — execute_list_collection
+```
+def execute_list_collection(self):
+        """
+        List all collections installed on the local system
+        """
+
+        collections_search_paths = set(context.CLIARGS['collections_path'])
+        collection_name = context.CLIARGS['collection']
+        default_collections_path = C.config.get_configuration_definition('COLLECTIONS_PATHS').get('default')
+
+        warnings = []
+        path_found = False
+        collection_found = False
+        for path in collections_search_paths:
+            collection_path = GalaxyCLI._resolve_path(path)
+            if not os.path.exists(path):
+                if path in default_collections_path:
+                    # don't warn for missing default paths
+                    continue
+                warnings.append("- the configured path {0} does not exist.".format(collection_path))
+                continue
+
+            if not os.path.isdir(collection_path):
+                warnings.append("- the configured path {0}, exists, but it is not a directory.".format(collection_path))
+                continue
+
+            path_found = True
+
+            if collection_name:
+                # list a specific collection
+
+                validate_collection_name(collection_name)
+                namespace, collection = collection_name.split('.')
+
+                collection_path = validate_collection_path(collection_path)
+                b_collection_path = to_bytes(os.path.join(collection_path, namespace, collection), errors='surrogate_or_strict')
+
+                if not os.path.exists(b_collection_path):
+                    warnings.append("- unable to find {0} in collection paths".format(collection_name))
+                    continue
+
+                if not os.path.isdir(collection_path):
+                    warnings.append("- the configured path {0}, exists, but it is not a directory.".format(collection_path))
+                    continue
+
+                collection_found = True
+                collection = CollectionRequirement.from_path(b_collection_path, False, fallback_metadata=True)
+                fqcn_width, version_width = _get_collection_widths(collection)
+
+                _display_header(collection_path, 'Collection', 'Version', fqcn_width, version_width)
+                _display_collection(collection, fqcn_width, version_width)
+
+            else:
+                # list all collections
+                collection_path = validate_collection_path(path)
+                if os.path.isdir(collection_path):
+                    display.vvv("Searching {0} for collections".format(collection_path))
+                    collections = find_existing_collections(collection_path, fallback_metadata=True)
+                else:
+                    # There was no 'ansible_collections/' directory in the path, so there
+                    # or no collections here.
+                    display.vvv("No 'ansible_collections' directory found at {0}".format(collection_path))
+                    continue
+
+                if not collections:
+                    display.vvv("No collections found at {0}".format(collection_path))
+                    continue
+
+                # Display header
+                fqcn_width, version_width = _get_collection_widths(collections)
+                _display_header(collection_path, 'Collection', 'Version', fqcn_width, version_width)
+
+                # Sort collections by the namespace and name
+                collections.sort(key=to_text)
+                for collection in collections:
+                    _display_collection(collection, fqcn_width, version_width)
+
+        # Do not warn if the specific collection was found in any of the search paths
+        if collection_found and collection_name:
+            warnings = []
+
+        for w in warnings:
+            display.warning(w)
+
+        if not path_found:
+            raise AnsibleOptionsError("- None of the provided paths were usable. Please specify a valid path with --{0}s-path".format(context.CLIARGS['type']))
+
+        return 0
+```
+
+### test/units/galaxy/test_collection_install.py — test_install_collection
+```
+def test_install_collection(collection_artifact, monkeypatch):
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'display', mock_display)
+
+    collection_tar = collection_artifact[1]
+    output_path = os.path.join(os.path.split(collection_tar)[0], b'output')
+    collection_path = os.path.join(output_path, b'ansible_namespace', b'collection')
+    os.makedirs(os.path.join(collection_path, b'delete_me'))  # Create a folder to verify the install cleans out the dir
+
+    temp_path = os.path.join(os.path.split(collection_tar)[0], b'temp')
+    os.makedirs(temp_path)
+
+    req = collection.CollectionRequirement.from_tar(collection_tar, True, True)
+    req.install(to_text(output_path), temp_path)
+
+    # Ensure the temp directory is empty, nothing is left behind
+    assert os.listdir(temp_path) == []
+
+    actual_files = os.listdir(collection_path)
+    actual_files.sort()
+    assert actual_files == [b'FILES.json', b'MANIFEST.json', b'README.md', b'docs', b'playbooks', b'plugins', b'roles',
+                            b'runme.sh']
+
+    assert stat.S_IMODE(os.stat(os.path.join(collection_path, b'plugins')).st_mode) == 0o0755
+    assert stat.S_IMODE(os.stat(os.path.join(collection_path, b'README.md')).st_mode) == 0o0644
+    assert stat.S_IMODE(os.stat(os.path.join(collection_path, b'runme.sh')).st_mode) == 0o0755
+
+    assert mock_display.call_count == 1
+    assert mock_display.mock_calls[0][1][0] == "Installing 'ansible_namespace.collection:0.1.0' to '%s'" \
+        % to_text(collection_path)
+```
+
+### test/units/galaxy/test_collection_install.py — collection_artifact
+```
+def collection_artifact(request, tmp_path_factory):
+    test_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+    namespace = 'ansible_namespace'
+    collection = 'collection'
+
+    skeleton_path = os.path.join(os.path.dirname(os.path.split(__file__)[0]), 'cli', 'test_data', 'collection_skeleton')
+    collection_path = os.path.join(test_dir, namespace, collection)
+
+    call_galaxy_cli(['init', '%s.%s' % (namespace, collection), '-c', '--init-path', test_dir,
+                     '--collection-skeleton', skeleton_path])
+    dependencies = getattr(request, 'param', None)
+    if dependencies:
+        galaxy_yml = os.path.join(collection_path, 'galaxy.yml')
+        with open(galaxy_yml, 'rb+') as galaxy_obj:
+            existing_yaml = yaml.safe_load(galaxy_obj)
+            existing_yaml['dependencies'] = dependencies
+
+            galaxy_obj.seek(0)
+            galaxy_obj.write(to_bytes(yaml.safe_dump(existing_yaml)))
+            galaxy_obj.truncate()
+
+    # Create a file with +x in the collection so we can test the permissions
+    execute_path = os.path.join(collection_path, 'runme.sh')
+    with open(execute_path, mode='wb') as fd:
+        fd.write(b"echo hi")
+    os.chmod(execute_path, os.stat(execute_path).st_mode | stat.S_IEXEC)
+
+    call_galaxy_cli(['build', collection_path, '--output-path', test_dir])
+
+    collection_tar = os.path.join(test_dir, '%s-%s-0.1.0.tar.gz' % (namespace, collection))
+    return to_bytes(collection_path), to_bytes(collection_tar)
+```
+
+### test/units/galaxy/test_collection_install.py — test_install_collection_with_download
+```
+def test_install_collection_with_download(galaxy_server, collection_artifact, monkeypatch):
+    collection_tar = collection_artifact[1]
+    output_path = os.path.join(os.path.split(collection_tar)[0], b'output')
+    collection_path = os.path.join(output_path, b'ansible_namespace', b'collection')
+
+    mock_display = MagicMock()
+    monkeypatch.setattr(Display, 'display', mock_display)
+
+    mock_download = MagicMock()
+    mock_download.return_value = collection_tar
+    monkeypatch.setattr(collection, '_download_file', mock_download)
+
+    monkeypatch.setattr(galaxy_server, '_available_api_versions', {'v2': 'v2/'})
+    temp_path = os.path.join(os.path.split(collection_tar)[0], b'temp')
+    os.makedirs(temp_path)
+
+    meta = api.CollectionVersionMetadata('ansible_namespace', 'collection', '0.1.0', 'https://downloadme.com',
+                                         'myhash', {})
+    req = collection.CollectionRequirement('ansible_namespace', 'collection', None, galaxy_server,
+                                           ['0.1.0'], '*', False, metadata=meta)
+    req.install(to_text(output_path), temp_path)
+
+    # Ensure the temp directory is empty, nothing is left behind
+    assert os.listdir(temp_path) == []
+
+    actual_files = os.listdir(collection_path)
+    actual_files.sort()
+    assert actual_files == [b'FILES.json', b'MANIFEST.json', b'README.md', b'docs', b'playbooks', b'plugins', b'roles',
+                            b'runme.sh']
+
+    assert mock_display.call_count == 1
+    assert mock_display.mock_calls[0][1][0] == "Installing 'ansible_namespace.collection:0.1.0' to '%s'" \
+        % to_text(collection_path)
+
+    assert mock_download.call_count == 1
+    assert mock_download.mock_calls[0][1][0] == 'https://downloadme.com'
+    assert mock_download.mock_calls[0][1][1] == temp_path
+    assert mock_download.mock_calls[0][1][2] == 'myhash'
+    assert mock_download.mock_calls[0][1][3] is True
+```
+
+### test/units/cli/galaxy/test_execute_list_collection.py — mock_from_path
+```
+def mock_from_path(mocker):
+    def _from_path(collection_name='pbj'):
+        collection_args = {
+            'sandwiches.pbj': (
+                (
+                    'sandwiches',
+                    'pbj',
+                    b'/root/.ansible/collections/ansible_collections/sandwiches/pbj',
+                    mocker.Mock(),
+                    ['1.0.0', '1.5.0'],
+                    '1.5.0',
+                    False,
+                ),
+                (
+                    'sandwiches',
+                    'pbj',
+                    b'/usr/share/ansible/collections/ansible_collections/sandwiches/pbj',
+                    mocker.Mock(),
+                    ['1.0.0', '1.5.0'],
+                    '1.0.0',
+                    False,
+                ),
+            ),
+            'sandwiches.ham': (
+                (
+                    'sandwiches',
+                    'ham',
+                    b'/usr/share/ansible/collections/ansible_collections/sandwiches/ham',
+                    mocker.Mock(),
+                    ['1.0.0'],
+                    '1.0.0',
+                    False,
+                ),
+            ),
+        }
+
+        from_path_objects = [CollectionRequirement(*args) for args in collection_args[collection_name]]
+        mocker.patch('ansible.galaxy.collection.CollectionRequirement.from_path', side_effect=from_path_objects)
+
+    return _from_path
+```
+
+### test/units/cli/test_galaxy.py — collection_artifact
+```
+def collection_artifact(collection_skeleton, tmp_path_factory):
+    ''' Creates a collection artifact tarball that is ready to be published and installed '''
+    output_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Output'))
+
+    # Create a file with +x in the collection so we can test the permissions
+    execute_path = os.path.join(collection_skeleton, 'runme.sh')
+    with open(execute_path, mode='wb') as fd:
+        fd.write(b"echo hi")
+
+    # S_ISUID should not be present on extraction.
+    os.chmod(execute_path, os.stat(execute_path).st_mode | stat.S_ISUID | stat.S_IEXEC)
+
+    # Because we call GalaxyCLI in collection_skeleton we need to reset the singleton back to None so it uses the new
+    # args, we reset the original args once it is done.
+    orig_cli_args = co.GlobalCLIArgs._Singleton__instance
+    try:
+        co.GlobalCLIArgs._Singleton__instance = None
+        galaxy_args = ['ansible-galaxy', 'collection', 'build', collection_skeleton, '--output-path', output_dir]
+        gc = GalaxyCLI(args=galaxy_args)
+        gc.run()
+
+        yield output_dir
+    finally:
+        co.GlobalCLIArgs._Singleton__instance = orig_cli_args
+```
+
+### lib/ansible/cli/galaxy.py — GalaxyCLI
+```
+class GalaxyCLI(CLI):
+    '''command to manage Ansible roles in shared repositories, the default of which is Ansible Galaxy *https://galaxy.ansible.com*.'''
+    SKIP_INFO_KEYS = ("name", "description", "readme_html", "related", "summary_fields", "average_aw_composite", "average_aw_score", "url")
+    def __init__(self, args):
+        self._raw_args = args
+        self._implicit_role = False
+
+        # Inject role into sys.argv[1] as a backwards compatibility step
+        if len(args) > 1 and args[1] not in ['-h', '--help', '--version'] and 'role' not in args and 'collection' not in args:
+            # TODO: Should we add a warning here and eventually deprecate the implicit role subcommand choice
+            # Remove this in Ansible 2.13 when we also remove -v as an option on the root parser for ansible-galaxy.
+            idx = 2 if args[1].startswith('-v') else 1
+            args.insert(idx, 'role')
+            self._implicit_role = True
+
+        self.api_servers = []
+        self.galaxy = None
+        super(GalaxyCLI, self).__init__(args)
+    def init_parser(self):
+        ...
+    def add_download_options(self, parser, parents=None):
+        ...
+    def add_init_options(self, parser, parents=None):
+        ...
+    def add_remove_options(self, parser, parents=None):
+        ...
+    def add_delete_options(self, parser, parents=None):
+        ...
+    def add_list_options(self, parser, parents=None):
+        ...
+    def add_search_options(self, parser, parents=None):
+        ...
+    def add_import_options(self, parser, parents=None):
+        ...
+    def add_setup_options(self, parser, parents=None):
+        ...
+    def add_login_options(self, parser, parents=None):
+        ...
+    def add_info_options(self, parser, parents=None):
+        ...
+    def add_verify_options(self, parser, parents=None):
+        ...
+    def add_install_options(self, parser, parents=None):
+        ...
+    def add_build_options(self, parser, parents=None):
+        ...
+    def add_publish_options(self, parser, parents=None):
+        ...
+    def post_process_args(self, options):
+        ...
+    def run(self):
+        ...
+    @property
+    def api(self):
+        ...
+    def _parse_requirements_file(self, requirements_file, allow_old_format=True):
+        ...
+    @staticmethod
+    def exit_without_ignore(rc=1):
+        ...
+    @staticmethod
+    def _display_role_info(role_info):
+        ...
+    @staticmethod
+    def _resolve_path(path):
+        ...
+    @staticmethod
+    def _get_skeleton_galaxy_yml(template_path, inject_data):
+        ...
+    @staticmethod
+    def _get_default_collection_path():
+        ...
+    @staticmethod
+    def _ignored_type_msg(requirements_file, ignored_type):
+        ...
+    def _has_custom_roles_path(self):
+        ...
+    def _require_one_of_collections_requirements(self, collections, requirements_file):
+        ...
+    def execute_role(self):
+        ...
+    def execute_collection(self):
+        ...
+    def execute_build(self):
+        ...
+    def execute_download(self):
+        ...
+    def execute_init(self):
+        ...
+    def execute_info(self):
+        ...
+    def execute_verify(self):
+        ...
+    def execute_install(self):
+        ...
+    def _execute_install_collection(self, requirements, path):
+        ...
+    def _execute_install_role(self, requirements):
+        ...
+    def execute_remove(self):
+        ...
+    def execute_list(self):
+        ...
+    def execute_list_role(self):
+        ...
+    def execute_list_collection(self):
+        ...
+    def execute_publish(self):
+        ...
+    def execute_search(self):
+        ...
+    def execute_login(self):
+        ...
+    def execute_import(self):
+        ...
+    def execute_setup(self):
+        ...
+    def execute_delete(self):
+        ...
+```
+
+### test/units/galaxy/test_collection.py — collection_artifact
+```
+def collection_artifact(monkeypatch, tmp_path_factory):
+    ''' Creates a temp collection artifact and mocked open_url instance for publishing tests '''
+    mock_open = MagicMock()
+    monkeypatch.setattr(collection, 'open_url', mock_open)
+
+    mock_uuid = MagicMock()
+    mock_uuid.return_value.hex = 'uuid'
+    monkeypatch.setattr(uuid, 'uuid4', mock_uuid)
+
+    tmp_path = tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections')
+    input_file = to_text(tmp_path / 'collection.tar.gz')
+
+    with tarfile.open(input_file, 'w:gz') as tfile:
+        b_io = BytesIO(b"\x00\x01\x02\x03")
+        tar_info = tarfile.TarInfo('test')
+        tar_info.size = 4
+        tar_info.mode = 0o0644
+        tfile.addfile(tarinfo=tar_info, fileobj=b_io)
+
+    return input_file, mock_open
+```
+
+### test/units/cli/galaxy/test_execute_list_collection.py — test_execute_list_collection_no_valid_paths
+```
+def test_execute_list_collection_no_valid_paths(mocker, capsys):
+    """Test listing collections when no valid paths are given"""
+
+    cliargs()
+
+    mocker.patch('os.path.exists', return_value=True)
+    mocker.patch('os.path.isdir', return_value=False)
+    mocker.patch('ansible.utils.color.ANSIBLE_COLOR', False)
+    mocker.patch('ansible.cli.galaxy.display.columns', 79)
+    gc = GalaxyCLI(['ansible-galaxy', 'collection', 'list'])
+
+    with pytest.raises(AnsibleOptionsError, match=r'None of the provided paths were usable.'):
+        gc.execute_list_collection()
+
+    out, err = capsys.readouterr()
+
+    assert '[WARNING]: - the configured path' in err
+    assert 'exists, but it\nis not a directory.' in err
+```
+
+### test/units/galaxy/test_api.py — collection_artifact
+```
+def collection_artifact(tmp_path_factory):
+    ''' Creates a collection artifact tarball that is ready to be published '''
+    output_dir = to_text(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Output'))
+
+    tar_path = os.path.join(output_dir, 'namespace-collection-v1.0.0.tar.gz')
+    with tarfile.open(tar_path, 'w:gz') as tfile:
+        b_io = BytesIO(b"\x00\x01\x02\x03")
+        tar_info = tarfile.TarInfo('test')
+        tar_info.size = 4
+        tar_info.mode = 0o0644
+        tfile.addfile(tarinfo=tar_info, fileobj=b_io)
+
+    yield tar_path
+```
+
+### test/units/cli/test_galaxy.py — test_parse_requirements_roles_with_include
+```
+def test_parse_requirements_roles_with_include(requirements_cli, requirements_file):
+    reqs = [
+        'ansible.role',
+        {'include': requirements_file},
+    ]
+    parent_requirements = os.path.join(os.path.dirname(requirements_file), 'parent.yaml')
+    with open(to_bytes(parent_requirements), 'wb') as req_fd:
+        req_fd.write(to_bytes(yaml.safe_dump(reqs)))
+
+    actual = requirements_cli._parse_requirements_file(parent_requirements)
+
+    assert len(actual['roles']) == 3
+    assert actual['collections'] == []
+    assert actual['roles'][0].name == 'ansible.role'
+    assert actual['roles'][1].name == 'username.included_role'
+    assert actual['roles'][2].name == 'repo'
+    assert actual['roles'][2].src == 'https://github.com/user/repo'
+```
+
+### test/units/cli/test_galaxy.py — <module>
+```
+# -*- coding: utf-8 -*-
+# (c) 2016, Adrian Likins <alikins@redhat.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 21-22 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @21) …
+import ansible
+import json
+import os
+import pytest
+import shutil
+import stat
+import tarfile
+import tempfile
+import yaml
+
+import ansible.constants as C
+from ansible import context
+from ansible.cli.galaxy import GalaxyCLI
+from ansible.galaxy.api import GalaxyAPI
+from ansible.errors import AnsibleError
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.utils import context_objects as co
+from units.compat import unittest
+from units.compat.mock import patch, MagicMock
+
+@pytest.fixture(autouse='function')
+# … lines 45-465 elided by DevLoops (extracted as separate symbols: reset_cli_args [FunctionDef] @45, TestGalaxy [ClassDef] @51, setUpClass [FunctionDef] @53, makeTar [FunctionDef] @85, tearDownClass [FunctionDef] @97, setUp [FunctionDef] @112, tearDown [FunctionDef] @117, test_init [FunctionDef] @121, +51 more) …
+@pytest.mark.parametrize('cli_args, expected', [
+    (['ansible-galaxy', 'collection', 'init', 'abc.def'], 0),
+    (['ansible-galaxy', 'collection', 'init', 'abc.def', '-vvv'], 3),
+    (['ansible-galaxy', '-vv', 'collection', 'init', 'abc.def'], 2),
+    # Due to our manual parsing we want to verify that -v set in the sub parser takes precedence. This behaviour is
+    # deprecated and tests should be removed when the code that handles it is removed
+    (['ansible-galaxy', '-vv', 'collection', 'init', 'abc.def', '-v'], 1),
+    (['ansible-galaxy', '-vv', 'collection', 'init', 'abc.def', '-vvvv'], 4),
+    (['ansible-galaxy', '-vvv', 'init', 'name'], 3),
+    (['ansible-galaxy', '-vvvvv', 'init', '-v', 'name'], 1),
+])
+# … lines 477-487 elided by DevLoops (extracted as separate symbols: test_verbosity_arguments [FunctionDef] @477) …
+@pytest.fixture()
+# … lines 489-506 elided by DevLoops (extracted as separate symbols: collection_skeleton [FunctionDef] @489) …
+@pytest.mark.parametrize('collection_skeleton', [
+    ('ansible_test.my_collection', None),
+], indirect=True)
+# … lines 510-534 elided by DevLoops (extracted as separate symbols: test_collection_default [FunctionDef] @510) …
+@pytest.mark.parametrize('collection_skeleton', [
+    ('ansible_test.delete_me_skeleton', os.path.join(os.path.split(__file__)[0], 'test_data', 'collection_skeleton')),
+], indirect=True)
+# … lines 538-577 elided by DevLoops (extracted as separate symbols: test_collection_skeleton [FunctionDef] @538) …
+@pytest.fixture()
+# … lines 579-613 elided by DevLoops (extracted as separate symbols: collection_artifact [FunctionDef] @579, test_invalid_skeleton_path [FunctionDef] @605) …
+@pytest.mark.parametrize("name", [
+    "",
+    "invalid",
+    "hypen-ns.collection",
+    "ns.hyphen-collection",
+    "ns.collection.weird",
+])
+# … lines 621-628 elided by DevLoops (extracted as separate symbols: test_invalid_collection_name_init [FunctionDef] @621) …
+@pytest.mark.parametrize("name, expected", [
+    ("", ""),
+    ("invalid", "invalid"),
+    ("invalid:1.0.0", "invalid"),
+    ("hypen-ns.collection", "hypen-ns.collection"),
+    ("ns.hyphen-collection", "ns.hyphen-collection"),
+    ("ns.collection.weird", "ns.collection.weird"),
+])
+# … lines 637-645 elided by DevLoops (extracted as separate symbols: test_invalid_collection_name_install [FunctionDef] @637) …
+@pytest.mark.parametrize('collection_skeleton', [
+    ('ansible_test.build_collection', None),
+], indirect=True)
+# … lines 649-739 elided by DevLoops (extracted as separate symbols: test_collection_build [FunctionDef] @649) …
+@pytest.fixture()
+# … lines 741-1034 elided by DevLoops (extracted as separate symbols: collection_install [FunctionDef] @741, test_collection_install_with_names [FunctionDef] @752, test_collection_install_with_requirements_file [FunctionDef] @780, test_collection_install_with_relative_path [FunctionDef] @817, test_collection_install_with_unexpanded_path [FunctionDef] @848, test_collection_install_in_collection_dir [FunctionDef] @879, test_collection_install_with_url [FunctionDef] @904, test_collection_install_name_and_requirements_fail [FunctionDef] @927, +8 more) …
+@pytest.fixture()
+# … lines 1036-1048 elided by DevLoops (extracted as separate symbols: requirements_file [FunctionDef] @1036) …
+@pytest.fixture()
+# … lines 1050-1056 elided by DevLoops (extracted as separate symbols: requirements_cli [FunctionDef] @1050) …
+@pytest.mark.parametrize('requirements_file', [None], indirect=True)
+# … lines 1058-1063 elided by DevLoops (extracted as separate symbols: test_parse_requirements_file_that_doesnt_exist [FunctionDef] @1058) …
+@pytest.mark.parametrize('requirements_file', ['not a valid yml file: hi: world'], indirect=True)
+# … lines 1065-1070 elided by DevLoops (extracted as separate symbols: test_parse_requirements_file_that_isnt_yaml [FunctionDef] @1065) …
+@pytest.mark.parametrize('requirements_file', [('''
+# Older role based requirements.yml
+- galaxy.role
+- anotherrole
+''')], indirect=True)
+# … lines 1076-1083 elided by DevLoops (extracted as separate symbols: test_parse_requirements_in_older_format_illega [FunctionDef] @1076) …
+@pytest.mark.parametrize('requirements_file', ['''
+collections:
+- version: 1.0.0
+'''], indirect=True)
+# … lines 1088-1093 elided by DevLoops (extracted as separate symbols: test_parse_requirements_without_mandatory_name_key [FunctionDef] @1088) …
+@pytest.mark.parametrize('requirements_file', [('''
+collections:
+- namespace.collection1
+- namespace.collection2
+'''), ('''
+collections:
+- name: namespace.collection1
+- name: namespace.collection2
+''')], indirect=True)
+# … lines 1103-1112 elided by DevLoops (extracted as separate symbols: test_parse_requirements [FunctionDef] @1103) …
+@pytest.mark.parametrize('requirements_file', ['''
+collections:
+- name: namespace.collection1
+  version: ">=1.0.0,<=2.0.0"
+  source: https://galaxy-dev.ansible.com
+- namespace.collection2'''], indirect=True)
+# … lines 1119-1135 elided by DevLoops (extracted as separate symbols: test_parse_requirements_with_extra_info [FunctionDef] @1119) …
+@pytest.mark.parametrize('requirements_file', ['''
+roles:
+- username.role_name
+- src: username2.role_name2
+- src: ssh://github.com/user/repo
+  scm: git
+
+collections:
+- namespace.collection2
+'''], indirect=True)
+# … lines 1146-1158 elided by DevLoops (extracted as separate symbols: test_parse_requirements_with_roles_and_collections [FunctionDef] @1146) …
+@pytest.mark.parametrize('requirements_file', ['''
+collections:
+- name: namespace.collection
+- name: namespace2.collection2
+  source: https://galaxy-dev.ansible.com/
+- name: namespace3.collection3
+  source: server
+'''], indirect=True)
+# … lines 1167-1185 elided by DevLoops (extracted as separate symbols: test_parse_requirements_with_collection_source [FunctionDef] @1167) …
+@pytest.mark.parametrize('requirements_file', ['''
+- username.included_role
+- src: https://github.com/user/repo
+'''], indirect=True)
+# … lines 1190-1208 elided by DevLoops (extracted as separate symbols: test_parse_requirements_roles_with_include [FunctionDef] @1190) …
+@pytest.mark.parametrize('requirements_file', ['''
+- username.role
+- include: missing.yml
+'''], indirect=True)
+# … lines 1213-1217 elided by DevLoops (extracted as separate symbols: test_parse_requirements_roles_with_include_missing [FunctionDef] @1213) …
+```
+
+### lib/ansible/cli/galaxy.py — add_install_options
+```
+def add_install_options(self, parser, parents=None):
+        galaxy_type = 'collection' if parser.metavar == 'COLLECTION_ACTION' else 'role'
+
+        args_kwargs = {}
+        if galaxy_type == 'collection':
+            args_kwargs['help'] = 'The collection(s) name or path/url to a tar.gz collection artifact. This is ' \
+                                  'mutually exclusive with --requirements-file.'
+            ignore_errors_help = 'Ignore errors during installation and continue with the next specified ' \
+                                 'collection. This will not ignore dependency conflict errors.'
+        else:
+            args_kwargs['help'] = 'Role name, URL or tar file'
+            ignore_errors_help = 'Ignore errors and continue with the next specified role.'
+
+        install_parser = parser.add_parser('install', parents=parents,
+                                           help='Install {0}(s) from file(s), URL(s) or Ansible '
+                                                'Galaxy'.format(galaxy_type))
+        install_parser.set_defaults(func=self.execute_install)
+
+        install_parser.add_argument('args', metavar='{0}_name'.format(galaxy_type), nargs='*', **args_kwargs)
+        install_parser.add_argument('-i', '--ignore-errors', dest='ignore_errors', action='store_true', default=False,
+                                    help=ignore_errors_help)
+
+        install_exclusive = install_parser.add_mutually_exclusive_group()
+        install_exclusive.add_argument('-n', '--no-deps', dest='no_deps', action='store_true', default=False,
+                                       help="Don't download {0}s listed as dependencies.".format(galaxy_type))
+        install_exclusive.add_argument('--force-with-deps', dest='force_with_deps', action='store_true', default=False,
+                                       help="Force overwriting an existing {0} and its "
+                                            "dependencies.".format(galaxy_type))
+
+        if galaxy_type == 'collection':
+            install_parser.add_argument('-p', '--collections-path', dest='collections_path',
+                                        default=self._get_default_collection_path(),
+                                        help='The path to the directory containing your collections.')
+            install_parser.add_argument('-r', '--requirements-file', dest='requirements',
+                                        help='A file containing a list of collections to be installed.')
+            install_parser.add_argument('--pre', dest='allow_pre_release', action='store_true',
+                                        help='Include pre-release versions. Semantic versioning pre-releases are ignored by default')
+        else:
+            install_parser.add_argument('-r', '--role-file', dest='requirements',
+                                        help='A file containing a list of roles to be installed.')
+            install_parser.add_argument('-g', '--keep-scm-meta', dest='keep_scm_meta', action='store_true',
+                                        default=False,
+                                        help='Use tar instead of the scm archive option when packaging the role.')
+```
+
+### test/units/galaxy/test_collection_install.py — <module>
+```
+# -*- coding: utf-8 -*-
+# Copyright: (c) 2019, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 7-8 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @7) …
+import copy
+import json
+import os
+import pytest
+import re
+import shutil
+import stat
+import tarfile
+import yaml
+
+from io import BytesIO, StringIO
+from units.compat.mock import MagicMock
+
+import ansible.module_utils.six.moves.urllib.error as urllib_error
+
+from ansible import context
+from ansible.cli.galaxy import GalaxyCLI
+from ansible.errors import AnsibleError
+from ansible.galaxy import collection, api
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.utils import context_objects as co
+from ansible.utils.display import Display
+# … lines 31-113 elided by DevLoops (extracted as separate symbols: call_galaxy_cli [FunctionDef] @33, artifact_json [FunctionDef] @42, artifact_versions_json [FunctionDef] @60, error_json [FunctionDef] @92) …
+@pytest.fixture(autouse='function')
+# … lines 115-120 elided by DevLoops (extracted as separate symbols: reset_cli_args [FunctionDef] @115) …
+@pytest.fixture()
+# … lines 122-154 elided by DevLoops (extracted as separate symbols: collection_artifact [FunctionDef] @122) …
+@pytest.fixture()
+# … lines 156-174 elided by DevLoops (extracted as separate symbols: galaxy_server [FunctionDef] @156, test_build_requirement_from_path [FunctionDef] @162) …
+@pytest.mark.parametrize('version', ['1.1.1', '1.1.0', '1.0.0'])
+# … lines 176-526 elided by DevLoops (extracted as separate symbols: test_build_requirement_from_path_with_manifest [FunctionDef] @176, test_build_requirement_from_path_invalid_manifest [FunctionDef] @204, test_build_requirement_from_path_no_version [FunctionDef] @214, test_build_requirement_from_tar [FunctionDef] @250, test_build_requirement_from_tar_fail_not_tar [FunctionDef] @263, test_build_requirement_from_tar_no_manifest [FunctionDef] @274, test_build_requirement_from_tar_no_files [FunctionDef] @297, test_build_requirement_from_tar_invalid_manifest [FunctionDef] @319, +9 more) …
+@pytest.mark.parametrize('versions, requirement, expected_filter, expected_latest', [
+    [['1.0.0', '1.0.1'], '*', ['1.0.0', '1.0.1'], '1.0.1'],
+    [['1.0.0', '1.0.5', '1.1.0'], '>1.0.0,<1.1.0', ['1.0.5'], '1.0.5'],
+    [['1.0.0', '1.0.5', '1.1.0'], '>1.0.0,<=1.0.5', ['1.0.5'], '1.0.5'],
+    [['1.0.0', '1.0.5', '1.1.0'], '>=1.1.0', ['1.1.0'], '1.1.0'],
+    [['1.0.0', '1.0.5', '1.1.0'], '!=1.1.0', ['1.0.0', '1.0.5'], '1.0.5'],
+    [['1.0.0', '1.0.5', '1.1.0'], '==1.0.5', ['1.0.5'], '1.0.5'],
+    [['1.0.0', '1.0.5', '1.1.0'], '1.0.5', ['1.0.5'], '1.0.5'],
+    [['1.0.0', '2.0.0', '3.0.0'], '>=2', ['2.0.0', '3.0.0'], '3.0.0'],
+])
+# … lines 537-756 elided by DevLoops (extracted as separate symbols: test_add_collection_requirements [FunctionDef] @537, test_add_collection_requirement_to_unknown_installed_version [FunctionDef] @544, test_add_collection_wildcard_requirement_to_unknown_installed_version [FunctionDef] @560, test_add_collection_requirement_with_conflict [FunctionDef] @569, test_add_requirement_to_existing_collection_with_conflict [FunctionDef] @579, test_add_requirement_to_installed_collection_with_conflict [FunctionDef] @591, test_add_requirement_to_installed_collection_with_conflict_as_dep [FunctionDef] @602, test_install_skipped_collection [FunctionDef] @613, +4 more) …
+# Makes sure we don't get stuck in some recursive loop
+@pytest.mark.parametrize('collection_artifact', [
+    {'ansible_namespace.collection': '>=0.0.1'},
+], indirect=True)
+# … lines 761-791 elided by DevLoops (extracted as separate symbols: test_install_collection_with_circular_dependency [FunctionDef] @761) …
+```
+
+### lib/ansible/cli/galaxy.py — _get_default_collection_path
+```
+def _get_default_collection_path():
+        return C.COLLECTIONS_PATHS[0]
+```
+
+### test/units/galaxy/test_api.py — <module>
+```
+# -*- coding: utf-8 -*-
+# Copyright: (c) 2019, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 7-8 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @7) …
+import json
+import os
+import re
+import pytest
+import tarfile
+import tempfile
+import time
+
+from io import BytesIO, StringIO
+from units.compat.mock import MagicMock
+
+from ansible import context
+from ansible.errors import AnsibleError
+from ansible.galaxy import api as galaxy_api
+from ansible.galaxy.api import CollectionVersionMetadata, GalaxyAPI, GalaxyError
+from ansible.galaxy.token import BasicAuthToken, GalaxyToken, KeycloakToken
+from ansible.module_utils._text import to_native, to_text
+from ansible.module_utils.six.moves.urllib import error as urllib_error
+from ansible.utils import context_objects as co
+from ansible.utils.display import Display
+
+@pytest.fixture(autouse='function')
+# … lines 32-39 elided by DevLoops (extracted as separate symbols: reset_cli_args [FunctionDef] @32) …
+@pytest.fixture()
+# … lines 41-275 elided by DevLoops (extracted as separate symbols: collection_artifact [FunctionDef] @41, get_test_galaxy_api [FunctionDef] @56, test_api_no_auth [FunctionDef] @68, test_api_no_auth_but_required [FunctionDef] @75, test_api_token_auth [FunctionDef] @82, test_api_token_auth_with_token_type [FunctionDef] @90, test_api_token_auth_with_v3_url [FunctionDef] @101, test_api_token_auth_with_v2_url [FunctionDef] @112, +11 more) …
+@pytest.mark.parametrize('api_version, collection_url', [
+    ('v2', 'collections'),
+    ('v3', 'artifacts/collections'),
+])
+# … lines 280-298 elided by DevLoops (extracted as separate symbols: test_publish_collection [FunctionDef] @280) …
+@pytest.mark.parametrize('api_version, collection_url, response, expected', [
+    ('v2', 'collections', {},
+     'Error when publishing collection to test (%s) (HTTP Code: 500, Message: msg Code: Unknown)'),
+    ('v2', 'collections', {
+        'message': u'Galaxy error messäge',
+        'code': 'GWE002',
+    }, u'Error when publishing collection to test (%s) (HTTP Code: 500, Message: Galaxy error messäge Code: GWE002)'),
+    ('v3', 'artifact/collections', {},
+     'Error when publishing collection to test (%s) (HTTP Code: 500, Message: msg Code: Unknown)'),
+    ('v3', 'artifact/collections', {
+        'errors': [
+            {
+                'code': 'conflict.collection_exists',
+                'detail': 'Collection "mynamespace-mycollection-4.1.1" already exists.',
+                'title': 'Conflict.',
+                'status': '400',
+            },
+            {
+                'code': 'quantum_improbability',
+                'title': u'Rändom(?) quantum improbability.',
+                'source': {'parameter': 'the_arrow_of_time'},
+                'meta': {'remediation': 'Try again before'},
+            },
+        ],
+    }, u'Error when publishing collection to test (%s) (HTTP Code: 500, Message: Collection '
+       u'"mynamespace-mycollection-4.1.1" already exists. Code: conflict.collection_exists), (HTTP Code: 500, '
+       u'Message: Rändom(?) quantum improbability. Code: quantum_improbability)')
+])
+# … lines 327-340 elided by DevLoops (extracted as separate symbols: test_publish_failure [FunctionDef] @327) …
+@pytest.mark.parametrize('server_url, api_version, token_type, token_ins, import_uri, full_import_uri', [
+    ('https://galaxy.server.com/api', 'v2', 'Token', GalaxyToken('my token'),
+     '1234',
+     'https://galaxy.server.com/api/v2/collection-imports/1234/'),
+    ('https://galaxy.server.com/api/automation-hub/', 'v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'),
+     '1234',
+     'https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/'),
+])
+# … lines 349-373 elided by DevLoops (extracted as separate symbols: test_wait_import_task [FunctionDef] @349) …
+@pytest.mark.parametrize('server_url, api_version, token_type, token_ins, import_uri, full_import_uri', [
+    ('https://galaxy.server.com/api/', 'v2', 'Token', GalaxyToken('my token'),
+     '1234',
+     'https://galaxy.server.com/api/v2/collection-imports/1234/'),
+    ('https://galaxy.server.com/api/automation-hub', 'v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'),
+     '1234',
+     'https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/'),
+])
+# … lines 382-420 elided by DevLoops (extracted as separate symbols: test_wait_import_task_multiple_requests [FunctionDef] @382) …
+@pytest.mark.parametrize('server_url, api_version, token_type, token_ins, import_uri, full_import_uri,', [
+    ('https://galaxy.server.com/api/', 'v2', 'Token', GalaxyToken('my token'),
+     '1234',
+     'https://galaxy.server.com/api/v2/collection-imports/1234/'),
+    ('https://galaxy.server.com/api/automation-hub/', 'v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'),
+     '1234',
+     'https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/'),
+])
+# … lines 429-497 elided by DevLoops (extracted as separate symbols: test_wait_import_task_with_failure [FunctionDef] @429) …
+@pytest.mark.parametrize('server_url, api_version, token_type, token_ins, import_uri, full_import_uri', [
+    ('https://galaxy.server.com/api/', 'v2', 'Token', GalaxyToken('my_token'),
+     '1234',
+     'https://galaxy.server.com/api/v2/collection-imports/1234/'),
+    ('https://galaxy.server.com/api/automation-hub/', 'v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'),
+     '1234',
+     'https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/'),
+])
+# … lines 506-570 elided by DevLoops (extracted as separate symbols: test_wait_import_task_with_failure_no_error [FunctionDef] @506) …
+@pytest.mark.parametrize('server_url, api_version, token_type, token_ins, import_uri, full_import_uri', [
+    ('https://galaxy.server.com/api', 'v2', 'Token', GalaxyToken('my token'),
+     '1234',
+     'https://galaxy.server.com/api/v2/collection-imports/1234/'),
+    ('https://galaxy.server.com/api/automation-hub', 'v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'),
+     '1234',
+     'https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/'),
+])
+# … lines 579-628 elided by DevLoops (extracted as separate symbols: test_wait_import_task_timeout [FunctionDef] @579) …
+@pytest.mark.parametrize('api_version, token_type, version, token_ins', [
+    ('v2', None, 'v2.1.13', None),
+    ('v3', 'Bearer', 'v1.0.0', KeycloakToken(auth_url='https://api.test/api/automation-hub/')),
+])
+# … lines 633-680 elided by DevLoops (extracted as separate symbols: test_get_collection_version_metadata_no_version [FunctionDef] @633) …
+@pytest.mark.parametrize('api_version, token_type, token_ins, response', [
+    ('v2', None, None, {
+        'count': 2,
+        'next': None,
+        'previous': None,
+        'results': [
+            {
+                'version': '1.0.0',
+                'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.0',
+            },
+            {
+                'version': '1.0.1',
+                'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.1',
+            },
+        ],
+    }),
+    # TODO: Verify this once Automation Hub is actually out
+    ('v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'), {
+        'count': 2,
+        'next': None,
+        'previous': None,
+        'data': [
+            {
+                'version': '1.0.0',
+                'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.0',
+            },
+            {
+                'version': '1.0.1',
+                'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.1',
+            },
+        ],
+    }),
+])
+# … lines 714-737 elided by DevLoops (extracted as separate symbols: test_get_collection_versions [FunctionDef] @714) …
+@pytest.mark.parametrize('api_version, token_type, token_ins, responses', [
+    ('v2', None, None, [
+        {
+            'count': 6,
+            'next': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/?page=2',
+            'previous': None,
+            'results': [
+                {
+                    'version': '1.0.0',
+                    'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.0',
+                },
+                {
+                    'version': '1.0.1',
+                    'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.1',
+                },
+            ],
+        },
+        {
+            'count': 6,
+            'next': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/?page=3',
+            'previous': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions',
+            'results': [
+                {
+                    'version': '1.0.2',
+                    'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.2',
+                },
+                {
+                    'version': '1.0.3',
+                    'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.3',
+                },
+            ],
+        },
+        {
+            'count': 6,
+            'next': None,
+            'previous': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/?page=2',
+            'results': [
+                {
+                    'version': '1.0.4',
+                    'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.4',
+                },
+                {
+                    'version': '1.0.5',
+                    'href': 'https://galaxy.server.com/api/v2/collections/namespace/collection/versions/1.0.5',
+                },
+            ],
+        },
+    ]),
+    ('v3', 'Bearer', KeycloakToken(auth_url='https://api.test/'), [
+        {
+            'count': 6,
+            'links': {
+                'next': '/api/v3/collections/namespace/collection/versions/?page=2',
+                'previous': None,
+            },
+            'data': [
+                {
+                    'version': '1.0.0',
+                    'href': '/api/v3/collections/namespace/collection/versions/1.0.0',
+                },
+                {
+                    'version': '1.0.1',
+                    'href': '/api/v3/collections/namespace/collection/versions/1.0.1',
+                },
+            ],
+        },
+        {
+            'count': 6,
+            'links': {
+                'next': '/api/v3/collections/namespace/collection/versions/?page=3',
+                'previous': '/api/v3/collections/namespace/collection/versions',
+            },
+            'data': [
+                {
+                    'version': '1.0.2',
+                    'href': '/api/v3/collections/namespace/collection/versions/1.0.2',
+                },
+                {
+                    'version': '1.0.3',
+                    'href': '/api/v3/collections/namespace/collection/versions/1.0.3',
+                },
+            ],
+        },
+        {
+            'count': 6,
+            'links': {
+                'next': None,
+                'previous': '/api/v3/collections/namespace/collection/versions/?page=2',
+            },
+            'data': [
+                {
+                    'version': '1.0.4',
+                    'href': '/api/v3/collections/namespace/collection/versions/1.0.4',
+                },
+                {
+                    'version': '1.0.5',
+                    'href': '/api/v3/collections/namespace/collection/versions/1.0.5',
+                },
+            ],
+        },
+    ]),
+])
+# … lines 840-868 elided by DevLoops (extracted as separate symbols: test_get_collection_versions_pagination [FunctionDef] @840) …
+@pytest.mark.parametrize('responses', [
+    [
+        {
+            'count': 2,
+            'results': [{'name': '3.5.1', }, {'name': '3.5.2'}],
+            'next_link': None,
+            'next': None,
+            'previous_link': None,
+            'previous': None
+        },
+    ],
+    [
+        {
+            'count': 2,
+            'results': [{'name': '3.5.1'}],
+            'next_link': '/api/v1/roles/432/versions/?page=2&page_size=50',
+            'next': '/roles/432/versions/?page=2&page_size=50',
+            'previous_link': None,
+            'previous': None
+        },
+        {
+            'count': 2,
+            'results': [{'name': '3.5.2'}],
+            'next_link': None,
+            'next': None,
+            'previous_link': '/api/v1/roles/432/versions/?&page_size=50',
+            'previous': '/roles/432/versions/?page_size=50',
+        },
+    ]
+])
+# … lines 899-913 elided by DevLoops (extracted as separate symbols: test_get_role_versions_pagination [FunctionDef] @899) …
+```
+
+### lib/ansible/cli/galaxy.py — <module>
+```
+# Copyright: (c) 2013, James Cammarata <jcammarata@ansible.com>
+# Copyright: (c) 2018, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 6-7 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @6) …
+import os.path
+import re
+import shutil
+import textwrap
+import time
+import yaml
+
+from yaml.error import YAMLError
+
+import ansible.constants as C
+from ansible import context
+from ansible.cli import CLI
+from ansible.cli.arguments import option_helpers as opt_help
+from ansible.errors import AnsibleError, AnsibleOptionsError
+from ansible.galaxy import Galaxy, get_collections_galaxy_meta_info
+from ansible.galaxy.api import GalaxyAPI
+from ansible.galaxy.collection import (
+    build_collection,
+    CollectionRequirement,
+    download_collections,
+    find_existing_collections,
+    install_collections,
+    publish_collection,
+    validate_collection_name,
+    validate_collection_path,
+    verify_collections
+)
+from ansible.galaxy.login import GalaxyLogin
+from ansible.galaxy.role import GalaxyRole
+from ansible.galaxy.token import BasicAuthToken, GalaxyToken, KeycloakToken, NoTokenSentinel
+from ansible.module_utils.ansible_release import __version__ as ansible_version
+from ansible.module_utils.common.collections import is_iterable
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.module_utils import six
+from ansible.parsing.dataloader import DataLoader
+from ansible.parsing.yaml.loader import AnsibleLoader
+from ansible.playbook.role.requirement import RoleRequirement
+from ansible.template import Templar
+from ansible.utils.display import Display
+from ansible.utils.plugin_docs import get_versioned_doclink
+# … lines 48-1531 elided by DevLoops (extracted as separate symbols: display [variable] @49, urlparse [variable] @50, _display_header [FunctionDef] @53, _display_role [FunctionDef] @65, _display_collection [FunctionDef] @75, _get_collection_widths [FunctionDef] @84, GalaxyCLI [ClassDef] @98, SKIP_INFO_KEYS [constant] @101, +48 more) …
+```
+
+## Now write a test of your own
+
+For this one answer the rule "Do not write or change tests" does not apply. Write one new test file that checks what the task asks for. It will be run now, with the repository's own test runner, on the code as it is with your changes.
+
+- Put the file where the repository keeps its tests and name it the way they are named, so the runner finds it. Follow the tests shown above: the same imports, fixtures and helpers. Use nothing that is not in the repository.
+- Build the test on the fixtures and helpers of the repository that you were shown. Do not make a stand-in of your own for an object that the repository's fixtures give you: a stand-in behaves the way you expect, and the real object may not.
+- Take every expected result from the text of the task, not from your diff. The diff only tells you where things are and what they are called.
+- Check each thing the task demands, and each example the task gives.
+- Keep it small and quick: no network, no waiting.
+
+You have no tools here: you cannot run commands, list folders or open files, and a request to do so is not carried out. Everything you can see of the repository is above. Write the test from that, in this answer.
+
+Answer with one edit block that makes the file: its FILE line, an empty SEARCH part, and the whole file as the new text. Change no other file.

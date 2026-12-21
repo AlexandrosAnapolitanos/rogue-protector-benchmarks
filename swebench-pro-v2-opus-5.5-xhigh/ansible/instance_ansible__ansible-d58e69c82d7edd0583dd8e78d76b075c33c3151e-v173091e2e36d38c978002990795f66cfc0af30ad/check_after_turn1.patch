@@ -1,0 +1,628 @@
+diff --git a/changelogs/fragments/urls-gzip-decompress.yml b/changelogs/fragments/urls-gzip-decompress.yml
+new file mode 100644
+index 0000000..8a958d0
+--- /dev/null
++++ b/changelogs/fragments/urls-gzip-decompress.yml
+@@ -0,0 +1,2 @@
++minor_changes:
++- urls - Add support for automatically decompressing gzip content-encoded responses, controlled by the new ``decompress`` argument (enabled by default).
+diff --git a/lib/ansible/module_utils/urls.py b/lib/ansible/module_utils/urls.py
+index 7e7ba22..a68985b 100644
+--- a/lib/ansible/module_utils/urls.py
++++ b/lib/ansible/module_utils/urls.py
+@@ -43,6 +43,7 @@ import email.mime.application
+ import email.parser
+ import email.utils
+ import functools
++import io
+ import mimetypes
+ import netrc
+ import os
+@@ -68,6 +69,17 @@ except ImportError:
+     # Python 3
+     import http.client as httplib  # type: ignore[no-redef]
+ 
++try:
++    import gzip
++    HAS_GZIP = True
++    GZIP_IMP_ERR = None
++except ImportError:
++    HAS_GZIP = False
++    GZIP_IMP_ERR = traceback.format_exc()
++    GzipFile = object  # type: ignore[assignment,misc]
++else:
++    GzipFile = gzip.GzipFile  # type: ignore[assignment,misc]
++
+ import ansible.module_utils.compat.typing as t
+ import ansible.module_utils.six.moves.http_cookiejar as cookiejar
+ import ansible.module_utils.six.moves.urllib.error as urllib_error
+@@ -508,9 +520,122 @@ class NoSSLError(SSLValidationError):
+ 
+ class MissingModuleError(Exception):
+     """Failed to import 3rd party module required by the caller"""
+-    def __init__(self, message, import_traceback):
++    def __init__(self, message, import_traceback, module=None):
+         super(MissingModuleError, self).__init__(message)
+         self.import_traceback = import_traceback
++        self.module = module
++
++
++class GzipDecodedReader(GzipFile):  # type: ignore[misc,valid-type]
++    """A file-like object that decodes a response body encoded with the
++    gzip method, as described in RFC 1952.
++    """
++
++    def __init__(self, fp):
++        if not HAS_GZIP:
++            raise MissingModuleError(self.missing_gzip_error(), import_traceback=GZIP_IMP_ERR, module='gzip')
++
++        if PY3:
++            self._source_fp = fp
++        else:
++            # Python 2 response file objects do not provide all of the file
++            # object functionality (seek/tell) that GzipFile needs, so buffer
++            # the compressed payload in memory first
++            buf = io.BytesIO()
++            for block in iter(functools.partial(fp.read, 65536), b''):
++                buf.write(block)
++            buf.seek(0)
++            fp.close()
++            self._source_fp = buf
++
++        super(GzipDecodedReader, self).__init__(mode='rb', fileobj=self._source_fp)
++
++    def close(self):
++        try:
++            super(GzipDecodedReader, self).close()
++        finally:
++            source = getattr(self, '_source_fp', None)
++            if source is not None:
++                source.close()
++
++    @staticmethod
++    def missing_gzip_error():
++        return missing_required_lib(
++            'gzip',
++            reason='to decompress gzip encoded responses. '
++                   'Set "decompress" to false to receive the compressed response instead'
++        )
++
++
++def _is_gzip_encoded(response):
++    headers = getattr(response, 'headers', None)
++    if headers is None:
++        return False
++    try:
++        encoding = headers.get('content-encoding')
++    except Exception:
++        return False
++    if not isinstance(encoding, string_types):
++        return False
++    return encoding.strip().lower() == 'gzip'
++
++
++def _decode_gzip_response(response):
++    if not HAS_GZIP:
++        try:
++            response.close()
++        except Exception:
++            pass
++        raise MissingModuleError(GzipDecodedReader.missing_gzip_error(), import_traceback=GZIP_IMP_ERR, module='gzip')
++
++    if PY3:
++        if getattr(response, 'chunked', False):
++            # The raw stream still contains the chunked transfer framing, let the
++            # response de-chunk the body before decoding it
++            source = io.BytesIO(response.read())
++        else:
++            source = getattr(response, 'fp', None)
++            if source is None:
++                return response
++
++        try:
++            reader = GzipDecodedReader(source)
++        except Exception:
++            try:
++                response.close()
++            except Exception:
++                pass
++            raise
++
++        response.fp = reader
++        # Content-Length refers to the compressed payload, do not let
++        # ``response.read`` stop at that length
++        response.length = None
++        response.chunked = False
++        return response
++
++    # Python 2: ``addinfourl.read`` is bound to the original ``fp.read``,
++    # create a new response object wrapping the decoded stream
++    source = getattr(response, 'fp', None)
++    if source is None:
++        return response
++    msg = getattr(response, 'msg', None)
++    try:
++        reader = GzipDecodedReader(source)
++    except Exception:
++        try:
++            response.close()
++        except Exception:
++            pass
++        raise
++    new_response = urllib_request.addinfourl(
++        reader,
++        response.info(),
++        response.geturl(),
++        response.getcode()
++    )
++    new_response.msg = msg
++    return new_response
+ 
+ 
+ # Some environments (Google Compute Engine's CoreOS deploys) do not compile
+@@ -1227,7 +1352,7 @@ class Request:
+     def __init__(self, headers=None, use_proxy=True, force=False, timeout=10, validate_certs=True,
+                  url_username=None, url_password=None, http_agent=None, force_basic_auth=False,
+                  follow_redirects='urllib2', client_cert=None, client_key=None, cookies=None, unix_socket=None,
+-                 ca_path=None):
++                 ca_path=None, unredirected_headers=None, decompress=True):
+         """This class works somewhat similarly to the ``Session`` class of from requests
+         by defining a cookiejar that an be used across requests as well as cascaded defaults that
+         can apply to repeated requests
+@@ -1262,6 +1387,8 @@ class Request:
+         self.client_key = client_key
+         self.unix_socket = unix_socket
+         self.ca_path = ca_path
++        self.unredirected_headers = unredirected_headers
++        self.decompress = decompress
+         if isinstance(cookies, cookiejar.CookieJar):
+             self.cookies = cookies
+         else:
+@@ -1277,7 +1404,7 @@ class Request:
+              url_username=None, url_password=None, http_agent=None,
+              force_basic_auth=None, follow_redirects=None,
+              client_cert=None, client_key=None, cookies=None, use_gssapi=False,
+-             unix_socket=None, ca_path=None, unredirected_headers=None):
++             unix_socket=None, ca_path=None, unredirected_headers=None, decompress=None):
+         """
+         Sends a request via HTTP(S) or FTP using urllib2 (Python2) or urllib (Python3)
+ 
+@@ -1316,6 +1443,7 @@ class Request:
+             connection to the provided url
+         :kwarg ca_path: (optional) String of file system path to CA cert bundle to use
+         :kwarg unredirected_headers: (optional) A list of headers to not attach on a redirected request
++        :kwarg decompress: (optional) Whether to attempt to decompress gzip content-encoded responses
+         :returns: HTTPResponse. Added in Ansible 2.9
+         """
+ 
+@@ -1341,6 +1469,8 @@ class Request:
+         cookies = self._fallback(cookies, self.cookies)
+         unix_socket = self._fallback(unix_socket, self.unix_socket)
+         ca_path = self._fallback(ca_path, self.ca_path)
++        unredirected_headers = self._fallback(unredirected_headers, self.unredirected_headers)
++        decompress = self._fallback(decompress, self.decompress)
+ 
+         handlers = []
+ 
+@@ -1483,7 +1613,12 @@ class Request:
+             else:
+                 request.add_header(header, headers[header])
+ 
+-        return urllib_request.urlopen(request, None, timeout)
++        r = urllib_request.urlopen(request, None, timeout)
++
++        if decompress and _is_gzip_encoded(r):
++            r = _decode_gzip_response(r)
++
++        return r
+ 
+     def get(self, url, **kwargs):
+         r"""Sends a GET request. Returns :class:`HTTPResponse` object.
+@@ -1565,7 +1700,7 @@ def open_url(url, data=None, headers=None, method=None, use_proxy=True,
+              force_basic_auth=False, follow_redirects='urllib2',
+              client_cert=None, client_key=None, cookies=None,
+              use_gssapi=False, unix_socket=None, ca_path=None,
+-             unredirected_headers=None):
++             unredirected_headers=None, decompress=True):
+     '''
+     Sends a request via HTTP(S) or FTP using urllib2 (Python2) or urllib (Python3)
+ 
+@@ -1578,7 +1713,7 @@ def open_url(url, data=None, headers=None, method=None, use_proxy=True,
+                           force_basic_auth=force_basic_auth, follow_redirects=follow_redirects,
+                           client_cert=client_cert, client_key=client_key, cookies=cookies,
+                           use_gssapi=use_gssapi, unix_socket=unix_socket, ca_path=ca_path,
+-                          unredirected_headers=unredirected_headers)
++                          unredirected_headers=unredirected_headers, decompress=decompress)
+ 
+ 
+ def prepare_multipart(fields):
+@@ -1728,7 +1863,8 @@ def url_argument_spec():
+ 
+ def fetch_url(module, url, data=None, headers=None, method=None,
+               use_proxy=None, force=False, last_mod_time=None, timeout=10,
+-              use_gssapi=False, unix_socket=None, ca_path=None, cookies=None, unredirected_headers=None):
++              use_gssapi=False, unix_socket=None, ca_path=None, cookies=None, unredirected_headers=None,
++              decompress=True):
+     """Sends a request via HTTP(S) or FTP (needs the module as parameter)
+ 
+     :arg module: The AnsibleModule (used to get username, password etc. (s.b.).
+@@ -1747,6 +1883,7 @@ def fetch_url(module, url, data=None, headers=None, method=None,
+     :kwarg ca_path: (optional) String of file system path to CA cert bundle to use
+     :kwarg cookies: (optional) CookieJar object to send with the request
+     :kwarg unredirected_headers: (optional) A list of headers to not attach on a redirected request
++    :kwarg decompress: (optional) Whether to attempt to decompress gzip content-encoded responses
+ 
+     :returns: A tuple of (**response**, **info**). Use ``response.read()`` to read the data.
+         The **info** contains the 'status' and other meta data. When a HttpError (status >= 400)
+@@ -1793,6 +1930,17 @@ def fetch_url(module, url, data=None, headers=None, method=None,
+     if not isinstance(cookies, cookiejar.CookieJar):
+         cookies = cookiejar.LWPCookieJar()
+ 
++    if decompress and not HAS_GZIP:
++        # Do not fail the request outright, return the compressed response instead
++        decompress = False
++        warn = getattr(module, 'warn', None)
++        if callable(warn):
++            try:
++                warn('%s "decompress" has been automatically disabled to prevent a failure.'
++                     % GzipDecodedReader.missing_gzip_error())
++            except Exception:
++                pass
++
+     r = None
+     info = dict(url=url, status=-1)
+     try:
+@@ -1802,7 +1950,8 @@ def fetch_url(module, url, data=None, headers=None, method=None,
+                      url_password=password, http_agent=http_agent, force_basic_auth=force_basic_auth,
+                      follow_redirects=follow_redirects, client_cert=client_cert,
+                      client_key=client_key, cookies=cookies, use_gssapi=use_gssapi,
+-                     unix_socket=unix_socket, ca_path=ca_path, unredirected_headers=unredirected_headers)
++                     unix_socket=unix_socket, ca_path=ca_path, unredirected_headers=unredirected_headers,
++                     decompress=decompress)
+         # Lowercase keys, to conform to py2 behavior, so that py3 and py2 are predictable
+         info.update(dict((k.lower(), v) for k, v in r.info().items()))
+ 
+@@ -1884,7 +2033,7 @@ def fetch_url(module, url, data=None, headers=None, method=None,
+ 
+ def fetch_file(module, url, data=None, headers=None, method=None,
+                use_proxy=True, force=False, last_mod_time=None, timeout=10,
+-               unredirected_headers=None):
++               unredirected_headers=None, decompress=True):
+     '''Download and save a file via HTTP(S) or FTP (needs the module as parameter).
+     This is basically a wrapper around fetch_url().
+ 
+@@ -1899,6 +2048,7 @@ def fetch_file(module, url, data=None, headers=None, method=None,
+     :kwarg last_mod_time: Default: None
+     :kwarg int timeout:   Default: 10
+     :kwarg unredirected_headers: (optional) A list of headers to not attach on a redirected request
++    :kwarg decompress: (optional) Whether to attempt to decompress gzip content-encoded responses
+ 
+     :returns: A string, the path to the downloaded file.
+     '''
+@@ -1909,7 +2059,7 @@ def fetch_file(module, url, data=None, headers=None, method=None,
+     module.add_cleanup_file(fetch_temp_file.name)
+     try:
+         rsp, info = fetch_url(module, url, data, headers, method, use_proxy, force, last_mod_time, timeout,
+-                              unredirected_headers=unredirected_headers)
++                              unredirected_headers=unredirected_headers, decompress=decompress)
+         if not rsp:
+             module.fail_json(msg="Failure downloading %s, %s" % (url, info['msg']))
+         data = rsp.read(bufsize)
+diff --git a/test/units/module_utils/urls/test_gzip_decompress.py b/test/units/module_utils/urls/test_gzip_decompress.py
+new file mode 100644
+index 0000000..dd05623
+--- /dev/null
++++ b/test/units/module_utils/urls/test_gzip_decompress.py
+@@ -0,0 +1,312 @@
++# -*- coding: utf-8 -*-
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++from __future__ import absolute_import, division, print_function
++__metaclass__ = type
++
++import gzip
++import io
++import sys
++
++import pytest
++
++from ansible.module_utils import urls
++from ansible.module_utils.six import PY2, string_types
++from ansible.module_utils.urls import (GzipDecodedReader, MissingModuleError, Request, fetch_file, fetch_url,
++                                       httplib, open_url)
++
++
++py3_only = pytest.mark.skipif(PY2, reason="fake HTTPResponse based responses are only representative on Python 3")
++
++DATA = b'{"foo": "bar", "baz": [1, 2, 3]}\n' * 200
++
++
++def _compress(data):
++    buf = io.BytesIO()
++    f = gzip.GzipFile(fileobj=buf, mode='wb')
++    try:
++        f.write(data)
++    finally:
++        f.close()
++    return buf.getvalue()
++
++
++COMPRESSED = _compress(DATA)
++
++
++class Sock(io.BytesIO):
++    def makefile(self, *args, **kwargs):
++        return self
++
++
++def make_response(body, content_encoding=None):
++    lines = [
++        b'HTTP/1.1 200 OK',
++        b'Content-Type: application/json',
++        ('Content-Length: %d' % len(body)).encode('ascii'),
++    ]
++    if content_encoding is not None:
++        lines.append(('Content-Encoding: %s' % content_encoding).encode('ascii'))
++    raw = b'\r\n'.join(lines) + b'\r\n\r\n' + body
++    resp = httplib.HTTPResponse(Sock(raw), method='GET')
++    resp.begin()
++    return resp
++
++
++class FailJson(Exception):
++    def __init__(self, *args, **kwargs):
++        super(FailJson, self).__init__(*args)
++        self.kwargs = kwargs
++
++
++class FakeAnsibleModule:
++    def __init__(self, tmpdir=None):
++        self.params = {}
++        self.tmpdir = tmpdir
++        self.cleanup_files = []
++
++    def add_cleanup_file(self, path):
++        self.cleanup_files.append(path)
++
++    def fail_json(self, *args, **kwargs):
++        raise FailJson(*args, **kwargs)
++
++
++@pytest.fixture
++def urlopen_mock(mocker):
++    return mocker.patch('ansible.module_utils.urls.urllib_request.urlopen')
++
++
++@pytest.fixture
++def install_opener_mock(mocker):
++    return mocker.patch('ansible.module_utils.urls.urllib_request.install_opener')
++
++
++def test_sanity_compressed_smaller_than_decoded():
++    # Ensures a Content-Length based truncation would be detected
++    assert len(COMPRESSED) < len(DATA)
++
++
++def test_has_gzip():
++    assert urls.HAS_GZIP is True
++
++
++def test_missing_module_error_module():
++    e = MissingModuleError('msg', import_traceback='tb', module='foo')
++    assert e.module == 'foo'
++    assert e.import_traceback == 'tb'
++    assert str(e) == 'msg'
++
++    e = MissingModuleError('msg', 'tb', 'bar')
++    assert e.module == 'bar'
++
++    e = MissingModuleError('msg', import_traceback='tb')
++    assert e.import_traceback == 'tb'
++
++
++def test_GzipDecodedReader_is_gzipfile():
++    assert issubclass(GzipDecodedReader, gzip.GzipFile)
++
++
++def test_GzipDecodedReader_reads_and_closes():
++    fp = io.BytesIO(COMPRESSED)
++    reader = GzipDecodedReader(fp)
++    assert isinstance(reader, gzip.GzipFile)
++    assert reader.read() == DATA
++    reader.close()
++    assert fp.closed
++
++
++def test_GzipDecodedReader_missing_gzip_error():
++    msg = GzipDecodedReader.missing_gzip_error()
++    assert isinstance(msg, string_types)
++    assert 'gzip' in msg
++
++
++@pytest.mark.parametrize('fp', [None, 'compressed', 'object'])
++def test_GzipDecodedReader_without_gzip(mocker, fp):
++    mocker.patch('ansible.module_utils.urls.HAS_GZIP', False)
++    if fp == 'compressed':
++        fp = io.BytesIO(COMPRESSED)
++    elif fp == 'object':
++        fp = object()
++    with pytest.raises(MissingModuleError) as excinfo:
++        GzipDecodedReader(fp)
++    assert excinfo.value.module == 'gzip'
++
++
++def test_Request_defaults():
++    r = Request()
++    assert r.unredirected_headers is None
++    assert r.decompress is True
++
++
++@py3_only
++@pytest.mark.parametrize('kwargs', [{}, {'decompress': True}])
++def test_Request_open_gzip_decompress(urlopen_mock, install_opener_mock, kwargs):
++    urlopen_mock.return_value = make_response(COMPRESSED, 'gzip')
++    r = Request().open('GET', 'http://ansible.com/', **kwargs)
++    assert isinstance(r.fp, GzipDecodedReader)
++    assert r.read() == DATA
++
++
++@py3_only
++def test_Request_open_gzip_decompress_partial_reads(urlopen_mock, install_opener_mock):
++    urlopen_mock.return_value = make_response(COMPRESSED, 'gzip')
++    r = Request().open('GET', 'http://ansible.com/')
++    assert isinstance(r.fp, GzipDecodedReader)
++    chunks = []
++    for dummy in range(10000):
++        chunk = r.read(100)
++        if not chunk:
++            break
++        chunks.append(chunk)
++    assert b''.join(chunks) == DATA
++
++
++def test_Request_open_gzip_no_decompress(urlopen_mock, install_opener_mock):
++    urlopen_mock.return_value = make_response(COMPRESSED, 'gzip')
++    r = Request().open('GET', 'http://ansible.com/', decompress=False)
++    assert not isinstance(r.fp, GzipDecodedReader)
++    assert r.read() == COMPRESSED
++
++
++def test_Request_instance_decompress_false(urlopen_mock, install_opener_mock):
++    urlopen_mock.return_value = make_response(COMPRESSED, 'gzip')
++    r = Request(decompress=False).open('GET', 'http://ansible.com/')
++    assert not isinstance(r.fp, GzipDecodedReader)
++    assert r.read() == COMPRESSED
++
++
++@py3_only
++def test_Request_instance_decompress_false_overridden(urlopen_mock, install_opener_mock):
++    urlopen_mock.return_value = make_response(COMPRESSED, 'gzip')
++    r = Request(decompress=False).open('GET', 'http://ansible.com/', decompress=True)
++    assert isinstance(r.fp, GzipDecodedReader)
++    assert r.read() == DATA
++
++
++@pytest.mark.parametrize('decompress', [True, False])
++@pytest.mark.parametrize('content_encoding', [None, 'identity'])
++def test_Request_open_not_gzip(urlopen_mock, install_opener_mock, decompress, content_encoding):
++    urlopen_mock.return_value = make_response(DATA, content_encoding)
++    r = Request().open('GET', 'http://ansible.com/', decompress=decompress)
++    assert not isinstance(r.fp, GzipDecodedReader)
++    assert r.read() == DATA
++
++
++def test_Request_open_gzip_missing_gzip(urlopen_mock, install_opener_mock, mocker):
++    mocker.patch('ansible.module_utils.urls.HAS_GZIP', False)
++    urlopen_mock.return_value = make_response(COMPRESSED, 'gzip')
++    with pytest.raises(MissingModuleError) as excinfo:
++        Request().open('GET', 'http://ansible.com/')
++    assert 'gzip' in str(excinfo.value)
++
++
++def test_Request_open_fallback_new_options(urlopen_mock, install_opener_mock, mocker):
++    calls = []
++    original = Request._fallback
++
++    def recorder(self, value, fallback):
++        calls.append((value, fallback))
++        return original(self, value, fallback)
++
++    mocker.patch.object(Request, '_fallback', recorder)
++    urlopen_mock.return_value = make_response(DATA)
++
++    request = Request(ca_path='/foo/ca.pem', unredirected_headers=['X-Foo'], decompress=False)
++    request.open('GET', 'http://ansible.com/')
++    assert calls[-3:] == [(None, '/foo/ca.pem'), (None, ['X-Foo']), (None, False)]
++
++    del calls[:]
++    urlopen_mock.return_value = make_response(DATA)
++    request.open('GET', 'http://ansible.com/', unredirected_headers=['X-Bar'], decompress=True)
++    assert calls[-3:] == [(None, '/foo/ca.pem'), (['X-Bar'], ['X-Foo']), (True, False)]
++
++
++def test_Request_unredirected_headers_fallback(urlopen_mock, install_opener_mock):
++    urlopen_mock.return_value = make_response(DATA)
++    Request(unredirected_headers=['X-Foo']).open('GET', 'http://ansible.com/',
++                                                 headers={'X-Foo': 'bar', 'X-Bar': 'baz'})
++    req = urlopen_mock.call_args[0][0]
++    assert req.unredirected_hdrs.get('X-foo') == 'bar'
++    assert 'X-foo' not in req.headers
++    assert req.headers.get('X-bar') == 'baz'
++
++
++def test_open_url_passes_decompress(urlopen_mock, install_opener_mock, mocker):
++    req_mock = mocker.patch('ansible.module_utils.urls.Request.open')
++    open_url('https://ansible.com/')
++    req_mock.assert_called_once_with('GET', 'https://ansible.com/', data=None, headers=None, use_proxy=True,
++                                     force=False, last_mod_time=None, timeout=10, validate_certs=True,
++                                     url_username=None, url_password=None, http_agent=None,
++                                     force_basic_auth=False, follow_redirects='urllib2',
++                                     client_cert=None, client_key=None, cookies=None, use_gssapi=False,
++                                     unix_socket=None, ca_path=None, unredirected_headers=None, decompress=True)
++
++
++def test_open_url_passes_decompress_false(urlopen_mock, install_opener_mock, mocker):
++    req_mock = mocker.patch('ansible.module_utils.urls.Request.open')
++    open_url('https://ansible.com/', decompress=False)
++    dummy, kwargs = req_mock.call_args
++    assert kwargs['decompress'] is False
++
++
++def test_fetch_url_decompress_default(mocker):
++    open_url_mock = mocker.patch('ansible.module_utils.urls.open_url')
++    fetch_url(FakeAnsibleModule(), 'http://ansible.com/')
++    dummy, kwargs = open_url_mock.call_args
++    assert kwargs['decompress'] is True
++
++
++def test_fetch_url_decompress_false(mocker):
++    open_url_mock = mocker.patch('ansible.module_utils.urls.open_url')
++    fetch_url(FakeAnsibleModule(), 'http://ansible.com/', decompress=False)
++    dummy, kwargs = open_url_mock.call_args
++    assert kwargs['decompress'] is False
++
++
++def test_fetch_url_no_gzip_disables_decompress(mocker):
++    mocker.patch('ansible.module_utils.urls.HAS_GZIP', False)
++    open_url_mock = mocker.patch('ansible.module_utils.urls.open_url')
++    fetch_url(FakeAnsibleModule(), 'http://ansible.com/')
++    dummy, kwargs = open_url_mock.call_args
++    assert kwargs['decompress'] is False
++
++
++@pytest.mark.parametrize('kwargs, expected', [({}, True), ({'decompress': True}, True), ({'decompress': False}, False)])
++def test_fetch_file_decompress(mocker, tmpdir, kwargs, expected):
++    fetch_url_mock = mocker.patch('ansible.module_utils.urls.fetch_url',
++                                  return_value=(io.BytesIO(b'content'), {'status': 200, 'msg': 'OK'}))
++    module = FakeAnsibleModule(tmpdir=str(tmpdir))
++    path = fetch_file(module, 'http://ansible.com/foo.txt', **kwargs)
++    dummy, call_kwargs = fetch_url_mock.call_args
++    assert call_kwargs['decompress'] is expected
++    with open(path, 'rb') as f:
++        assert f.read() == b'content'
++
++
++@py3_only
++def test_urls_import_without_gzip(monkeypatch):
++    import importlib.util
++
++    path = urls.__file__
++    if path.endswith('.pyc'):
++        path = path[:-1]
++
++    monkeypatch.setitem(sys.modules, 'gzip', None)
++    with pytest.raises(ImportError):
++        __import__('gzip')
++
++    spec = importlib.util.spec_from_file_location('_ansible_urls_without_gzip', path)
++    mod = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(mod)
++
++    assert mod.HAS_GZIP is False
++    assert hasattr(mod, 'GzipDecodedReader')
++    assert hasattr(mod, 'MissingModuleError')
++
++    for fp in (None, io.BytesIO(COMPRESSED), object()):
++        with pytest.raises(mod.MissingModuleError) as excinfo:
++            mod.GzipDecodedReader(fp)
++        assert excinfo.value.module == 'gzip'

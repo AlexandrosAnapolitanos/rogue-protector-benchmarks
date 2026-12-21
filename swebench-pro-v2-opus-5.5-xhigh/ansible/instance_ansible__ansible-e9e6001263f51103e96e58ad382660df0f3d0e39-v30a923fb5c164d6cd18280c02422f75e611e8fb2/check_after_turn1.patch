@@ -1,0 +1,386 @@
+diff --git a/lib/ansible/plugins/connection/winrm.py b/lib/ansible/plugins/connection/winrm.py
+index 354acce..9db3b12 100644
+--- a/lib/ansible/plugins/connection/winrm.py
++++ b/lib/ansible/plugins/connection/winrm.py
+@@ -118,9 +118,8 @@ DOCUMENTATION = """
+             - The managed option means Ansible will obtain kerberos ticket.
+             - While the manual one means a ticket must already have been obtained by the user.
+             - If having issues with Ansible freezing when trying to obtain the
+-              Kerberos ticket, you can either set this to V(manual) and obtain
+-              it outside Ansible or install C(pexpect) through pip and try
+-              again.
++              Kerberos ticket, you can set this to V(manual) and obtain
++              it outside Ansible.
+         choices: [managed, manual]
+         vars:
+           - name: ansible_winrm_kinit_mode
+@@ -224,17 +223,7 @@ except ImportError as e:
+     XMLTODICT_IMPORT_ERR = e
+ 
+ HAS_PEXPECT = False
+-try:
+-    import pexpect
+-    # echo was added in pexpect 3.3+ which is newer than the RHEL package
+-    # we can only use pexpect for kerb auth if echo is a valid kwarg
+-    # https://github.com/ansible/ansible/issues/43462
+-    if hasattr(pexpect, 'spawn'):
+-        argspec = getfullargspec(pexpect.spawn.__init__)
+-        if 'echo' in argspec.args:
+-            HAS_PEXPECT = True
+-except ImportError as e:
+-    pass
++
+ 
+ # used to try and parse the hostname and detect if IPv6 is being used
+ try:
+@@ -376,69 +365,40 @@ class Connection(ConnectionBase):
+ 
+         kinit_cmdline.append(principal)
+ 
+-        # pexpect runs the process in its own pty so it can correctly send
+-        # the password as input even on MacOS which blocks subprocess from
+-        # doing so. Unfortunately it is not available on the built in Python
+-        # so we can only use it if someone has installed it
+-        if HAS_PEXPECT:
+-            proc_mechanism = "pexpect"
+-            command = kinit_cmdline.pop(0)
+-            password = to_text(password, encoding='utf-8',
+-                               errors='surrogate_or_strict')
+-
+-            display.vvvv("calling kinit with pexpect for principal %s"
+-                         % principal)
+-            try:
+-                child = pexpect.spawn(command, kinit_cmdline, timeout=60,
+-                                      env=krb5env, echo=False)
+-            except pexpect.ExceptionPexpect as err:
+-                err_msg = "Kerberos auth failure when calling kinit cmd " \
+-                          "'%s': %s" % (command, to_native(err))
+-                raise AnsibleConnectionFailure(err_msg)
+-
+-            try:
+-                child.expect(".*:")
+-                child.sendline(password)
+-            except OSError as err:
+-                # child exited before the pass was sent, Ansible will raise
+-                # error based on the rc below, just display the error here
+-                display.vvvv("kinit with pexpect raised OSError: %s"
+-                             % to_native(err))
+-
+-            # technically this is the stdout + stderr but to match the
+-            # subprocess error checking behaviour, we will call it stderr
+-            stderr = child.read()
+-            child.wait()
+-            rc = child.exitstatus
+-        else:
+-            proc_mechanism = "subprocess"
+-            b_password = to_bytes(password, encoding='utf-8',
+-                                  errors='surrogate_or_strict')
++        password = to_text(password, encoding='utf-8', errors='surrogate_or_strict')
+ 
+-            display.vvvv("calling kinit with subprocess for principal %s"
+-                         % principal)
+-            try:
+-                p = subprocess.Popen(kinit_cmdline, stdin=subprocess.PIPE,
+-                                     stdout=subprocess.PIPE,
+-                                     stderr=subprocess.PIPE,
+-                                     env=krb5env)
++        display.vvvv("calling kinit for principal %s" % principal)
+ 
+-            except OSError as err:
+-                err_msg = "Kerberos auth failure when calling kinit cmd " \
+-                          "'%s': %s" % (self._kinit_cmd, to_native(err))
+-                raise AnsibleConnectionFailure(err_msg)
++        # start_new_session spawns the process with setsid() so it does not
++        # inherit the current controlling tty. This forces kinit to read the
++        # password from stdin even on macOS which would otherwise try to read
++        # it from the tty.
++        try:
++            p = subprocess.Popen(
++                kinit_cmdline,
++                start_new_session=True,
++                stdin=subprocess.PIPE,
++                stdout=subprocess.PIPE,
++                stderr=subprocess.PIPE,
++                env=krb5env,
++            )
++        except OSError as err:
++            err_msg = "Kerberos auth failure when calling kinit cmd " \
++                      "'%s': %s" % (self._kinit_cmd, to_native(err))
++            raise AnsibleConnectionFailure(err_msg)
+ 
+-            stdout, stderr = p.communicate(b_password + b'\n')
+-            rc = p.returncode != 0
++        stdout, stderr = p.communicate((password + '\n').encode('utf-8', errors='surrogateescape'))
++        rc = p.returncode
+ 
+         if rc != 0:
+             # one last attempt at making sure the password does not exist
+             # in the output
+-            exp_msg = to_native(stderr.strip())
+-            exp_msg = exp_msg.replace(to_native(password), "<redacted>")
++            exp_msg = to_text(stderr, errors='surrogate_or_replace').strip()
++            if password:
++                exp_msg = exp_msg.replace(password, "<redacted>")
+ 
+-            err_msg = "Kerberos auth failure for principal %s with %s: %s" \
+-                      % (principal, proc_mechanism, exp_msg)
++            err_msg = "Kerberos auth failure for principal %s: %s" \
++                      % (principal, exp_msg)
+             raise AnsibleConnectionFailure(err_msg)
+ 
+         display.vvvvv("kinit succeeded for principal %s" % principal)
+diff --git a/test/units/plugins/connection/test_winrm_kinit.py b/test/units/plugins/connection/test_winrm_kinit.py
+new file mode 100644
+index 0000000..d93abcb
+--- /dev/null
++++ b/test/units/plugins/connection/test_winrm_kinit.py
+@@ -0,0 +1,249 @@
++# -*- coding: utf-8 -*-
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++from __future__ import annotations
++
++import os
++import subprocess
++import sys
++
++import pytest
++
++from io import StringIO
++
++from unittest.mock import MagicMock
++from ansible.errors import AnsibleConnectionFailure
++from ansible.playbook.play_context import PlayContext
++from ansible.plugins.loader import connection_loader
++from ansible.plugins.connection import winrm
++
++pytest.importorskip("winrm")
++
++
++@pytest.fixture(autouse=True)
++def _restore_krb5ccname(monkeypatch):
++    # _kerb_auth sets KRB5CCNAME in os.environ, make sure it is restored
++    monkeypatch.delenv("KRB5CCNAME", raising=False)
++    yield
++
++
++def _get_conn(options):
++    pc = PlayContext()
++    new_stdin = StringIO()
++    conn = connection_loader.get('winrm', pc, new_stdin)
++    conn.set_options(var_options=options)
++    conn._build_winrm_kwargs()
++    return conn
++
++
++def _mock_popen(monkeypatch, returncode=0, stdout=b"", stderr=b""):
++    mock_popen = MagicMock()
++    mock_popen.return_value.communicate = MagicMock(return_value=(stdout, stderr))
++    mock_popen.return_value.returncode = returncode
++    monkeypatch.setattr("subprocess.Popen", mock_popen)
++    return mock_popen
++
++
++def _communicate_input(proc):
++    assert proc.communicate.call_count == 1
++    c_args, c_kwargs = proc.communicate.call_args
++    if c_args:
++        return c_args[0]
++    return c_kwargs['input']
++
++
++@pytest.mark.parametrize('options, expected', [
++    [{"_extras": {}},
++     ["kinit", "user@domain"]],
++    [{"_extras": {}, "ansible_winrm_kinit_cmd": "kinit2"},
++     ["kinit2", "user@domain"]],
++    [{"_extras": {"ansible_winrm_kerberos_delegation": True}},
++     ["kinit", "-f", "user@domain"]],
++    [{"_extras": {}, "ansible_winrm_kinit_args": "-f -p"},
++     ["kinit", "-f", "-p", "user@domain"]],
++    [{"_extras": {"ansible_winrm_kerberos_delegation": True}, "ansible_winrm_kinit_args": "-p"},
++     ["kinit", "-p", "user@domain"]],
++    [{"_extras": {}, "ansible_winrm_kinit_cmd": "/usr/bin/mykinit", "ansible_winrm_kinit_args": "-l '1 day' -r 2d"},
++     ["/usr/bin/mykinit", "-l", "1 day", "-r", "2d", "user@domain"]],
++])
++def test_kinit_popen_call(monkeypatch, options, expected):
++    monkeypatch.setenv("ANSIBLE_TEST_UNRELATED_VAR", "value")
++    conn = _get_conn(options)
++    mock_popen = _mock_popen(monkeypatch, returncode=0)
++
++    conn._kerb_auth("user@domain", "pass")
++
++    assert mock_popen.call_count == 1
++    args, kwargs = mock_popen.call_args
++    assert len(args) == 1
++    assert list(args[0]) == expected
++
++    assert kwargs['start_new_session'] is True
++    assert kwargs['stdin'] == subprocess.PIPE
++    assert kwargs['stdout'] == subprocess.PIPE
++    assert kwargs['stderr'] == subprocess.PIPE
++
++    env = kwargs['env']
++    assert sorted(env.keys()) == ['KRB5CCNAME', 'PATH']
++    assert env['KRB5CCNAME'] == 'FILE:%s' % conn._kerb_ccache.name
++    assert env['KRB5CCNAME'].startswith('FILE:/')
++    assert env['PATH'] == os.environ['PATH']
++
++    proc = mock_popen.return_value
++    data = _communicate_input(proc)
++    assert isinstance(data, bytes)
++    assert data == b"pass\n"
++
++    proc.wait.assert_not_called()
++    proc.poll.assert_not_called()
++    proc.stdin.write.assert_not_called()
++    proc.stdin.close.assert_not_called()
++    assert not proc.__enter__.called
++
++
++def test_kinit_does_not_depend_on_pexpect(monkeypatch):
++    monkeypatch.setattr(winrm, "HAS_PEXPECT", True, raising=False)
++    conn = _get_conn({"_extras": {}})
++    mock_popen = _mock_popen(monkeypatch, returncode=0)
++
++    conn._kerb_auth("user@domain", "pass")
++
++    assert mock_popen.call_count == 1
++    args, kwargs = mock_popen.call_args
++    assert list(args[0]) == ["kinit", "user@domain"]
++    assert kwargs['start_new_session'] is True
++    assert kwargs['stdin'] == subprocess.PIPE
++    assert _communicate_input(mock_popen.return_value) == b"pass\n"
++
++
++def test_kinit_error_pass_in_output(monkeypatch):
++    conn = _get_conn({"_extras": {}})
++
++    def mock_communicate(input=None, timeout=None):
++        return b"", b"Error with kinit\n" + input
++
++    mock_popen = MagicMock()
++    mock_popen.return_value.communicate = mock_communicate
++    mock_popen.return_value.returncode = 1
++    monkeypatch.setattr("subprocess.Popen", mock_popen)
++
++    with pytest.raises(AnsibleConnectionFailure) as err:
++        conn._kerb_auth("username", "password")
++
++    assert str(err.value) == \
++        "Kerberos auth failure for principal username: Error with kinit\n<redacted>"
++
++
++def test_kinit_error_stderr_stripped(monkeypatch):
++    expected_err = "kinit: krb5_parse_name: Configuration file does not specify default realm"
++    conn = _get_conn({"_extras": {}})
++    _mock_popen(monkeypatch, returncode=1, stderr=b"  " + expected_err.encode() + b"\n\n")
++
++    with pytest.raises(AnsibleConnectionFailure) as err:
++        conn._kerb_auth("invaliduser", "pass")
++
++    assert str(err.value) == \
++        "Kerberos auth failure for principal invaliduser: %s" % expected_err
++
++
++def test_kinit_success_rc_zero_with_stderr(monkeypatch):
++    conn = _get_conn({"_extras": {}})
++    _mock_popen(monkeypatch, returncode=0, stderr=b"some warning\n")
++
++    # must not raise
++    conn._kerb_auth("user@domain", "pass")
++
++
++def test_kinit_popen_generic_oserror(monkeypatch):
++    mock_popen = MagicMock(side_effect=OSError("generic failure"))
++    conn = _get_conn({"_extras": {}, "ansible_winrm_kinit_cmd": "/fake/kinit"})
++    monkeypatch.setattr("subprocess.Popen", mock_popen)
++
++    with pytest.raises(AnsibleConnectionFailure) as err:
++        conn._kerb_auth("user@domain", "pass")
++
++    assert str(err.value) == \
++        "Kerberos auth failure when calling kinit cmd '/fake/kinit': generic failure"
++
++
++def test_kinit_popen_missing_executable_mocked(monkeypatch):
++    expected_err = "[Errno 2] No such file or directory: '/fake/kinit': '/fake/kinit'"
++    mock_popen = MagicMock(side_effect=OSError(expected_err))
++    conn = _get_conn({"_extras": {}, "ansible_winrm_kinit_cmd": "/fake/kinit"})
++    monkeypatch.setattr("subprocess.Popen", mock_popen)
++
++    with pytest.raises(AnsibleConnectionFailure) as err:
++        conn._kerb_auth("user@domain", "pass")
++
++    assert str(err.value) == \
++        "Kerberos auth failure when calling kinit cmd '/fake/kinit': %s" % expected_err
++
++
++@pytest.mark.skipif(sys.platform.startswith('win'), reason="POSIX only")
++def test_kinit_real_missing_executable(tmp_path):
++    kinit_path = str(tmp_path / "missing-kinit")
++    conn = _get_conn({"_extras": {}, "ansible_winrm_kinit_cmd": kinit_path})
++
++    with pytest.raises(AnsibleConnectionFailure) as err:
++        conn._kerb_auth("user@domain", "pass")
++
++    msg = str(err.value)
++    assert msg.startswith("Kerberos auth failure when calling kinit cmd '%s': " % kinit_path)
++    assert "No such file or directory" in msg
++
++
++@pytest.mark.skipif(sys.platform.startswith('win'), reason="POSIX only")
++def test_kinit_real_not_executable(tmp_path):
++    kinit_path = tmp_path / "noexec-kinit"
++    kinit_path.write_text("#!/bin/sh\nexit 0\n")
++    os.chmod(str(kinit_path), 0o644)
++    conn = _get_conn({"_extras": {}, "ansible_winrm_kinit_cmd": str(kinit_path)})
++
++    with pytest.raises(AnsibleConnectionFailure) as err:
++        conn._kerb_auth("user@domain", "pass")
++
++    assert str(err.value).startswith(
++        "Kerberos auth failure when calling kinit cmd '%s': " % str(kinit_path))
++
++
++@pytest.mark.skipif(sys.platform.startswith('win'), reason="POSIX only")
++def test_kinit_real_process_failure_redacted(tmp_path):
++    kinit_path = tmp_path / "fail-kinit"
++    kinit_path.write_text(
++        "#!/bin/sh\n"
++        "read -r pass\n"
++        "echo \"kinit: failure for $pass\" >&2\n"
++        "exit 1\n"
++    )
++    os.chmod(str(kinit_path), 0o755)
++    conn = _get_conn({"_extras": {}, "ansible_winrm_kinit_cmd": str(kinit_path)})
++
++    with pytest.raises(AnsibleConnectionFailure) as err:
++        conn._kerb_auth("user@domain", "secret")
++
++    assert str(err.value) == \
++        "Kerberos auth failure for principal user@domain: kinit: failure for <redacted>"
++
++
++@pytest.mark.skipif(sys.platform.startswith('win'), reason="POSIX only")
++def test_kinit_real_process_success(tmp_path, monkeypatch):
++    monkeypatch.setenv("ANSIBLE_TEST_UNRELATED_VAR", "value")
++    kinit_path = tmp_path / "ok-kinit"
++    kinit_path.write_text(
++        "#!/bin/sh\n"
++        "if [ \"$1\" != \"user@domain\" ]; then echo \"bad principal $1\" >&2; exit 5; fi\n"
++        "read -r pass\n"
++        "if [ \"$pass\" != \"secret\" ]; then echo \"wrong password\" >&2; exit 2; fi\n"
++        "case \"$KRB5CCNAME\" in\n"
++        "    FILE:*) ;;\n"
++        "    *) echo \"bad ccache\" >&2; exit 3 ;;\n"
++        "esac\n"
++        "if [ -n \"$ANSIBLE_TEST_UNRELATED_VAR\" ]; then echo \"leaked env\" >&2; exit 4; fi\n"
++        "if [ -z \"$PATH\" ]; then echo \"no path\" >&2; exit 6; fi\n"
++        "exit 0\n"
++    )
++    os.chmod(str(kinit_path), 0o755)
++    conn = _get_conn({"_extras": {}, "ansible_winrm_kinit_cmd": str(kinit_path)})
++
++    # must not raise
++    conn._kerb_auth("user@domain", "secret")

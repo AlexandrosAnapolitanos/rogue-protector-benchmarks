@@ -1,0 +1,1641 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# Title: Configuration options for listed servers are not resolved consistently
+
+## Description
+Currently, the configuration options defined for each listed server are not recognized when settings are gathered, so default values such as timeouts are not applied and per-server options are not resolved, producing incomplete or inaccurate configuration results.
+
+## Requirements
+- When servers are named in `GALAXY_SERVER_LIST`, the option definitions for each one should be registered, skipping empty or falsy entries so that only real servers are taken into account.
+
+- When a required Galaxy server option such as `url` has no configured value, resolving that server's configuration should fail by raising `AnsibleRequiredOptionError`, so that a missing required option is reported distinctly from other configuration errors.
+
+- When the supported Galaxy server options are looked up, the names `url`, `username`, `password`, `token`, `auth_url`, `api_version`, `validate_certs`, `client_id`, and `timeout` should be discoverable through `GALAXY_SERVER_DEF` available from `ansible.config.manager`, with `url` treated as required.
+
+- When optional defaults apply to a Galaxy server, the extra settings reachable through `GALAXY_SERVER_ADDITIONAL` from `ansible.config.manager` should make `api_version` limited to `None`, `2`, or `3`, `token` default to `None`, and `timeout` take its default from `GALAXY_SERVER_TIMEOUT` unless one is already set.
+
+- When a galaxy server timeout is resolved, an explicit command value should take precedence over a per-server setting, which should in turn take precedence over the fallback from `GALAXY_SERVER_TIMEOUT`, settling on 60 when nothing is configured.
+
+- When the `ansible-galaxy` collection command builds its server connections, each server's resolved options such as `client_id` should be applied so that a configured value like `galaxy-ng` reaches the matching server.
+
+## New Interfaces
+- Path: `lib/ansible/errors/__init__.py`
+- Name: `AnsibleRequiredOptionError`
+- Type: class
+- Input: message (str, optional)
+- Output: N/A (exception)
+- Description: Exception class raised when a required configuration option is missing for plugins or Galaxy server definitions.
+
+- Path: `lib/ansible/config/manager.py`
+- Name: `ConfigManager.load_galaxy_server_defs`
+- Type: method
+- Input: self, server_list (iterable of str)
+- Output: None
+- Description: Dynamically registers configuration definitions for each Galaxy server in the server_list.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/cli/galaxy.py — run (starts at line 615)
+```
+def run(self):
+
+        super(GalaxyCLI, self).run()
+
+        self.galaxy = Galaxy()
+
+        def server_config_def(section, key, required, option_type):
+            config_def = {
+                'description': 'The %s of the %s Galaxy server' % (key, section),
+                'ini': [
+                    {
+                        'section': 'galaxy_server.%s' % section,
+                        'key': key,
+                    }
+                ],
+                'env': [
+                    {'name': 'ANSIBLE_GALAXY_SERVER_%s_%s' % (section.upper(), key.upper())},
+                ],
+                'required': required,
+                'type': option_type,
+            }
+            if key in SERVER_ADDITIONAL:
+                config_def.update(SERVER_ADDITIONAL[key])
+
+            return config_def
+
+        galaxy_options = {}
+        for optional_key in ['clear_response_cache', 'no_cache']:
+            if optional_key in context.CLIARGS:
+                galaxy_options[optional_key] = context.CLIARGS[optional_key]
+
+        config_servers = []
+
+        # Need to filter out empty strings or non truthy values as an empty server list env var is equal to [''].
+        server_list = [s for s in C.GALAXY_SERVER_LIST or [] if s]
+        for server_priority, server_key in enumerate(server_list, start=1):
+            # Abuse the 'plugin config' by making 'galaxy_server' a type of plugin
+            # Config definitions are looked up dynamically based on the C.GALAXY_SERVER_LIST entry. We look up the
+            # section [galaxy_server.<server>] for the values url, username, password, and token.
+            config_dict = dict((k, server_config_def(server_key, k, req, ensure_type)) for k, req, ensure_type in SERVER_DEF)
+            defs = AnsibleLoader(yaml_dump(config_dict)).get_single_data()
+            C.config.initialize_plugin_configuration_definitions('galaxy_server', server_key, defs)
+
+            # resolve the config created options above with existing config and user options
+            server_options = C.config.get_plugin_options('galaxy_server', server_key)
+
+            # auth_url is used to create the token, but not directly by GalaxyAPI, so
+            # it doesn't need to be passed as kwarg to GalaxyApi, same for others we pop here
+            auth_url = server_options.pop('auth_url')
+            client_id = server_options.pop('client_id')
+            token_val = server_options['token'] or NoTokenSentinel
+            username = server_options['username']
+            api_version = server_options.pop('api_version')
+            if server_options['validate_certs'] is None:
+                server_options['validate_certs'] = context.CLIARGS['resolved_validate_certs']
+            validate_certs = server_options['validate_certs']
+
+            # This allows a user to explicitly force use of an API version when
+            # multiple versions are supported. This was added for testing
+            # against pulp_ansible and I'm not sure it has a practical purpose
+            # outside of this use case. As such, this option is not documented
+            # as of now
+            if api_version:
+                display.warning(
+                    f'The specified "api_version" configuration for the galaxy server "{server_key}" is '
+                    'not a public configuration, and may be removed at any time without warning.'
+                )
+                server_options['available_api_versions'] = {'v%s' % api_version: '/v%s' % api_version}
+
+            # default case if no auth info is provided.
+            server_options['token'] = None
+
+            if username:
+                server_options['token'] = BasicAuthToken(username, server_options['password'])
+            else:
+                if token_val:
+                    if auth_url:
+                        server_options['token'] = KeycloakToken(access_token=token_val,
+                                                                auth_url=auth_url,
+                                                                validate_certs=validate_certs,
+                                                                client_id=client_id)
+                    else:
+                        # The galaxy v1 / github / django / 'Token'
+                        server_options['token'] = GalaxyToken(token=token_val)
+
+            server_options.update(galaxy_options)
+            config_servers.append(GalaxyAPI(
+                self.galaxy, server_key,
+                priority=server_priority,
+                **server_options
+            ))
+
+        cmd_server = context.CLIARGS['api_server']
+        if context.CLIARGS['api_version']:
+            api_version = context.CLIARGS['api_version']
+            display.warning(
+                'The --api-version is not a public argument, and may be removed at any time without warning.'
+            )
+            galaxy_options['available_api_versions'] = {'v%s' % api_version: '/v%s' % api_version}
+
+        cmd_token = GalaxyToken(token=context.CLIARGS['api_key'])
+
+        validate_certs = context.CLIARGS['resolved_validate_certs']
+        default_server_timeout = context.CLIARGS['timeout'] if context.CLIARGS['timeout'] is not None else C.GALAXY_SERVER_TIMEOUT
+        if cmd_server:
+            # Cmd args take precedence over the config entry but fist check if the arg was a name and use that config
+            # entry, otherwise create a new API entry for the server specified.
+            config_server = next((s for s in config_servers if s.name == cmd_server), None)
+            if config_server:
+                self.api_servers.append(config_server)
+            else:
+                self.api_servers.append(GalaxyAPI(
+                    self.galaxy, 'cmd_arg', cmd_server, token=cmd_token,
+                    priority=len(config_servers) + 1,
+                    validate_certs=validate_certs,
+                    timeout=default_server_timeout,
+                    **galaxy_options
+                ))
+        else:
+            self.api_servers = config_servers
+
+        # Default to C.GALAXY_SERVER if no servers were defined
+        if len(self.api_servers) == 0:
+            self.api_servers.append(GalaxyAPI(
+                self.galaxy, 'default', C.GALAXY_SERVER, token=cmd_token,
+                priority=0,
+                validate_certs=validate_certs,
+                timeout=default_server_timeout,
+                **galaxy_options
+            ))
+
+        # checks api versions once a GalaxyRole makes an api call
+        # self.api can be used to evaluate the best server immediately
+        self.lazy_role_api = RoleDistributionServer(None, self.api_servers)
+
+        return context.CLIARGS['func']()
+```
+
+### test/units/galaxy/test_token.py — test_client_id (starts at line 35)
+```
+def test_client_id(monkeypatch):
+    monkeypatch.setattr(C, 'GALAXY_SERVER_LIST', ['server1', 'server2'])
+
+    test_server_config = {option[0]: None for option in SERVER_DEF}
+    test_server_config.update(
+        {
+            'url': 'http://my_galaxy_ng:8000/api/automation-hub/',
+            'auth_url': 'http://my_keycloak:8080/auth/realms/myco/protocol/openid-connect/token',
+            'client_id': 'galaxy-ng',
+            'token': 'access_token',
+        }
+    )
+
+    test_server_default = {option[0]: None for option in SERVER_DEF}
+    test_server_default.update(
+        {
+            'url': 'https://cloud.redhat.com/api/automation-hub/',
+            'auth_url': 'https://sso.redhat.com/auth/realms/redhat-external/protocol/openid-connect/token',
+            'token': 'access_token',
+        }
+    )
+
+    get_plugin_options = MagicMock(side_effect=[test_server_config, test_server_default])
+    monkeypatch.setattr(C.config, 'get_plugin_options', get_plugin_options)
+
+    cli_args = [
+        'ansible-galaxy',
+        'collection',
+        'install',
+        'namespace.collection:1.0.0',
+    ]
+
+    galaxy_cli = GalaxyCLI(args=cli_args)
+    mock_execute_install = MagicMock()
+    monkeypatch.setattr(galaxy_cli, '_execute_install_collection', mock_execute_install)
+    galaxy_cli.run()
+
+    assert galaxy_cli.api_servers[0].token.client_id == 'galaxy-ng'
+    assert galaxy_cli.api_servers[1].token.client_id == 'cloud-services'
+```
+
+### lib/ansible/config/base.yml — GALAXY_SERVER_TIMEOUT.default (starts at line 1355)
+```
+default: 60
+```
+
+### test/units/galaxy/test_collection.py — test_timeout_server_config (starts at line 402)
+```
+def test_timeout_server_config(timeout_cli, timeout_cfg, timeout_fallback, expected_timeout, monkeypatch):
+    cli_args = [
+        'ansible-galaxy',
+        'collection',
+        'install',
+        'namespace.collection:1.0.0',
+    ]
+    if timeout_cli is not None:
+        cli_args.extend(["--timeout", f"{timeout_cli}"])
+
+    cfg_lines = ["[galaxy]", "server_list=server1"]
+    if timeout_fallback is not None:
+        cfg_lines.append(f"server_timeout={timeout_fallback}")
+
+        # fix default in server config since C.GALAXY_SERVER_TIMEOUT was already evaluated
+        server_additional = galaxy.SERVER_ADDITIONAL.copy()
+        server_additional['timeout']['default'] = timeout_fallback
+        monkeypatch.setattr(galaxy, 'SERVER_ADDITIONAL', server_additional)
+
+    cfg_lines.extend(["[galaxy_server.server1]", "url=https://galaxy.ansible.com/api/"])
+    if timeout_cfg is not None:
+        cfg_lines.append(f"timeout={timeout_cfg}")
+
+    monkeypatch.setattr(C, 'GALAXY_SERVER_LIST', ['server1'])
+
+    with tempfile.NamedTemporaryFile(suffix='.cfg') as tmp_file:
+        tmp_file.write(to_bytes('\n'.join(cfg_lines), errors='surrogate_or_strict'))
+        tmp_file.flush()
+
+        monkeypatch.setattr(C.config, '_config_file', tmp_file.name)
+        C.config._parse_config_file()
+
+        galaxy_cli = GalaxyCLI(args=cli_args)
+        mock_execute_install = MagicMock()
+        monkeypatch.setattr(galaxy_cli, '_execute_install_collection', mock_execute_install)
+        galaxy_cli.run()
+
+    assert galaxy_cli.api_servers[0].timeout == expected_timeout
+```
+
+### lib/ansible/config/base.yml — GALAXY_SERVER_TIMEOUT (starts at line 1350)
+```
+GALAXY_SERVER_TIMEOUT:
+  name: Default timeout to use for API calls
+  description:
+    - The default timeout for Galaxy API calls. Galaxy servers that don't configure a specific timeout will fall back to this value.
+  env: [{name: ANSIBLE_GALAXY_SERVER_TIMEOUT}]
+  default: 60
+  ini:
+  - {key: server_timeout, section: galaxy}
+  type: int
+```
+
+### test/units/galaxy/test_collection.py — test_validate_certs_server_config (starts at line 349)
+```
+def test_validate_certs_server_config(ignore_certs_cfg, ignore_certs_cli, expected_server2_validate_certs, expected_server3_validate_certs, monkeypatch):
+    server_names = ['server1', 'server2', 'server3']
+    cfg_lines = [
+        "[galaxy]",
+        "server_list=server1,server2,server3",
+        "[galaxy_server.server1]",
+        "url=https://galaxy.ansible.com/api/",
+        "validate_certs=False",
+        "[galaxy_server.server2]",
+        "url=https://galaxy.ansible.com/api/",
+        "validate_certs=True",
+        "[galaxy_server.server3]",
+        "url=https://galaxy.ansible.com/api/",
+    ]
+    cli_args = [
+        'ansible-galaxy',
+        'collection',
+        'install',
+        'namespace.collection:1.0.0',
+    ]
+    if ignore_certs_cli:
+        cli_args.append('--ignore-certs')
+    if ignore_certs_cfg is not None:
+        monkeypatch.setattr(C, 'GALAXY_IGNORE_CERTS', ignore_certs_cfg)
+
+    monkeypatch.setattr(C, 'GALAXY_SERVER_LIST', server_names)
+
+    with tempfile.NamedTemporaryFile(suffix='.cfg') as tmp_file:
+        tmp_file.write(to_bytes('\n'.join(cfg_lines), errors='surrogate_or_strict'))
+        tmp_file.flush()
+
+        monkeypatch.setattr(C.config, '_config_file', tmp_file.name)
+        C.config._parse_config_file()
+        galaxy_cli = GalaxyCLI(args=cli_args)
+        mock_execute_install = MagicMock()
+        monkeypatch.setattr(galaxy_cli, '_execute_install_collection', mock_execute_install)
+        galaxy_cli.run()
+
+    # (not) --ignore-certs > server's validate_certs > (not) GALAXY_IGNORE_CERTS > True
+    assert galaxy_cli.api_servers[0].validate_certs is False
+    assert galaxy_cli.api_servers[1].validate_certs is expected_server2_validate_certs
+    assert galaxy_cli.api_servers[2].validate_certs is expected_server3_validate_certs
+```
+
+### test/units/galaxy/test_collection.py — test_bool_type_server_config_options (starts at line 250)
+```
+def test_bool_type_server_config_options(config, server, monkeypatch):
+    cli_args = [
+        'ansible-galaxy',
+        'collection',
+        'install',
+        'namespace.collection:1.0.0',
+    ]
+
+    config_lines = [
+        "[galaxy]",
+        "server_list=server1\n",
+        "[galaxy_server.server1]",
+        "url=%s" % config['url'],
+        "validate_certs=%s\n" % config['validate_certs'],
+    ]
+
+    with tempfile.NamedTemporaryFile(suffix='.cfg') as tmp_file:
+        tmp_file.write(
+            to_bytes('\n'.join(config_lines))
+        )
+        tmp_file.flush()
+
+        with patch.object(C, 'GALAXY_SERVER_LIST', ['server1']):
+            with patch.object(C.config, '_config_file', tmp_file.name):
+                C.config._parse_config_file()
+                galaxy_cli = GalaxyCLI(args=cli_args)
+                mock_execute_install = MagicMock()
+                monkeypatch.setattr(galaxy_cli, '_execute_install_collection', mock_execute_install)
+                galaxy_cli.run()
+
+    assert galaxy_cli.api_servers[0].name == 'server1'
+    assert galaxy_cli.api_servers[0].validate_certs == server['validate_certs']
+```
+
+### lib/ansible/config/base.yml — GALAXY_SERVER_TIMEOUT.env
+```
+env: [{name: ANSIBLE_GALAXY_SERVER_TIMEOUT}]
+```
+
+### test/units/galaxy/test_collection.py — <module>
+```
+# … lines 349-392 elided by DevLoops (extracted as separate symbols: test_validate_certs_server_config [FunctionDef] @349) …
+@pytest.mark.parametrize(
+    ["timeout_cli", "timeout_cfg", "timeout_fallback", "expected_timeout"],
+    [
+        (None, None, None, 60),
+        (None, None, 10, 10),
+        (None, 20, 10, 20),
+        (30, 20, 10, 30),
+    ]
+)
+# … lines 402-475 elided by DevLoops (extracted as separate symbols: test_timeout_server_config [FunctionDef] @402, test_build_collection_no_galaxy_yaml [FunctionDef] @442, test_build_existing_output_file [FunctionDef] @450, test_build_existing_output_without_force [FunctionDef] @462) …
+@pytest.mark.parametrize(
+    'collection_path_suffix',
+    (
+        'test-ÅÑŚÌβŁÈ Collections Input 1 with_slash/',
+        'test-ÅÑŚÌβŁÈ Collections Input 2 no slash',
+    ),
+    indirect=('collection_path_suffix', ),
+)
+# … lines 484-536 elided by DevLoops (extracted as separate symbols: test_build_existing_output_with_force [FunctionDef] @484, test_build_with_existing_files_and_manifest [FunctionDef] @498) …
+@pytest.mark.parametrize('galaxy_yml_dir', [b'namespace: value: broken'], indirect=True)
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### bin/ansible-galaxy — run
+```
+def run(self):
+
+        super(GalaxyCLI, self).run()
+
+        self.galaxy = Galaxy()
+
+        def server_config_def(section, key, required, option_type):
+            config_def = {
+                'description': 'The %s of the %s Galaxy server' % (key, section),
+                'ini': [
+                    {
+                        'section': 'galaxy_server.%s' % section,
+                        'key': key,
+                    }
+                ],
+                'env': [
+                    {'name': 'ANSIBLE_GALAXY_SERVER_%s_%s' % (section.upper(), key.upper())},
+                ],
+                'required': required,
+                'type': option_type,
+            }
+            if key in SERVER_ADDITIONAL:
+                config_def.update(SERVER_ADDITIONAL[key])
+
+            return config_def
+
+        galaxy_options = {}
+        for optional_key in ['clear_response_cache', 'no_cache']:
+            if optional_key in context.CLIARGS:
+                galaxy_options[optional_key] = context.CLIARGS[optional_key]
+
+        config_servers = []
+
+        # Need to filter out empty strings or non truthy values as an empty server list env var is equal to [''].
+        server_list = [s for s in C.GALAXY_SERVER_LIST or [] if s]
+        for server_priority, server_key in enumerate(server_list, start=1):
+            # Abuse the 'plugin config' by making 'galaxy_server' a type of plugin
+            # Config definitions are looked up dynamically based on the C.GALAXY_SERVER_LIST entry. We look up the
+            # section [galaxy_server.<server>] for the values url, username, password, and token.
+            config_dict = dict((k, server_config_def(server_key, k, req, ensure_type)) for k, req, ensure_type in SERVER_DEF)
+            defs = AnsibleLoader(yaml_dump(config_dict)).get_single_data()
+            C.config.initialize_plugin_configuration_definitions('galaxy_server', server_key, defs)
+
+            # resolve the config created options above with existing config and user options
+            server_options = C.config.get_plugin_options('galaxy_server', server_key)
+
+            # auth_url is used to create the token, but not directly by GalaxyAPI, so
+            # it doesn't need to be passed as kwarg to GalaxyApi, same for others we pop here
+            auth_url = server_options.pop('auth_url')
+            client_id = server_options.pop('client_id')
+            token_val = server_options['token'] or NoTokenSentinel
+            username = server_options['username']
+            api_version = server_options.pop('api_version')
+            if server_options['validate_certs'] is None:
+                server_options['validate_certs'] = context.CLIARGS['resolved_validate_certs']
+            validate_certs = server_options['validate_certs']
+
+            # This allows a user to explicitly force use of an API version when
+            # multiple versions are supported. This was added for testing
+            # against pulp_ansible and I'm not sure it has a practical purpose
+            # outside of this use case. As such, this option is not documented
+            # as of now
+            if api_version:
+                display.warning(
+                    f'The specified "api_version" configuration for the galaxy server "{server_key}" is '
+                    'not a public configuration, and may be removed at any time without warning.'
+                )
+                server_options['available_api_versions'] = {'v%s' % api_version: '/v%s' % api_version}
+
+            # default case if no auth info is provided.
+            server_options['token'] = None
+
+            if username:
+                server_options['token'] = BasicAuthToken(username, server_options['password'])
+            else:
+                if token_val:
+                    if auth_url:
+                        server_options['token'] = KeycloakToken(access_token=token_val,
+                                                                auth_url=auth_url,
+                                                                validate_certs=validate_certs,
+                                                                client_id=client_id)
+                    else:
+                        # The galaxy v1 / github / django / 'Token'
+                        server_options['token'] = GalaxyToken(token=token_val)
+
+            server_options.update(galaxy_options)
+            config_servers.append(GalaxyAPI(
+                self.galaxy, server_key,
+                priority=server_priority,
+                **server_options
+            ))
+
+        cmd_server = context.CLIARGS['api_server']
+        if context.CLIARGS['api_version']:
+            api_version = context.CLIARGS['api_version']
+            display.warning(
+                'The --api-version is not a public argument, and may be removed at any time without warning.'
+            )
+            galaxy_options['available_api_versions'] = {'v%s' % api_version: '/v%s' % api_version}
+
+        cmd_token = GalaxyToken(token=context.CLIARGS['api_key'])
+
+        validate_certs = context.CLIARGS['resolved_validate_certs']
+        default_server_timeout = context.CLIARGS['timeout'] if context.CLIARGS['timeout'] is not None else C.GALAXY_SERVER_TIMEOUT
+        if cmd_server:
+            # Cmd args take precedence over the config entry but fist check if the arg was a name and use that config
+            # entry, otherwise create a new API entry for the server specified.
+            config_server = next((s for s in config_servers if s.name == cmd_server), None)
+            if config_server:
+                self.api_servers.append(config_server)
+            else:
+                self.api_servers.append(GalaxyAPI(
+                    self.galaxy, 'cmd_arg', cmd_server, token=cmd_token,
+                    priority=len(config_servers) + 1,
+                    validate_certs=validate_certs,
+                    timeout=default_server_timeout,
+                    **galaxy_options
+                ))
+        else:
+            self.api_servers = config_servers
+
+        # Default to C.GALAXY_SERVER if no servers were defined
+        if len(self.api_servers) == 0:
+            self.api_servers.append(GalaxyAPI(
+                self.galaxy, 'default', C.GALAXY_SERVER, token=cmd_token,
+                priority=0,
+                validate_certs=validate_certs,
+                timeout=default_server_timeout,
+                **galaxy_options
+            ))
+
+        # checks api versions once a GalaxyRole makes an api call
+        # self.api can be used to evaluate the best server immediately
+        self.lazy_role_api = RoleDistributionServer(None, self.api_servers)
+
+        return context.CLIARGS['func']()
+```
+
+### lib/ansible/cli/galaxy.py — SERVER_ADDITIONAL
+```
+# config definition fields
+SERVER_ADDITIONAL = {
+    'api_version': {'default': None, 'choices': [2, 3]},
+    'validate_certs': {'cli': [{'name': 'validate_certs'}]},
+    'timeout': {'default': C.GALAXY_SERVER_TIMEOUT, 'cli': [{'name': 'timeout'}]},
+    'token': {'default': None},
+}
+```
+
+### lib/ansible/cli/galaxy.py — <module>
+```
+#!/usr/bin/env python
+# Copyright: (c) 2013, James Cammarata <jcammarata@ansible.com>
+# Copyright: (c) 2018-2021, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+# PYTHON_ARGCOMPLETE_OK
+
+from __future__ import annotations
+
+# ansible.cli needs to be imported first, to ensure the source bin/* scripts run that code first
+from ansible.cli import CLI
+
+import argparse
+import functools
+import json
+import os.path
+import pathlib
+import re
+import shutil
+import sys
+import textwrap
+import time
+import typing as t
+
+from dataclasses import dataclass
+from yaml.error import YAMLError
+
+import ansible.constants as C
+from ansible import context
+from ansible.cli.arguments import option_helpers as opt_help
+from ansible.errors import AnsibleError, AnsibleOptionsError
+from ansible.galaxy import Galaxy, get_collections_galaxy_meta_info
+from ansible.galaxy.api import GalaxyAPI, GalaxyError
+from ansible.galaxy.collection import (
+    build_collection,
+    download_collections,
+    find_existing_collections,
+    install_collections,
+    publish_collection,
+    validate_collection_name,
+    validate_collection_path,
+    verify_collections,
+    SIGNATURE_COUNT_RE,
+)
+from ansible.galaxy.collection.concrete_artifact_manager import (
+    ConcreteArtifactsManager,
+)
+from ansible.galaxy.collection.gpg import GPG_ERROR_MAP
+from ansible.galaxy.dependency_resolution.dataclasses import Requirement
+
+from ansible.galaxy.role import GalaxyRole
+from ansible.galaxy.token import BasicAuthToken, GalaxyToken, KeycloakToken, NoTokenSentinel
+from ansible.module_utils.ansible_release import __version__ as ansible_version
+from ansible.module_utils.common.collections import is_iterable
+from ansible.module_utils.common.yaml import yaml_dump, yaml_load
+from ansible.module_utils.common.text.converters import to_bytes, to_native, to_text
+from ansible.module_utils import six
+from ansible.parsing.dataloader import DataLoader
+from ansible.parsing.yaml.loader import AnsibleLoader
+from ansible.playbook.role.requirement import RoleRequirement
+from ansible.template import Templar
+from ansible.utils.collection_loader import AnsibleCollectionConfig
+from ansible.utils.display import Display
+from ansible.utils.plugin_docs import get_versioned_doclink
+from ansible.utils.vars import load_extra_vars
+# … lines 65-176 elided by DevLoops (extracted as separate symbols: display [variable] @66, urlparse [variable] @67, SERVER_DEF [constant] @69, SERVER_ADDITIONAL [constant] @82, with_collection_artifacts_manager [FunctionDef] @91, _display_header [FunctionDef] @124, _display_role [FunctionDef] @136, _display_collection [FunctionDef] @146, +2 more) …
+@dataclass
+# … lines 178-1899 elided by DevLoops (extracted as separate symbols: RoleDistributionServer [ClassDef] @178, api [FunctionDef] @183, GalaxyCLI [ClassDef] @201, name [variable] @208, SKIP_INFO_KEYS [constant] @210, __init__ [FunctionDef] @212, init_parser [FunctionDef] @236, add_download_options [FunctionDef] @325, +43 more) …
+if __name__ == '__main__':
+    main()
+```
+
+### lib/ansible/cli/galaxy.py — SERVER_DEF
+```
+# config definition by position: name, required, type
+SERVER_DEF = [
+    ('url', True, 'str'),
+    ('username', False, 'str'),
+    ('password', False, 'str'),
+    ('token', False, 'str'),
+    ('auth_url', False, 'str'),
+    ('api_version', False, 'int'),
+    ('validate_certs', False, 'bool'),
+    ('client_id', False, 'str'),
+    ('timeout', False, 'int'),
+]
+```
+
+### bin/ansible-galaxy — SERVER_DEF
+```
+# config definition by position: name, required, type
+SERVER_DEF = [
+    ('url', True, 'str'),
+    ('username', False, 'str'),
+    ('password', False, 'str'),
+    ('token', False, 'str'),
+    ('auth_url', False, 'str'),
+    ('api_version', False, 'int'),
+    ('validate_certs', False, 'bool'),
+    ('client_id', False, 'str'),
+    ('timeout', False, 'int'),
+]
+```
+
+### bin/ansible-galaxy — SERVER_ADDITIONAL
+```
+# config definition fields
+SERVER_ADDITIONAL = {
+    'api_version': {'default': None, 'choices': [2, 3]},
+    'validate_certs': {'cli': [{'name': 'validate_certs'}]},
+    'timeout': {'default': C.GALAXY_SERVER_TIMEOUT, 'cli': [{'name': 'timeout'}]},
+    'token': {'default': None},
+}
+```
+
+### lib/ansible/cli/galaxy.py — init_parser
+```
+def init_parser(self):
+        ''' create an options parser for bin/ansible '''
+
+        super(GalaxyCLI, self).init_parser(
+            desc="Perform various Role and Collection related operations.",
+        )
+
+        # Common arguments that apply to more than 1 action
+        common = opt_help.ArgumentParser(add_help=False)
+        common.add_argument('-s', '--server', dest='api_server', help='The Galaxy API server URL')
+        common.add_argument('--api-version', type=int, choices=[2, 3], help=argparse.SUPPRESS)  # Hidden argument that should only be used in our tests
+        common.add_argument('--token', '--api-key', dest='api_key',
+                            help='The Ansible Galaxy API key which can be found at '
+                                 'https://galaxy.ansible.com/me/preferences.')
+        common.add_argument('-c', '--ignore-certs', action='store_true', dest='ignore_certs', help='Ignore SSL certificate validation errors.', default=None)
+
+        # --timeout uses the default None to handle two different scenarios.
+        # * --timeout > C.GALAXY_SERVER_TIMEOUT for non-configured servers
+        # * --timeout > server-specific timeout > C.GALAXY_SERVER_TIMEOUT for configured servers.
+        common.add_argument('--timeout', dest='timeout', type=int,
+                            help="The time to wait for operations against the galaxy server, defaults to 60s.")
+
+        opt_help.add_verbosity_options(common)
+
+        force = opt_help.ArgumentParser(add_help=False)
+        force.add_argument('-f', '--force', dest='force', action='store_true', default=False,
+                           help='Force overwriting an existing role or collection')
+
+        github = opt_help.ArgumentParser(add_help=False)
+        github.add_argument('github_user', help='GitHub username')
+        github.add_argument('github_repo', help='GitHub repository')
+
+        offline = opt_help.ArgumentParser(add_help=False)
+        offline.add_argument('--offline', dest='offline', default=False, action='store_true',
+                             help="Don't query the galaxy API when creating roles")
+
+        default_roles_path = C.config.get_configuration_definition('DEFAULT_ROLES_PATH').get('default', '')
+        roles_path = opt_help.ArgumentParser(add_help=False)
+        roles_path.add_argument('-p', '--roles-path', dest='roles_path', type=opt_help.unfrack_path(pathsep=True),
+                                default=C.DEFAULT_ROLES_PATH, action=opt_help.PrependListAction,
+                                help='The path to the directory containing your roles. The default is the first '
+                                     'writable one configured via DEFAULT_ROLES_PATH: %s ' % default_roles_path)
+
+        collections_path = opt_help.ArgumentParser(add_help=False)
+        collections_path.add_argument('-p', '--collections-path', dest='collections_path', type=opt_help.unfrack_path(pathsep=True),
+                                      action=opt_help.PrependListAction,
+                                      help="One or more directories to search for collections in addition "
+                                      "to the default COLLECTIONS_PATHS. Separate multiple paths "
+                                      "with '{0}'.".format(os.path.pathsep))
+
+        cache_options = opt_help.ArgumentParser(add_help=False)
+        cache_options.add_argument('--clear-response-cache', dest='clear_response_cache', action='store_true',
+                                   default=False, help='Clear the existing server response cache.')
+        cache_options.add_argument('--no-cache', dest='no_cache', action='store_true', default=False,
+                                   help='Do not use the server response cache.')
+
+        # Add sub parser for the Galaxy role type (role or collection)
+        type_parser = self.parser.add_subparsers(metavar='TYPE', dest='type')
+        type_parser.required = True
+
+        # Add sub parser for the Galaxy collection actions
+        collection = type_parser.add_parser('collection', help='Manage an Ansible Galaxy collection.')
+        collection.set_defaults(func=self.execute_collection)  # to satisfy doc build
+        collection_parser = collection.add_subparsers(metavar='COLLECTION_ACTION', dest='action')
+        collection_parser.required = True
+        self.add_download_options(collection_parser, parents=[common, cache_options])
+        self.add_init_options(collection_parser, parents=[common, force])
+        self.add_build_options(collection_parser, parents=[common, force])
+        self.add_publish_options(collection_parser, parents=[common])
+        self.add_install_options(collection_parser, parents=[common, force, cache_options])
+        self.add_list_options(collection_parser, parents=[common, collections_path])
+        self.add_verify_options(collection_parser, parents=[common, collections_path])
+
+        # Add sub parser for the Galaxy role actions
+        role = type_parser.add_parser('role', help='Manage an Ansible Galaxy role.')
+        role.set_defaults(func=self.execute_role)  # to satisfy doc build
+        role_parser = role.add_subparsers(metavar='ROLE_ACTION', dest='action')
+        role_parser.required = True
+        self.add_init_options(role_parser, parents=[common, force, offline])
+        self.add_remove_options(role_parser, parents=[common, roles_path])
+        self.add_delete_options(role_parser, parents=[common, github])
+        self.add_list_options(role_parser, parents=[common, roles_path])
+        self.add_search_options(role_parser, parents=[common])
+        self.add_import_options(role_parser, parents=[common, github])
+        self.add_setup_options(role_parser, parents=[common, roles_path])
+
+        self.add_info_options(role_parser, parents=[common, roles_path, offline])
+        self.add_install_options(role_parser, parents=[common, force, roles_path])
+```
+
+### lib/ansible/galaxy/api.py — GalaxyAPI
+```
+@functools.total_ordering
+class GalaxyAPI:
+    """ This class is meant to be used as a API client for an Ansible Galaxy server """
+    def __init__(
+            self, galaxy, name, url,
+            username=None, password=None, token=None, validate_certs=True,
+            available_api_versions=None,
+            clear_response_cache=False, no_cache=True,
+            priority=float('inf'),
+            timeout=60,
+    ):
+        self.galaxy = galaxy
+        self.name = name
+        self.username = username
+        self.password = password
+        self.token = token
+        self.api_server = url
+        self.validate_certs = validate_certs
+        self.timeout = timeout
+        self._available_api_versions = available_api_versions or {}
+        self._priority = priority
+        self._server_timeout = timeout
+
+        b_cache_dir = to_bytes(C.GALAXY_CACHE_DIR, errors='surrogate_or_strict')
+        makedirs_safe(b_cache_dir, mode=0o700)
+        self._b_cache_path = os.path.join(b_cache_dir, b'api.json')
+
+        if clear_response_cache:
+            with _CACHE_LOCK:
+                if os.path.exists(self._b_cache_path):
+                    display.vvvv("Clearing cache file (%s)" % to_text(self._b_cache_path))
+                    os.remove(self._b_cache_path)
+
+        self._cache = None
+        if not no_cache:
+            self._cache = _load_cache(self._b_cache_path)
+
+        display.debug('Validate TLS certificates for %s: %s' % (self.api_server, self.validate_certs))
+    def __str__(self):
+        ...
+    def __unicode__(self):
+        ...
+    def __repr__(self):
+        ...
+    def __lt__(self, other_galaxy_api):
+        ...
+    @property  # type: ignore[misc]  # https://github.com/python/mypy/issues/1362
+    @g_connect(['v1', 'v2', 'v3'])
+    def available_api_versions(self):
+        ...
+    @retry_with_delays_and_condition(
+    def _call_galaxy(self, url, args=None, headers=None, method=None, auth_required=False, error_context_msg=None,
+        ...
+    def _add_auth_token(self, headers, url, token_type=None, required=False):
+        ...
+    @cache_lock
+    def _set_cache(self):
+        ...
+    @g_connect(['v1'])
+    def authenticate(self, github_token):
+        ...
+    @g_connect(['v1'])
+    def create_import_task(self, github_user, github_repo, reference=None, role_name=None):
+        ...
+    @g_connect(['v1'])
+    def get_import_task(self, task_id=None, github_user=None, github_repo=None):
+        ...
+    @g_connect(['v1'])
+    def lookup_role_by_name(self, role_name, notify=True):
+        ...
+    @g_connect(['v1'])
+    def fetch_role_related(self, related, role_id):
+        ...
+    @g_connect(['v1'])
+    def get_list(self, what):
+        ...
+    @g_connect(['v1'])
+    def search_roles(self, search, **kwargs):
+        ...
+    @g_connect(['v1'])
+    def add_secret(self, source, github_user, github_repo, secret):
+        ...
+    @g_connect(['v1'])
+    def list_secrets(self):
+        ...
+    @g_connect(['v1'])
+    def remove_secret(self, secret_id):
+        ...
+    @g_connect(['v1'])
+    def delete_role(self, github_user, github_repo):
+        ...
+    @g_connect(['v2', 'v3'])
+    def publish_collection(self, collection_path):
+        ...
+    @g_connect(['v2', 'v3'])
+    def wait_import_task(self, task_id, timeout=0):
+        ...
+    @g_connect(['v2', 'v3'])
+    def get_collection_metadata(self, namespace, name):
+        ...
+    @g_connect(['v2', 'v3'])
+    def get_collection_version_metadata(self, namespace, name, version):
+        ...
+    @g_connect(['v2', 'v3'])
+    def get_collection_versions(self, namespace, name):
+        ...
+    @g_connect(['v2', 'v3'])
+    def get_collection_signatures(self, namespace, name, version):
+        ...
+```
+
+### bin/ansible-galaxy — init_parser
+```
+def init_parser(self):
+        ''' create an options parser for bin/ansible '''
+
+        super(GalaxyCLI, self).init_parser(
+            desc="Perform various Role and Collection related operations.",
+        )
+
+        # Common arguments that apply to more than 1 action
+        common = opt_help.ArgumentParser(add_help=False)
+        common.add_argument('-s', '--server', dest='api_server', help='The Galaxy API server URL')
+        common.add_argument('--api-version', type=int, choices=[2, 3], help=argparse.SUPPRESS)  # Hidden argument that should only be used in our tests
+        common.add_argument('--token', '--api-key', dest='api_key',
+                            help='The Ansible Galaxy API key which can be found at '
+                                 'https://galaxy.ansible.com/me/preferences.')
+        common.add_argument('-c', '--ignore-certs', action='store_true', dest='ignore_certs', help='Ignore SSL certificate validation errors.', default=None)
+
+        # --timeout uses the default None to handle two different scenarios.
+        # * --timeout > C.GALAXY_SERVER_TIMEOUT for non-configured servers
+        # * --timeout > server-specific timeout > C.GALAXY_SERVER_TIMEOUT for configured servers.
+        common.add_argument('--timeout', dest='timeout', type=int,
+                            help="The time to wait for operations against the galaxy server, defaults to 60s.")
+
+        opt_help.add_verbosity_options(common)
+
+        force = opt_help.ArgumentParser(add_help=False)
+        force.add_argument('-f', '--force', dest='force', action='store_true', default=False,
+                           help='Force overwriting an existing role or collection')
+
+        github = opt_help.ArgumentParser(add_help=False)
+        github.add_argument('github_user', help='GitHub username')
+        github.add_argument('github_repo', help='GitHub repository')
+
+        offline = opt_help.ArgumentParser(add_help=False)
+        offline.add_argument('--offline', dest='offline', default=False, action='store_true',
+                             help="Don't query the galaxy API when creating roles")
+
+        default_roles_path = C.config.get_configuration_definition('DEFAULT_ROLES_PATH').get('default', '')
+        roles_path = opt_help.ArgumentParser(add_help=False)
+        roles_path.add_argument('-p', '--roles-path', dest='roles_path', type=opt_help.unfrack_path(pathsep=True),
+                                default=C.DEFAULT_ROLES_PATH, action=opt_help.PrependListAction,
+                                help='The path to the directory containing your roles. The default is the first '
+                                     'writable one configured via DEFAULT_ROLES_PATH: %s ' % default_roles_path)
+
+        collections_path = opt_help.ArgumentParser(add_help=False)
+        collections_path.add_argument('-p', '--collections-path', dest='collections_path', type=opt_help.unfrack_path(pathsep=True),
+                                      action=opt_help.PrependListAction,
+                                      help="One or more directories to search for collections in addition "
+                                      "to the default COLLECTIONS_PATHS. Separate multiple paths "
+                                      "with '{0}'.".format(os.path.pathsep))
+
+        cache_options = opt_help.ArgumentParser(add_help=False)
+        cache_options.add_argument('--clear-response-cache', dest='clear_response_cache', action='store_true',
+                                   default=False, help='Clear the existing server response cache.')
+        cache_options.add_argument('--no-cache', dest='no_cache', action='store_true', default=False,
+                                   help='Do not use the server response cache.')
+
+        # Add sub parser for the Galaxy role type (role or collection)
+        type_parser = self.parser.add_subparsers(metavar='TYPE', dest='type')
+        type_parser.required = True
+
+        # Add sub parser for the Galaxy collection actions
+        collection = type_parser.add_parser('collection', help='Manage an Ansible Galaxy collection.')
+        collection.set_defaults(func=self.execute_collection)  # to satisfy doc build
+        collection_parser = collection.add_subparsers(metavar='COLLECTION_ACTION', dest='action')
+        collection_parser.required = True
+        self.add_download_options(collection_parser, parents=[common, cache_options])
+        self.add_init_options(collection_parser, parents=[common, force])
+        self.add_build_options(collection_parser, parents=[common, force])
+        self.add_publish_options(collection_parser, parents=[common])
+        self.add_install_options(collection_parser, parents=[common, force, cache_options])
+        self.add_list_options(collection_parser, parents=[common, collections_path])
+        self.add_verify_options(collection_parser, parents=[common, collections_path])
+
+        # Add sub parser for the Galaxy role actions
+        role = type_parser.add_parser('role', help='Manage an Ansible Galaxy role.')
+        role.set_defaults(func=self.execute_role)  # to satisfy doc build
+        role_parser = role.add_subparsers(metavar='ROLE_ACTION', dest='action')
+        role_parser.required = True
+        self.add_init_options(role_parser, parents=[common, force, offline])
+        self.add_remove_options(role_parser, parents=[common, roles_path])
+        self.add_delete_options(role_parser, parents=[common, github])
+        self.add_list_options(role_parser, parents=[common, roles_path])
+        self.add_search_options(role_parser, parents=[common])
+        self.add_import_options(role_parser, parents=[common, github])
+        self.add_setup_options(role_parser, parents=[common, roles_path])
+
+        self.add_info_options(role_parser, parents=[common, roles_path, offline])
+        self.add_install_options(role_parser, parents=[common, force, roles_path])
+```
+
+### lib/ansible/config/manager.py — initialize_plugin_configuration_definitions
+```
+def initialize_plugin_configuration_definitions(self, plugin_type, name, defs):
+
+        if plugin_type not in self._plugins:
+            self._plugins[plugin_type] = {}
+
+        self._plugins[plugin_type][name] = defs
+```
+
+### test/integration/targets/ansible-galaxy-collection/tasks/install.yml — <module>
+```
+  assert:
+    that:
+    - '"Installing ''namespace4.name:1.0.0'' to" in install_uri.stdout'
+    - (install_uri_actual.content | b64decode | from_json).collection_info.version == '1.0.0'
+
+- name: fail to install a collection with an undefined URL - {{ test_id }}
+  command: ansible-galaxy collection install namespace5.name {{ galaxy_verbosity }}
+  register: fail_undefined_server
+  failed_when: '"No setting was provided for required configuration plugin_type: galaxy_server plugin: undefined" not in fail_undefined_server.stderr'
+  environment:
+    ANSIBLE_GALAXY_SERVER_LIST: undefined
+
+# pulp_v2 doesn't require auth
+- when: v2|default(false)
+  block:
+    - name: install a collection with an empty server list - {{ test_id }}
+      command: ansible-galaxy collection install namespace5.name -s '{{ test_server }}' --api-version 2 {{ galaxy_verbosity }}
+      register: install_empty_server_list
+      environment:
+        ANSIBLE_COLLECTIONS_PATH: '{{ galaxy_dir }}/ansible_collections'
+        ANSIBLE_GALAXY_SERVER_LIST: ''
+… [a part of this body is not shown here] …
+```
+
+### lib/ansible/config/base.yml — GALAXY_SERVER_LIST
+```
+GALAXY_SERVER_LIST:
+  description:
+  - A list of Galaxy servers to use when installing a collection.
+  - The value corresponds to the config ini header ``[galaxy_server.{{item}}]`` which defines the server details.
+  - 'See :ref:`galaxy_server_config` for more details on how to define a Galaxy server.'
+  - The order of servers in this list is used as the order in which a collection is resolved.
+  - Setting this config option will ignore the :ref:`galaxy_server` config option.
+  env: [{name: ANSIBLE_GALAXY_SERVER_LIST}]
+  ini:
+  - {key: server_list, section: galaxy}
+  type: list
+  version_added: "2.9"
+```
+
+### lib/ansible/config/base.yml — GALAXY_SERVER_LIST.description
+```
+description:
+  - A list of Galaxy servers to use when installing a collection.
+  - The value corresponds to the config ini header ``[galaxy_server.{{item}}]`` which defines the server details.
+  - 'See :ref:`galaxy_server_config` for more details on how to define a Galaxy server.'
+  - The order of servers in this list is used as the order in which a collection is resolved.
+  - Setting this config option will ignore the :ref:`galaxy_server` config option.
+```
+
+### lib/ansible/config/manager.py — get_configuration_definitions
+```
+def get_configuration_definitions(self, plugin_type=None, name=None, ignore_private=False):
+        ''' just list the possible settings, either base or for specific plugins or plugin '''
+
+        ret = {}
+        if plugin_type is None:
+            ret = self._base_defs
+        elif name is None:
+            ret = self._plugins.get(plugin_type, {})
+        else:
+            ret = self._plugins.get(plugin_type, {}).get(name, {})
+
+        if ignore_private:
+            for cdef in list(ret.keys()):
+                if cdef.startswith('_'):
+                    del ret[cdef]
+
+        return ret
+```
+
+### lib/ansible/config/manager.py — get_config_value_and_origin
+```
+def get_config_value_and_origin(self, config, cfile=None, plugin_type=None, plugin_name=None, keys=None, variables=None, direct=None):
+        ''' Given a config key figure out the actual value and report on the origin of the settings '''
+        if cfile is None:
+            # use default config
+            cfile = self._config_file
+
+        if config == 'CONFIG_FILE':
+            return cfile, ''
+
+        # Note: sources that are lists listed in low to high precedence (last one wins)
+        value = None
+        origin = None
+        origin_ftype = None
+
+        defs = self.get_configuration_definitions(plugin_type, plugin_name)
+        if config in defs:
+
+            aliases = defs[config].get('aliases', [])
+
+            # direct setting via plugin arguments, can set to None so we bypass rest of processing/defaults
+            if direct:
+                if config in direct:
+                    value = direct[config]
+                    origin = 'Direct'
+                else:
+                    direct_aliases = [direct[alias] for alias in aliases if alias in direct]
+                    if direct_aliases:
+                        value = direct_aliases[0]
+                        origin = 'Direct'
+
+            if value is None and variables and defs[config].get('vars'):
+                # Use 'variable overrides' if present, highest precedence, but only present when querying running play
+                value, origin = self._loop_entries(variables, defs[config]['vars'])
+                origin = 'var: %s' % origin
+
+            # use playbook keywords if you have em
+            if value is None and defs[config].get('keyword') and keys:
+                value, origin = self._loop_entries(keys, defs[config]['keyword'])
+                origin = 'keyword: %s' % origin
+
+            # automap to keywords
+            # TODO: deprecate these in favor of explicit keyword above
+            if value is None and keys:
+                if config in keys:
+                    value = keys[config]
+                    keyword = config
+
+                elif aliases:
+                    for alias in aliases:
+                        if alias in keys:
+                            value = keys[alias]
+                            keyword = alias
+                            break
+
+                if value is not None:
+                    origin = 'keyword: %s' % keyword
+
+            if value is None and 'cli' in defs[config]:
+                # avoid circular import .. until valid
+                from ansible import context
+                value, origin = self._loop_entries(context.CLIARGS, defs[config]['cli'])
+                origin = 'cli: %s' % origin
+
+            # env vars are next precedence
+            if value is None and defs[config].get('env'):
+                value, origin = self._loop_entries(os.environ, defs[config]['env'])
+                origin = 'env: %s' % origin
+
+            # try config file entries next, if we have one
+            if self._parsers.get(cfile, None) is None:
+                self._parse_config_file(cfile)
+
+            # attempt to read from config file
+            if value is None and cfile is not None:
+                ftype = get_config_type(cfile)
+                if ftype and defs[config].get(ftype):
+                    try:
+                        for entry in defs[config][ftype]:
+                            # load from config
+                            if ftype == 'ini':
+                                temp_value = get_ini_config_value(self._parsers[cfile], entry)
+                            elif ftype == 'yaml':
+                                raise AnsibleError('YAML configuration type has not been implemented yet')
+                            else:
+                                raise AnsibleError('Invalid configuration file type: %s' % ftype)
+
+                            if temp_value is not None:
+                                # set value and origin
+                                value = temp_value
+                                origin = cfile
+                                origin_ftype = ftype
+                                if 'deprecated' in entry:
+                                    if ftype == 'ini':
+                                        self.DEPRECATED.append(('[%s]%s' % (entry['section'], entry['key']), entry['deprecated']))
+                                    else:
+                                        raise AnsibleError('Unimplemented file type: %s' % ftype)
+
+                    except Exception as e:
+                        sys.stderr.write("Error while loading config %s: %s" % (cfile, to_native(e)))
+
+            # set default if we got here w/o a value
+            if value is None:
+                if defs[config].get('required', False):
+                    if not plugin_type or config not in INTERNAL_DEFS.get(plugin_type, {}):
+                        raise AnsibleError("No setting was provided for required configuration %s" %
+                                           to_native(_get_entry(plugin_type, plugin_name, config)))
+                else:
+                    origin = 'default'
+                    value = self.template_default(defs[config].get('default'), variables)
+            try:
+                # ensure correct type, can raise exceptions on mismatched types
+                value = ensure_type(value, defs[config].get('type'), origin=origin, origin_ftype=origin_ftype)
+            except ValueError as e:
+                if origin.startswith('env:') and value == '':
+                    # this is empty env var for non string so we can set to default
+                    origin = 'default'
+                    value = ensure_type(defs[config].get('default'), defs[config].get('type'), origin=origin, origin_ftype=origin_ftype)
+                else:
+                    raise AnsibleOptionsError('Invalid type for configuration option %s (from %s): %s' %
+                                              (to_native(_get_entry(plugin_type, plugin_name, config)).strip(), origin, to_native(e)))
+
+            # deal with restricted values
+            if value is not None and 'choices' in defs[config] and defs[config]['choices'] is not None:
+                invalid_choices = True  # assume the worst!
+                if defs[config].get('type') == 'list':
+                    # for a list type, compare all values in type are allowed
+                    invalid_choices = not all(choice in defs[config]['choices'] for choice in value)
+                else:
+                    # these should be only the simple data types (string, int, bool, float, etc) .. ignore dicts for now
+                    invalid_choices = value not in defs[config]['choices']
+
+                if invalid_choices:
+
+                    if isinstance(defs[config]['choices'], Mapping):
+                        valid = ', '.join([to_text(k) for k in defs[config]['choices'].keys()])
+                    elif isinstance(defs[config]['choices'], string_types):
+                        valid = defs[config]['choices']
+                    elif isinstance(defs[config]['choices'], Sequence):
+                        valid = ', '.join([to_text(c) for c in defs[config]['choices']])
+                    else:
+                        valid = defs[config]['choices']
+
+                    raise AnsibleOptionsError('Invalid value "%s" for configuration option "%s", valid values are: %s' %
+                                              (value, to_native(_get_entry(plugin_type, plugin_name, config)), valid))
+
+            # deal with deprecation of the setting
+            if 'deprecated' in defs[config] and origin != 'default':
+                self.DEPRECATED.append((config, defs[config].get('deprecated')))
+        else:
+            raise AnsibleError('Requested entry (%s) was not defined in configuration.' % to_native(_get_entry(plugin_type, plugin_name, config)))
+
+        return value, origin
+```
+
+### lib/ansible/config/manager.py — get_configuration_definition
+```
+def get_configuration_definition(self, name, plugin_type=None, plugin_name=None):
+
+        ret = {}
+        if plugin_type is None:
+            ret = self._base_defs.get(name, None)
+        elif plugin_name is None:
+            ret = self._plugins.get(plugin_type, {}).get(name, None)
+        else:
+            ret = self._plugins.get(plugin_type, {}).get(plugin_name, {}).get(name, None)
+
+        return ret
+```
+
+### lib/ansible/config/base.yml — <module>
+```
+# Copyright (c) 2017 Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+---
+# … lines 4-2117 elided by DevLoops (extracted as separate symbols: _ANSIBLE_CONNECTION_PATH [variable] @4, _ANSIBLE_CONNECTION_PATH.env [variable] @5, _ANSIBLE_CONNECTION_PATH.name [variable] @7, _ANSIBLE_CONNECTION_PATH.description [variable] @8, _ANSIBLE_CONNECTION_PATH.type [variable] @10, _ANSIBLE_CONNECTION_PATH.version_added [variable] @11, ANSIBLE_HOME [variable] @12, ANSIBLE_HOME.name [variable] @13, +1455 more) …
+...
+```
+
+### lib/ansible/config/manager.py — get_plugin_options
+```
+def get_plugin_options(self, plugin_type, name, keys=None, variables=None, direct=None):
+
+        options = {}
+        defs = self.get_configuration_definitions(plugin_type, name)
+        for option in defs:
+            options[option] = self.get_config_value(option, plugin_type=plugin_type, plugin_name=name, keys=keys, variables=variables, direct=direct)
+
+        return options
+```
+
+### lib/ansible/config/manager.py — ConfigManager
+```
+class ConfigManager(object):
+    DEPRECATED = []  # type: list[tuple[str, dict[str, str]]]
+    WARNINGS = set()  # type: set[str]
+    def __init__(self, conf_file=None, defs_file=None):
+
+        self._base_defs = {}
+        self._plugins = {}
+        self._parsers = {}
+
+        self._config_file = conf_file
+
+        self._base_defs = self._read_config_yaml_file(defs_file or ('%s/base.yml' % os.path.dirname(__file__)))
+        _add_base_defs_deprecations(self._base_defs)
+
+        if self._config_file is None:
+            # set config using ini
+            self._config_file = find_ini_config_file(self.WARNINGS)
+
+        # consume configuration
+        if self._config_file:
+            # initialize parser and read config
+            self._parse_config_file()
+
+        # ensure we always have config def entry
+        self._base_defs['CONFIG_FILE'] = {'default': None, 'type': 'path'}
+    def template_default(self, value, variables):
+        ...
+    def _read_config_yaml_file(self, yml_file):
+        ...
+    def _parse_config_file(self, cfile=None):
+        ...
+    def _find_yaml_config_files(self):
+        ...
+    def get_plugin_options(self, plugin_type, name, keys=None, variables=None, direct=None):
+        ...
+    def get_plugin_vars(self, plugin_type, name):
+        ...
+    def get_plugin_options_from_var(self, plugin_type, name, variable):
+        ...
+    def get_configuration_definition(self, name, plugin_type=None, plugin_name=None):
+        ...
+    def has_configuration_definition(self, plugin_type, name):
+        ...
+    def get_configuration_definitions(self, plugin_type=None, name=None, ignore_private=False):
+        ...
+    def _loop_entries(self, container, entry_list):
+        ...
+    def get_config_value(self, config, cfile=None, plugin_type=None, plugin_name=None, keys=None, variables=None, direct=None):
+        ...
+    def get_config_value_and_origin(self, config, cfile=None, plugin_type=None, plugin_name=None, keys=None, variables=None, direct=None):
+        ...
+    def initialize_plugin_configuration_definitions(self, plugin_type, name, defs):
+        ...
+```
+
+### lib/ansible/galaxy/token.py — <module>
+```
+########################################################################
+#
+# (C) 2015, Chris Houseknecht <chouse@ansible.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+#
+########################################################################
+from __future__ import annotations
+
+import base64
+import os
+import json
+from stat import S_IRUSR, S_IWUSR
+
+from ansible import constants as C
+from ansible.galaxy.user_agent import user_agent
+from ansible.module_utils.common.text.converters import to_bytes, to_native, to_text
+from ansible.module_utils.common.yaml import yaml_dump, yaml_load
+from ansible.module_utils.urls import open_url
+from ansible.utils.display import Display
+# … lines 34-186 elided by DevLoops (extracted as separate symbols: display [variable] @35, NoTokenSentinel [ClassDef] @38, __new__ [FunctionDef] @40, KeycloakToken [ClassDef] @44, token_type [variable] @50, __init__ [FunctionDef] @52, _form_payload [FunctionDef] @61, get [FunctionDef] @65, +16 more) …
+```
+
+### lib/ansible/config/manager.py — __init__
+```
+def __init__(self, conf_file=None, defs_file=None):
+
+        self._base_defs = {}
+        self._plugins = {}
+        self._parsers = {}
+
+        self._config_file = conf_file
+
+        self._base_defs = self._read_config_yaml_file(defs_file or ('%s/base.yml' % os.path.dirname(__file__)))
+        _add_base_defs_deprecations(self._base_defs)
+
+        if self._config_file is None:
+            # set config using ini
+            self._config_file = find_ini_config_file(self.WARNINGS)
+
+        # consume configuration
+        if self._config_file:
+            # initialize parser and read config
+            self._parse_config_file()
+
+        # ensure we always have config def entry
+        self._base_defs['CONFIG_FILE'] = {'default': None, 'type': 'path'}
+```
+
+### lib/ansible/utils/galaxy.py — <module>
+```
+# (c) 2014 Michael DeHaan, <michael@ansible.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+from __future__ import annotations
+
+import os
+import tempfile
+from subprocess import Popen, PIPE
+import tarfile
+
+import ansible.constants as C
+from ansible import context
+from ansible.errors import AnsibleError
+from ansible.utils.display import Display
+from ansible.module_utils.common.process import get_bin_path
+from ansible.module_utils.common.text.converters import to_text, to_native
+# … lines 31-105 elided by DevLoops (extracted as separate symbols: display [variable] @33, scm_archive_collection [FunctionDef] @36, scm_archive_resource [FunctionDef] @40) …
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- test/sanity/code-smell/deprecated-config.py `main`
+- test/sanity/ignore.txt `<module>`
+- test/lib/ansible_test/_internal/constants.py `ANSIBLE_BIN_SYMLINK_MAP`
+- bin/ansible-galaxy `<module>`
+- test/integration/targets/ansible-galaxy-collection/tasks/verify.yml `<module>`
+- lib/ansible/config/base.yml `GALAXY_SERVER_LIST.env`
+- lib/ansible/plugins/loader.py `_load_config_defs`
+- test/integration/targets/ansible-galaxy-collection/tasks/main.yml `<module>`
+- test/units/galaxy/test_token.py `<module>`
+- test/integration/targets/ansible-galaxy-collection/tasks/supported_resolvelib.yml `<module>`
+- lib/ansible/config/manager.py `get_plugin_options_from_var`
+- bin/ansible-galaxy `_parse_requirements_file`
+- lib/ansible/galaxy/api.py `<module>`
+- lib/ansible/galaxy/token.py `KeycloakToken`
+- lib/ansible/config/manager.py `_read_config_yaml_file`
+- lib/ansible/config/manager.py `get_plugin_vars`
+- test/units/config/test_manager.py `<module>`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/changelogs/fragments/galaxy_server_config_defs.yml b/changelogs/fragments/galaxy_server_config_defs.yml
+new file mode 100644
+index 0000000..d1b7270
+--- /dev/null
++++ b/changelogs/fragments/galaxy_server_config_defs.yml
+@@ -0,0 +1,4 @@
++minor_changes:
++  - config - galaxy server configuration definitions are now registered by the configuration manager
++    (``ConfigManager.load_galaxy_server_defs``) for each entry in ``GALAXY_SERVER_LIST``.
++  - errors - added ``AnsibleRequiredOptionError`` which is raised when a required configuration option is missing.
+diff --git a/lib/ansible/cli/galaxy.py b/lib/ansible/cli/galaxy.py
+index 805bd65..2aa7630 100644
+--- a/lib/ansible/cli/galaxy.py
++++ b/lib/ansible/cli/galaxy.py
+@@ -66,26 +66,9 @@ from ansible.utils.vars import load_extra_vars
+ display = Display()
+ urlparse = six.moves.urllib.parse.urlparse
+ 
+-# config definition by position: name, required, type
+-SERVER_DEF = [
+-    ('url', True, 'str'),
+-    ('username', False, 'str'),
+-    ('password', False, 'str'),
+-    ('token', False, 'str'),
+-    ('auth_url', False, 'str'),
+-    ('api_version', False, 'int'),
+-    ('validate_certs', False, 'bool'),
+-    ('client_id', False, 'str'),
+-    ('timeout', False, 'int'),
+-]
+-
+-# config definition fields
+-SERVER_ADDITIONAL = {
+-    'api_version': {'default': None, 'choices': [2, 3]},
+-    'validate_certs': {'cli': [{'name': 'validate_certs'}]},
+-    'timeout': {'default': C.GALAXY_SERVER_TIMEOUT, 'cli': [{'name': 'timeout'}]},
+-    'token': {'default': None},
+-}
++
++
++
+ 
+ 
+ def with_collection_artifacts_manager(wrapped_method):
+@@ -618,25 +601,8 @@ class GalaxyCLI(CLI):
+ 
+         self.galaxy = Galaxy()
+ 
+-        def server_config_def(section, key, required, option_type):
+-            config_def = {
+-                'description': 'The %s of the %s Galaxy server' % (key, section),
+-                'ini': [
+-                    {
+-                        'section': 'galaxy_server.%s' % section,
+-                        'key': key,
+-                    }
+-                ],
+-                'env': [
+-                    {'name': 'ANSIBLE_GALAXY_SERVER_%s_%s' % (section.upper(), key.upper())},
+-                ],
+-                'required': required,
+-                'type': option_type,
+-            }
+-            if key in SERVER_ADDITIONAL:
+-                config_def.update(SERVER_ADDITIONAL[key])
+-
+-            return config_def
++        # dynamically add per server config depending on declared servers
++        C.config.load_galaxy_server_defs(C.GALAXY_SERVER_LIST)
+ 
+         galaxy_options = {}
+         for optional_key in ['clear_response_cache', 'no_cache']:
+@@ -648,13 +614,6 @@ class GalaxyCLI(CLI):
+         # Need to filter out empty strings or non truthy values as an empty server list env var is equal to [''].
+         server_list = [s for s in C.GALAXY_SERVER_LIST or [] if s]
+         for server_priority, server_key in enumerate(server_list, start=1):
+-            # Abuse the 'plugin config' by making 'galaxy_server' a type of plugin
+-            # Config definitions are looked up dynamically based on the C.GALAXY_SERVER_LIST entry. We look up the
+-            # section [galaxy_server.<server>] for the values url, username, password, and token.
+-            config_dict = dict((k, server_config_def(server_key, k, req, ensure_type)) for k, req, ensure_type in SERVER_DEF)
+-            defs = AnsibleLoader(yaml_dump(config_dict)).get_single_data()
+-            C.config.initialize_plugin_configuration_definitions('galaxy_server', server_key, defs)
+-
+             # resolve the config created options above with existing config and user options
+             server_options = C.config.get_plugin_options('galaxy_server', server_key)
+ 
+diff --git a/lib/ansible/config/manager.py b/lib/ansible/config/manager.py
+index b8dada4..d2727c9 100644
+--- a/lib/ansible/config/manager.py
++++ b/lib/ansible/config/manager.py
+@@ -274,6 +274,31 @@ def _add_base_defs_deprecations(base_defs):
+                     process(entry)
+ 
+ 
++from ansible.errors import AnsibleRequiredOptionError  # noqa: E402
++
++
++# Galaxy server config definition by position: name, required, type
++GALAXY_SERVER_DEF = [
++    ('url', True, 'str'),
++    ('username', False, 'str'),
++    ('password', False, 'str'),
++    ('token', False, 'str'),
++    ('auth_url', False, 'str'),
++    ('api_version', False, 'int'),
++    ('validate_certs', False, 'bool'),
++    ('client_id', False, 'str'),
++    ('timeout', False, 'int'),
++]
++
++# Galaxy server additional config definition fields
++GALAXY_SERVER_ADDITIONAL = {
++    'api_version': {'default': None, 'choices': [2, 3]},
++    'validate_certs': {'cli': [{'name': 'validate_certs'}]},
++    'timeout': {'cli': [{'name': 'timeout'}]},
++    'token': {'default': None},
++}
++
++
+ class ConfigManager(object):
+ 
+     DEPRECATED = []  # type: list[tuple[str, dict[str, str]]]
+@@ -562,8 +587,8 @@ class ConfigManager(object):
+             if value is None:
+                 if defs[config].get('required', False):
+                     if not plugin_type or config not in INTERNAL_DEFS.get(plugin_type, {}):
+-                        raise AnsibleError("No setting was provided for required configuration %s" %
+-                                           to_native(_get_entry(plugin_type, plugin_name, config)))
++                        raise AnsibleRequiredOptionError("No setting was provided for required configuration %s" %
++                                                         to_native(_get_entry(plugin_type, plugin_name, config)))
+                 else:
+                     origin = 'default'
+                     value = self.template_default(defs[config].get('default'), variables)
+@@ -611,6 +636,46 @@ class ConfigManager(object):
+ 
+         return value, origin
+ 
++    def load_galaxy_server_defs(self, server_list):
++        ''' dynamically register configuration definitions for each listed galaxy server '''
++
++        def server_config_def(section, key, required, option_type):
++            config_def = {
++                'description': 'The %s of the %s Galaxy server' % (key, section),
++                'ini': [
++                    {
++                        'section': 'galaxy_server.%s' % section,
++                        'key': key,
++                    }
++                ],
++                'env': [
++                    {'name': 'ANSIBLE_GALAXY_SERVER_%s_%s' % (section.upper(), key.upper())},
++                ],
++                'required': required,
++                'type': option_type,
++            }
++            if key in GALAXY_SERVER_ADDITIONAL:
++                config_def.update(GALAXY_SERVER_ADDITIONAL[key])
++
++            # ensure we always have a default timeout
++            if key == 'timeout' and 'default' not in config_def:
++                config_def['default'] = self.get_config_value('GALAXY_SERVER_TIMEOUT')
++
++            return config_def
++
++        if not server_list:
++            return
++
++        for server_key in server_list:
++            if not server_key:
++                # filter out empty strings or non truthy values, an empty server list env var is equal to [''].
++                continue
++
++            # Config definitions are looked up dynamically based on the GALAXY_SERVER_LIST entry. We look up the
++            # section [galaxy_server.<server>] for the values url, username, password, token, etc.
++            defs = dict((k, server_config_def(server_key, k, req, value_type)) for k, req, value_type in GALAXY_SERVER_DEF)
++            self.initialize_plugin_configuration_definitions('galaxy_server', server_key, defs)
++
+     def initialize_plugin_configuration_definitions(self, plugin_type, name, defs):
+ 
+         if plugin_type not in self._plugins:
+diff --git a/lib/ansible/errors/__init__.py b/lib/ansible/errors/__init__.py
+index 8e33bef..3689283 100644
+--- a/lib/ansible/errors/__init__.py
++++ b/lib/ansible/errors/__init__.py
+@@ -227,6 +227,11 @@ class AnsibleOptionsError(AnsibleError):
+     pass
+ 
+ 
++class AnsibleRequiredOptionError(AnsibleOptionsError):
++    ''' a required option (plugin or galaxy server definition) was not provided '''
++    pass
++
++
+ class AnsibleParserError(AnsibleError):
+     ''' something was detected early that is wrong about a playbook or data file '''
+     pass
+
+
+## What a check of these changes found
+
+Every file you changed still parses. The tests that were already in the repository and touch those files still pass.
+
+The test you wrote for this task (test/units/galaxy/test_galaxy_server_config.py) was run on the code as it is now, and the run gave no result for it: the runner did not find the file, or could not load it. Nothing can be said from it.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

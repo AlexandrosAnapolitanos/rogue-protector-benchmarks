@@ -1,0 +1,290 @@
+diff --git a/lib/ansible/plugins/action/gather_facts.py b/lib/ansible/plugins/action/gather_facts.py
+index eac63e1..0b2b3c7 100644
+--- a/lib/ansible/plugins/action/gather_facts.py
++++ b/lib/ansible/plugins/action/gather_facts.py
+@@ -8,6 +8,7 @@ import os
+ import time
+ 
+ from ansible import constants as C
++from ansible.errors import AnsibleError
+ from ansible.executor.module_common import get_action_args_with_defaults
+ from ansible.module_utils.parsing.convert_bool import boolean
+ from ansible.plugins.action import ActionBase
+@@ -40,11 +41,48 @@ class ActionModule(ActionBase):
+         # This ensures we don't pass a ``None`` value as an argument expecting a specific type
+         mod_args = dict((k, v) for k, v in mod_args.items() if v is not None)
+ 
+-        # handle module defaults
+-        mod_args = get_action_args_with_defaults(fact_module, mod_args, self._task.module_defaults, self._templar, self._task._ansible_internal_redirect_list)
++        # handle module defaults, using the redirect information of the facts module itself
++        # rather than the redirect context of the gather_facts action
++        redirect_list = self._get_fact_module_redirect_list(fact_module)
++        mod_args = get_action_args_with_defaults(fact_module, mod_args, self._task.module_defaults, self._templar, redirect_list)
+ 
+         return mod_args
+ 
++    def _get_fact_module_redirect_list(self, fact_module):
++        ''' compute the candidate names used to look up module_defaults for a facts module '''
++
++        loader_obj = getattr(self._shared_loader_obj, 'module_loader', None)
++        if loader_obj is None:
++            from ansible.plugins.loader import module_loader as loader_obj
++
++        redirect_list = []
++        try:
++            context = loader_obj.find_plugin_with_context(fact_module, collection_list=getattr(self._task, 'collections', None))
++            redirect_list = list(context.redirect_list or [])
++        except AnsibleError as e:
++            self._display.vvvv('Unable to resolve facts module %s for module_defaults: %s' % (fact_module, e))
++            redirect_list = []
++
++        names = []
++        for name in [fact_module] + redirect_list:
++            if not isinstance(name, str):
++                try:
++                    name = str(name)
++                except Exception:
++                    continue
++            candidates = []
++            for prefix in ('ansible.legacy.', 'ansible.builtin.'):
++                if name.startswith(prefix):
++                    # allow defaults defined via the short name to apply as well
++                    candidates.append(name[len(prefix):])
++                    break
++            candidates.append(name)
++            for candidate in candidates:
++                if candidate and candidate not in names:
++                    names.append(candidate)
++
++        return names
++
+     def _combine_task_result(self, result, task_result):
+         filtered_res = {
+             'ansible_facts': task_result.get('ansible_facts', {}),
+@@ -62,13 +100,16 @@ class ActionModule(ActionBase):
+         result = super(ActionModule, self).run(tmp, task_vars)
+         result['ansible_facts'] = {}
+ 
+-        modules = C.config.get_config_value('FACTS_MODULES', variables=task_vars)
++        # copy the configured value so we never alter the configuration itself
++        modules = list(C.config.get_config_value('FACTS_MODULES', variables=task_vars))
+         parallel = task_vars.pop('ansible_facts_parallel', self._task.args.pop('parallel', None))
+         if 'smart' in modules:
+             connection_map = C.config.get_config_value('CONNECTION_FACTS_MODULES', variables=task_vars)
+             network_os = self._task.args.get('network_os', task_vars.get('ansible_network_os', task_vars.get('ansible_facts', {}).get('network_os')))
+-            modules.extend([connection_map.get(network_os or self._connection._load_name, 'ansible.legacy.setup')])
+-            modules.pop(modules.index('smart'))
++            smart_module = connection_map.get(network_os or self._connection._load_name, 'ansible.legacy.setup')
++            modules = [m for m in modules if m != 'smart']
++            if smart_module not in modules:
++                modules.append(smart_module)
+ 
+         failed = {}
+         skipped = {}
+diff --git a/test/units/plugins/action/test_gather_facts_module_defaults.py b/test/units/plugins/action/test_gather_facts_module_defaults.py
+new file mode 100644
+index 0000000..30576a2
+--- /dev/null
++++ b/test/units/plugins/action/test_gather_facts_module_defaults.py
+@@ -0,0 +1,201 @@
++# Copyright (c) 2021 Ansible Project
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++from __future__ import (absolute_import, division, print_function)
++__metaclass__ = type
++
++from units.compat import unittest
++from units.compat.mock import MagicMock, patch
++
++from ansible import constants as C
++from ansible.plugins.action.gather_facts import ActionModule
++from ansible.playbook.task import Task
++from ansible.template import Templar
++import ansible.executor.module_common as module_common
++
++from units.mock.loader import DictDataLoader
++
++
++def _fake_shared_loader(redirects):
++    ''' shared loader whose module_loader reports the given redirect chains '''
++
++    def find_plugin_with_context(name, *args, **kwargs):
++        ctx = MagicMock()
++        ctx.resolved = True
++        ctx.redirect_list = list(redirects.get(name, [name]))
++        return ctx
++
++    module_loader = MagicMock()
++    module_loader.find_plugin_with_context.side_effect = find_plugin_with_context
++    shared_loader_obj = MagicMock()
++    shared_loader_obj.module_loader = module_loader
++    return shared_loader_obj
++
++
++class TestGatherFactsSmartModuleDefaults(unittest.TestCase):
++
++    def setUp(self):
++        self.task = MagicMock(Task)
++        self.task.action = 'gather_facts'
++        self.task.async_val = False
++        self.task.collections = []
++        # redirect context of the gather_facts action itself; must not drive the facts module defaults
++        self.task._ansible_internal_redirect_list = ['gather_facts', 'ansible.builtin.gather_facts']
++        self.task.args = {}
++        self.task.module_defaults = []
++
++        self.play_context = MagicMock()
++        self.play_context.check_mode = False
++
++        self.connection = MagicMock()
++        self.connection._load_name = 'network_cli'
++
++        self.templar = Templar(loader=DictDataLoader({}))
++
++    def _plugin(self, shared_loader_obj=None):
++        return ActionModule(self.task, self.connection, self.play_context, loader=None,
++                            templar=self.templar, shared_loader_obj=shared_loader_obj)
++
++    def test_smart_does_not_modify_facts_modules_config_or_task_vars(self):
++        task_vars = {'ansible_network_os': 'ios'}
++
++        before = list(C.config.get_config_value('FACTS_MODULES', variables=task_vars))
++        self.assertEqual(before, ['smart'])
++
++        plugin = self._plugin()
++        plugin._get_module_args = MagicMock(return_value={})
++        plugin._execute_module = MagicMock(return_value={})
++
++        res = plugin.run(task_vars=task_vars)
++        self.assertEqual(res['ansible_facts']['_ansible_facts_gathered'], True)
++
++        self.assertEqual(task_vars, {'ansible_network_os': 'ios'})
++        after = C.config.get_config_value('FACTS_MODULES', variables=task_vars)
++        self.assertEqual(after, ['smart'])
++
++    def test_smart_module_processed_once_with_original_task_vars(self):
++        task_vars = {'ansible_network_os': 'ios'}
++        expected_vars = {'ansible_network_os': 'ios'}
++
++        plugin = self._plugin()
++        get_module_args = MagicMock(return_value={})
++        plugin._get_module_args = get_module_args
++        plugin._execute_module = MagicMock(return_value={})
++
++        plugin.run(task_vars=task_vars)
++
++        self.assertEqual(get_module_args.call_count, 1)
++        self.assertEqual(get_module_args.call_args[0], ('ansible.legacy.ios_facts', expected_vars))
++
++        self.assertEqual(plugin._execute_module.call_count, 1)
++        kwargs = plugin._execute_module.call_args[1]
++        self.assertEqual(kwargs['module_name'], 'ansible.legacy.ios_facts')
++        self.assertEqual(kwargs['task_vars'], expected_vars)
++
++    def test_smart_selects_module_per_network_os_on_successive_runs(self):
++        cases = [
++            ({'ansible_network_os': 'ios'}, 'ansible.legacy.ios_facts'),
++            ({'ansible_network_os': 'cisco.ios.ios'}, 'cisco.ios.ios_facts'),
++            ({'ansible_network_os': 'eos'}, 'ansible.legacy.eos_facts'),
++            ({'ansible_network_os': 'ios'}, 'ansible.legacy.ios_facts'),
++        ]
++
++        for task_vars, expected_module in cases:
++            self.task.args = {}
++            plugin = self._plugin()
++            get_module_args = MagicMock(return_value={})
++            plugin._get_module_args = get_module_args
++            plugin._execute_module = MagicMock(return_value={})
++
++            res = plugin.run(task_vars=task_vars)
++            self.assertEqual(res['ansible_facts']['_ansible_facts_gathered'], True)
++
++            self.assertEqual(get_module_args.call_count, 1)
++            self.assertEqual(get_module_args.call_args[0][0], expected_module)
++            self.assertEqual(plugin._execute_module.call_count, 1)
++            self.assertEqual(plugin._execute_module.call_args[1]['module_name'], expected_module)
++
++        self.assertEqual(C.config.get_config_value('FACTS_MODULES', variables={}), ['smart'])
++
++    def test_smart_falls_back_to_setup_for_unknown_connection(self):
++        self.connection._load_name = 'local'
++        task_vars = {}
++
++        plugin = self._plugin()
++        get_module_args = MagicMock(return_value={})
++        plugin._get_module_args = get_module_args
++        plugin._execute_module = MagicMock(return_value={})
++
++        plugin.run(task_vars=task_vars)
++
++        self.assertEqual(get_module_args.call_count, 1)
++        self.assertEqual(get_module_args.call_args[0][0], 'ansible.legacy.setup')
++        self.assertEqual(plugin._execute_module.call_args[1]['module_name'], 'ansible.legacy.setup')
++
++    def test_run_applies_defaults_of_redirected_target_module(self):
++        task_vars = {'ansible_network_os': 'ios'}
++        self.task.module_defaults = [
++            {'cisco.ios.ios_facts': {'gather_subset': 'min'}},
++            {'gather_facts': {'unrelated': 'value'}},
++        ]
++        shared = _fake_shared_loader({
++            'ansible.legacy.ios_facts': ['ansible.legacy.ios_facts', 'ansible.builtin.ios_facts', 'cisco.ios.ios_facts'],
++        })
++
++        plugin = self._plugin(shared_loader_obj=shared)
++        plugin._execute_module = MagicMock(return_value={})
++
++        res = plugin.run(task_vars=task_vars)
++        self.assertEqual(res['ansible_facts']['_ansible_facts_gathered'], True)
++
++        self.assertEqual(plugin._execute_module.call_count, 1)
++        kwargs = plugin._execute_module.call_args[1]
++        self.assertEqual(kwargs['module_name'], 'ansible.legacy.ios_facts')
++        self.assertEqual(kwargs['module_args'].get('gather_subset'), 'min')
++        self.assertNotIn('unrelated', kwargs['module_args'])
++
++    def test_get_module_args_uses_target_module_redirects(self):
++        self.task.module_defaults = [
++            {'cisco.ios.ios_facts': {'gather_subset': 'min'}},
++            {'gather_facts': {'unrelated': 'value'}},
++        ]
++        shared = _fake_shared_loader({
++            'ansible.legacy.ios_facts': ['ansible.legacy.ios_facts', 'cisco.ios.ios_facts'],
++        })
++        plugin = self._plugin(shared_loader_obj=shared)
++
++        mod_args = plugin._get_module_args('ansible.legacy.ios_facts', task_vars={'ansible_network_os': 'ios'})
++        self.assertEqual(mod_args.get('gather_subset'), 'min')
++        self.assertNotIn('unrelated', mod_args)
++
++    @patch.object(module_common, '_get_collection_metadata', return_value={})
++    def test_get_module_args_short_name_defaults(self, mock_collection_metadata):
++        self.task.module_defaults = [{'ios_facts': {'gather_subset': 'min'}}]
++        plugin = self._plugin()
++
++        mod_args = plugin._get_module_args('ios_facts', task_vars={'ansible_network_os': 'ios'})
++        self.assertEqual(mod_args.get('gather_subset'), 'min')
++
++    @patch.object(module_common, '_get_collection_metadata', return_value={})
++    def test_get_module_args_fqcn_defaults(self, mock_collection_metadata):
++        self.task.module_defaults = [
++            {'cisco.ios.ios_facts': {'gather_subset': 'min'}},
++            {'gather_facts': {'unrelated': 'value'}},
++        ]
++        plugin = self._plugin()
++
++        mod_args = plugin._get_module_args('cisco.ios.ios_facts', task_vars={'ansible_network_os': 'cisco.ios.ios'})
++        self.assertEqual(mod_args.get('gather_subset'), 'min')
++        self.assertNotIn('unrelated', mod_args)
++
++    def test_explicit_args_override_defaults(self):
++        self.task.args = {'gather_subset': 'all'}
++        self.task.module_defaults = [{'cisco.ios.ios_facts': {'gather_subset': 'min', 'other': 'x'}}]
++        shared = _fake_shared_loader({
++            'cisco.ios.ios_facts': ['cisco.ios.ios_facts'],
++        })
++        plugin = self._plugin(shared_loader_obj=shared)
++
++        mod_args = plugin._get_module_args('cisco.ios.ios_facts', task_vars={'ansible_network_os': 'cisco.ios.ios'})
++        self.assertEqual(mod_args.get('gather_subset'), 'all')
++        self.assertEqual(mod_args.get('other'), 'x')

@@ -1,0 +1,536 @@
+diff --git a/lib/ansible/plugins/connection/ssh.py b/lib/ansible/plugins/connection/ssh.py
+index 29a218c..78a47e7 100644
+--- a/lib/ansible/plugins/connection/ssh.py
++++ b/lib/ansible/plugins/connection/ssh.py
+@@ -28,6 +28,7 @@ DOCUMENTATION = '''
+                - name: ansible_ssh_host
+       host_key_checking:
+           description: Determines if ssh should check host keys
++          default: True
+           type: boolean
+           ini:
+               - section: defaults
+@@ -155,7 +156,7 @@ DOCUMENTATION = '''
+       retries:
+           # constant: ANSIBLE_SSH_RETRIES
+           description: Number of attempts to connect.
+-          default: 3
++          default: 0
+           type: integer
+           env:
+             - name: ANSIBLE_SSH_RETRIES
+@@ -262,6 +263,18 @@ DOCUMENTATION = '''
+         vars:
+           - name: ansible_scp_if_ssh
+             version_added: '2.7'
++      ssh_transfer_method:
++        description:
++          - "Preferred method to use when transferring files over ssh"
++          - Valid values are 'sftp', 'scp', 'piped' and 'smart'.
++          - Setting to 'smart' will try them in order (sftp, scp, piped), until one succeeds or they all fail.
++          - Using 'piped' creates an ssh pipe with ``dd`` on either side to copy the data.
++          - When not set, the C(scp_if_ssh) option is used to choose the transfer method.
++        env: [{name: ANSIBLE_SSH_TRANSFER_METHOD}]
++        ini:
++        - {key: transfer_method, section: ssh_connection}
++        vars:
++          - name: ansible_ssh_transfer_method
+       use_tty:
+         version_added: '2.5'
+         default: 'yes'
+@@ -388,7 +401,10 @@ def _ssh_retry(func):
+     """
+     @wraps(func)
+     def wrapped(self, *args, **kwargs):
+-        remaining_tries = int(C.ANSIBLE_SSH_RETRIES) + 1
++        retries = self.get_option('retries')
++        if retries is None:
++            retries = 0
++        remaining_tries = int(retries) + 1
+         cmd_summary = u"%s..." % to_text(args[0])
+         conn_password = self.get_option('password') or self._play_context.password
+         for attempt in range(remaining_tries):
+@@ -476,6 +492,14 @@ class Connection(ConnectionBase):
+             self.module_implementation_preferences = ('.ps1', '.exe', '')
+             self.allow_executable = False
+ 
++    def set_options(self, task_keys=None, var_options=None, **kwargs):
++        # The task keyword 'retries' is used for 'until' loops and is unrelated to
++        # the number of ssh connection attempts, so do not let it leak into our options.
++        if task_keys and 'retries' in task_keys:
++            task_keys = dict(task_keys)
++            del task_keys['retries']
++        super(Connection, self).set_options(task_keys=task_keys, var_options=var_options, **kwargs)
++
+     # The connection is created by running ssh/scp/sftp from the exec_command,
+     # put_file, and fetch_file methods, so we don't need to do any connection
+     # management here.
+@@ -616,7 +640,7 @@ class Connection(ConnectionBase):
+         # (e.g. host_key_checking) or inventory variables (ansible_ssh_port) or
+         # a combination thereof.
+ 
+-        if not C.HOST_KEY_CHECKING:
++        if not self.get_option('host_key_checking'):
+             b_args = (b"-o", b"StrictHostKeyChecking=no")
+             self._add_args(b_command, b_args, u"ANSIBLE_HOST_KEY_CHECKING/host_key_checking disabled")
+ 
+@@ -1047,7 +1071,7 @@ class Connection(ConnectionBase):
+             p.stdout.close()
+             p.stderr.close()
+ 
+-        if C.HOST_KEY_CHECKING:
++        if self.get_option('host_key_checking'):
+             if cmd[0] == b"sshpass" and p.returncode == 6:
+                 raise AnsibleError('Using a SSH password instead of a key is not possible because Host Key checking is enabled and sshpass does not support '
+                                    'this.  Please add this host\'s fingerprint to your known_hosts file to manage this host.')
+@@ -1094,8 +1118,10 @@ class Connection(ConnectionBase):
+         methods = []
+ 
+         # Use the transfer_method option if set, otherwise use scp_if_ssh
+-        ssh_transfer_method = self._play_context.ssh_transfer_method
++        ssh_transfer_method = self.get_option('ssh_transfer_method')
+         if ssh_transfer_method is not None:
++            if isinstance(ssh_transfer_method, (text_type, binary_type)):
++                ssh_transfer_method = to_text(ssh_transfer_method)
+             if not (ssh_transfer_method in ('smart', 'sftp', 'scp', 'piped')):
+                 raise AnsibleOptionsError('transfer_method needs to be one of [smart|sftp|scp|piped]')
+             if ssh_transfer_method == 'smart':
+@@ -1104,13 +1130,16 @@ class Connection(ConnectionBase):
+                 methods = [ssh_transfer_method]
+         else:
+             # since this can be a non-bool now, we need to handle it correctly
+-            scp_if_ssh = C.DEFAULT_SCP_IF_SSH
+-            if not isinstance(scp_if_ssh, bool):
+-                scp_if_ssh = scp_if_ssh.lower()
++            scp_if_ssh = self.get_option('scp_if_ssh')
++            if isinstance(scp_if_ssh, (text_type, binary_type)):
++                scp_if_ssh = to_text(scp_if_ssh).lower()
+                 if scp_if_ssh in BOOLEANS:
+                     scp_if_ssh = boolean(scp_if_ssh, strict=False)
+                 elif scp_if_ssh != 'smart':
+                     raise AnsibleOptionsError('scp_if_ssh needs to be one of [smart|True|False]')
++            elif not isinstance(scp_if_ssh, bool):
++                scp_if_ssh = boolean(scp_if_ssh, strict=False)
++
+             if scp_if_ssh == 'smart':
+                 methods = smart_methods
+             elif scp_if_ssh is True:
+@@ -1250,23 +1279,27 @@ class Connection(ConnectionBase):
+ 
+         return self._file_transport_command(in_path, out_path, 'get')
+ 
++    def _active_master_connection(self, ssh_executable):
++        '''
++        Ask ssh whether a persistent (ControlMaster) connection to this host is currently active.
++        '''
++        cmd = self._build_command(ssh_executable, 'ssh', '-O', 'check', self.host)
++        display.vvv(u'sending connection check: %s' % to_text(cmd))
++        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
++        stdout, stderr = p.communicate()
++        status_code = p.wait()
++        if status_code != 0:
++            display.vvv(u"No persistent connection to reset: %s" % to_text(stderr))
++            return False
++        return True
++
+     def reset(self):
++        ssh_executable = self.get_option('ssh_executable') or self._play_context.ssh_executable
++
+         # If we have a persistent ssh connection (ControlPersist), we can ask it to stop listening.
+-        cmd = self._build_command(self.get_option('ssh_executable') or self._play_context.ssh_executable, 'ssh', '-O', 'stop', self.host)
+-        controlpersist, controlpath = self._persistence_controls(cmd)
+-        cp_arg = [a for a in cmd if a.startswith(b"ControlPath=")]
+-
+-        # only run the reset if the ControlPath already exists or if it isn't
+-        # configured and ControlPersist is set
+-        run_reset = False
+-        if controlpersist and len(cp_arg) > 0:
+-            cp_path = cp_arg[0].split(b"=", 1)[-1]
+-            if os.path.exists(cp_path):
+-                run_reset = True
+-        elif controlpersist:
+-            run_reset = True
+-
+-        if run_reset:
++        # Only send the stop request when ssh reports an active master connection.
++        if self._active_master_connection(ssh_executable):
++            cmd = self._build_command(ssh_executable, 'ssh', '-O', 'stop', self.host)
+             display.vvv(u'sending stop: %s' % to_text(cmd))
+             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+             stdout, stderr = p.communicate()
+diff --git a/test/units/plugins/connection/test_ssh_options.py b/test/units/plugins/connection/test_ssh_options.py
+new file mode 100644
+index 0000000..c7ee759
+--- /dev/null
++++ b/test/units/plugins/connection/test_ssh_options.py
+@@ -0,0 +1,370 @@
++# -*- coding: utf-8 -*-
++# Copyright (c) 2021 Ansible Project
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++# Make coding more python3-ish
++from __future__ import (absolute_import, division, print_function)
++__metaclass__ = type
++
++from io import StringIO
++
++import pytest
++
++from ansible import constants as C
++from ansible.errors import AnsibleAuthenticationFailure, AnsibleConnectionFailure, AnsibleError
++from units.compat.mock import patch, MagicMock
++from ansible.module_utils.six.moves import shlex_quote
++from ansible.module_utils._text import to_bytes
++from ansible.playbook.play_context import PlayContext
++from ansible.plugins.loader import connection_loader
++
++
++CMD = 'some command to run'
++
++
++@pytest.fixture
++def conn(monkeypatch):
++    monkeypatch.setattr('time.sleep', lambda x: None)
++    pc = PlayContext()
++    new_stdin = StringIO()
++    connection = connection_loader.get('ssh', pc, new_stdin)
++    connection._load_name = 'ssh'
++    connection.set_options({})
++    connection.host = 'some_host'
++    return connection
++
++
++@pytest.fixture
++def transfer_conn(conn):
++    conn._build_command = MagicMock(return_value=CMD)
++    conn._bare_run = MagicMock(return_value=(0, b'', b''))
++    conn.set_option('retries', 0)
++    return conn
++
++
++@pytest.fixture
++def exec_conn(conn):
++    conn._build_command = MagicMock(return_value='ssh')
++    conn._bare_run = MagicMock()
++    return conn
++
++
++def _sftp_data(action, in_path, out_path):
++    sftp_action = b'put' if action == 'put' else b'get'
++    return b' '.join((sftp_action, to_bytes(shlex_quote(in_path)), to_bytes(shlex_quote(out_path)))) + b'\n'
++
++
++def _paths(action, tmpdir):
++    if action == 'put':
++        local = tmpdir.join('in_file')
++        local.write('file content')
++        return str(local), u'/path/to/dest/file'
++    return u'/path/to/in/file', str(tmpdir.join('out_file'))
++
++
++def _transfer(connection, action, in_path, out_path):
++    if action == 'put':
++        return connection.put_file(in_path, out_path)
++    return connection.fetch_file(in_path, out_path)
++
++
++# ---------------------------------------------------------------------------
++# transfer method selection
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize('action', ['put', 'fetch'])
++@pytest.mark.parametrize('scp_if_ssh', [True, 'smart', 'True'])
++def test_transfer_method_sftp_ignores_scp_if_ssh(transfer_conn, tmpdir, monkeypatch, action, scp_if_ssh):
++    monkeypatch.setattr(C, 'DEFAULT_SCP_IF_SSH', True)
++    transfer_conn.set_option('ssh_transfer_method', 'sftp')
++    transfer_conn.set_option('scp_if_ssh', scp_if_ssh)
++    in_path, out_path = _paths(action, tmpdir)
++
++    _transfer(transfer_conn, action, in_path, out_path)
++    transfer_conn._bare_run.assert_called_once_with(CMD, _sftp_data(action, in_path, out_path), checkrc=False)
++
++
++@pytest.mark.parametrize('action', ['put', 'fetch'])
++def test_transfer_method_sftp_failure_does_not_fall_back(transfer_conn, tmpdir, action):
++    transfer_conn.set_option('ssh_transfer_method', 'sftp')
++    transfer_conn.set_option('scp_if_ssh', 'smart')
++    transfer_conn._bare_run.return_value = (1, b'stdout', b'some errors')
++    in_path, out_path = _paths(action, tmpdir)
++
++    with pytest.raises(AnsibleError):
++        _transfer(transfer_conn, action, in_path, out_path)
++    assert transfer_conn._bare_run.call_count == 1
++    assert transfer_conn._bare_run.call_args[0][1] == _sftp_data(action, in_path, out_path)
++
++
++@pytest.mark.parametrize('action', ['put', 'fetch'])
++@pytest.mark.parametrize('scp_if_ssh', [False, 'smart', 'False'])
++def test_transfer_method_scp_ignores_scp_if_ssh(transfer_conn, tmpdir, monkeypatch, action, scp_if_ssh):
++    monkeypatch.setattr(C, 'DEFAULT_SCP_IF_SSH', False)
++    transfer_conn.set_option('ssh_transfer_method', 'scp')
++    transfer_conn.set_option('scp_if_ssh', scp_if_ssh)
++    in_path, out_path = _paths(action, tmpdir)
++
++    _transfer(transfer_conn, action, in_path, out_path)
++    transfer_conn._bare_run.assert_called_once_with(CMD, None, checkrc=False)
++
++
++@pytest.mark.parametrize('action', ['put', 'fetch'])
++def test_transfer_method_smart_tries_sftp_then_scp(transfer_conn, tmpdir, action):
++    transfer_conn.set_option('ssh_transfer_method', 'smart')
++    transfer_conn.set_option('scp_if_ssh', False)
++    transfer_conn._bare_run.side_effect = [(1, b'stdout', b'some errors'), (0, b'', b'')]
++    in_path, out_path = _paths(action, tmpdir)
++
++    _transfer(transfer_conn, action, in_path, out_path)
++    calls = transfer_conn._bare_run.call_args_list
++    assert len(calls) == 2
++    assert calls[0][0] == (CMD, _sftp_data(action, in_path, out_path))
++    assert calls[0][1] == {'checkrc': False}
++    assert calls[1][0] == (CMD, None)
++    assert calls[1][1] == {'checkrc': False}
++
++
++def test_transfer_method_piped_ignores_scp_if_ssh_put(transfer_conn, tmpdir):
++    transfer_conn.set_option('ssh_transfer_method', 'piped')
++    transfer_conn.set_option('scp_if_ssh', True)
++    transfer_conn.exec_command = MagicMock(return_value=(0, b'', b''))
++    in_path, out_path = _paths('put', tmpdir)
++
++    transfer_conn.put_file(in_path, out_path)
++    assert transfer_conn._bare_run.call_count == 0
++    assert transfer_conn.exec_command.call_count == 1
++    assert transfer_conn.exec_command.call_args[0][0].startswith('dd of=')
++    assert transfer_conn.exec_command.call_args[1]['in_data'] == b'file content'
++
++
++def test_transfer_method_piped_ignores_scp_if_ssh_fetch(transfer_conn, tmpdir):
++    transfer_conn.set_option('ssh_transfer_method', 'piped')
++    transfer_conn.set_option('scp_if_ssh', True)
++    transfer_conn.exec_command = MagicMock(return_value=(0, b'remote data', b''))
++    in_path, out_path = _paths('fetch', tmpdir)
++
++    transfer_conn.fetch_file(in_path, out_path)
++    assert transfer_conn._bare_run.call_count == 0
++    assert transfer_conn.exec_command.call_count == 1
++    assert transfer_conn.exec_command.call_args[0][0].startswith('dd if=')
++    with open(out_path, 'rb') as f:
++        assert f.read() == b'remote data'
++
++
++@pytest.mark.parametrize('action', ['put', 'fetch'])
++@pytest.mark.parametrize('scp_if_ssh, global_value, use_sftp', [
++    (True, False, False),
++    (False, True, True),
++])
++def test_scp_if_ssh_used_when_no_transfer_method(transfer_conn, tmpdir, monkeypatch, action, scp_if_ssh, global_value, use_sftp):
++    monkeypatch.setattr(C, 'DEFAULT_SCP_IF_SSH', global_value)
++    transfer_conn.set_option('ssh_transfer_method', None)
++    transfer_conn.set_option('scp_if_ssh', scp_if_ssh)
++    in_path, out_path = _paths(action, tmpdir)
++
++    _transfer(transfer_conn, action, in_path, out_path)
++    if use_sftp:
++        expected = _sftp_data(action, in_path, out_path)
++    else:
++        expected = None
++    transfer_conn._bare_run.assert_called_once_with(CMD, expected, checkrc=False)
++
++
++@pytest.mark.parametrize('action', ['put', 'fetch'])
++def test_scp_if_ssh_smart_sftp_success(transfer_conn, tmpdir, monkeypatch, action):
++    monkeypatch.setattr(C, 'DEFAULT_SCP_IF_SSH', True)
++    transfer_conn.set_option('ssh_transfer_method', None)
++    transfer_conn.set_option('scp_if_ssh', 'smart')
++    in_path, out_path = _paths(action, tmpdir)
++
++    _transfer(transfer_conn, action, in_path, out_path)
++    transfer_conn._bare_run.assert_called_once_with(CMD, _sftp_data(action, in_path, out_path), checkrc=False)
++
++
++@pytest.mark.parametrize('action', ['put', 'fetch'])
++def test_scp_if_ssh_smart_falls_back_to_scp(transfer_conn, tmpdir, monkeypatch, action):
++    monkeypatch.setattr(C, 'DEFAULT_SCP_IF_SSH', False)
++    transfer_conn.set_option('ssh_transfer_method', None)
++    transfer_conn.set_option('scp_if_ssh', 'smart')
++    transfer_conn._bare_run.side_effect = [(1, b'stdout', b'some errors'), (0, b'', b'')]
++    in_path, out_path = _paths(action, tmpdir)
++
++    _transfer(transfer_conn, action, in_path, out_path)
++    calls = transfer_conn._bare_run.call_args_list
++    assert len(calls) == 2
++    assert calls[0][0] == (CMD, _sftp_data(action, in_path, out_path))
++    assert calls[1][0] == (CMD, None)
++
++
++def test_transfer_method_from_inventory_vars(transfer_conn, tmpdir, monkeypatch):
++    monkeypatch.setattr(C, 'DEFAULT_SCP_IF_SSH', False)
++    transfer_conn.set_options(var_options={'ansible_ssh_transfer_method': 'scp', 'ansible_scp_if_ssh': False})
++    in_path, out_path = _paths('put', tmpdir)
++
++    transfer_conn.put_file(in_path, out_path)
++    transfer_conn._bare_run.assert_called_once_with(CMD, None, checkrc=False)
++
++
++# ---------------------------------------------------------------------------
++# retries
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize('retries', [0, 2, 5])
++def test_exec_command_retries_on_exception(exec_conn, monkeypatch, retries):
++    monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 9)
++    exec_conn.set_option('retries', retries)
++    exec_conn._bare_run.side_effect = Exception('bad')
++
++    with pytest.raises(Exception, match='bad'):
++        exec_conn.exec_command('ls')
++    assert exec_conn._bare_run.call_count == retries + 1
++
++
++@pytest.mark.parametrize('retries', [0, 3])
++def test_exec_command_retries_on_connection_failure(exec_conn, monkeypatch, retries):
++    monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 9)
++    exec_conn.set_option('retries', retries)
++    exec_conn._bare_run.side_effect = AnsibleConnectionFailure('unreachable')
++
++    with pytest.raises(AnsibleConnectionFailure):
++        exec_conn.exec_command('ls')
++    assert exec_conn._bare_run.call_count == retries + 1
++
++
++def test_exec_command_retries_on_ssh_255(exec_conn, monkeypatch):
++    monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 0)
++    exec_conn.set_option('retries', 3)
++    exec_conn._bare_run.return_value = (255, b'', b'Connection refused\n')
++
++    with pytest.raises(AnsibleConnectionFailure):
++        exec_conn.exec_command('ls')
++    assert exec_conn._bare_run.call_count == 4
++
++
++def test_exec_command_retry_then_success(exec_conn, monkeypatch):
++    monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 0)
++    exec_conn.set_option('retries', 2)
++    exec_conn._bare_run.side_effect = [Exception('bad'), AnsibleConnectionFailure('unreachable'), (0, b'out', b'err')]
++
++    rc, stdout, stderr = exec_conn.exec_command('ls')
++    assert rc == 0
++    assert stdout == b'out'
++    assert stderr == b'err'
++    assert exec_conn._bare_run.call_count == 3
++
++
++def test_exec_command_attempt_limit_reached(exec_conn, monkeypatch):
++    monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 9)
++    exec_conn.set_option('retries', 1)
++    exec_conn._bare_run.side_effect = [Exception('first'), Exception('second'), (0, b'out', b'err')]
++
++    with pytest.raises(Exception, match='second'):
++        exec_conn.exec_command('ls')
++    assert exec_conn._bare_run.call_count == 2
++
++
++def test_retries_from_inventory_vars(exec_conn, monkeypatch):
++    monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 9)
++    exec_conn.set_options(var_options={'ansible_ssh_retries': 2})
++    exec_conn._bare_run.side_effect = Exception('bad')
++
++    with pytest.raises(Exception, match='bad'):
++        exec_conn.exec_command('ls')
++    assert exec_conn._bare_run.call_count == 3
++
++
++@pytest.mark.parametrize('retries', [1, 4])
++def test_sshpass_invalid_password_no_retries(exec_conn, monkeypatch, retries):
++    monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 9)
++    exec_conn.set_option('retries', retries)
++    exec_conn._build_command.return_value = [b'sshpass', b'-d41', b'ssh', b'-C']
++    exec_conn._bare_run.return_value = (5, b'', b'Permission denied, please try again.\n')
++
++    with pytest.raises(AnsibleAuthenticationFailure) as exc_info:
++        exec_conn.exec_command('ls')
++    assert exc_info.value.message == ('Invalid/incorrect username/password. Skipping remaining %d retries to prevent account lockout: '
++                                      'Permission denied, please try again.' % retries)
++    assert exec_conn._bare_run.call_count == 1
++
++
++@pytest.mark.parametrize('action', ['put', 'fetch'])
++@pytest.mark.parametrize('retries', [0, 2])
++def test_file_transfer_retries_on_exception(transfer_conn, tmpdir, monkeypatch, action, retries):
++    monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 9)
++    transfer_conn.set_option('ssh_transfer_method', 'sftp')
++    transfer_conn.set_option('retries', retries)
++    transfer_conn._bare_run.side_effect = Exception('bad')
++    in_path, out_path = _paths(action, tmpdir)
++
++    with pytest.raises(Exception, match='bad'):
++        _transfer(transfer_conn, action, in_path, out_path)
++    assert transfer_conn._bare_run.call_count == retries + 1
++
++
++@pytest.mark.parametrize('action', ['put', 'fetch'])
++def test_file_transfer_retries_on_connection_failure(transfer_conn, tmpdir, monkeypatch, action):
++    monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 0)
++    transfer_conn.set_option('ssh_transfer_method', 'sftp')
++    transfer_conn.set_option('retries', 3)
++    transfer_conn._bare_run.return_value = (255, b'', b'Connection refused\n')
++    in_path, out_path = _paths(action, tmpdir)
++
++    with pytest.raises(AnsibleConnectionFailure):
++        _transfer(transfer_conn, action, in_path, out_path)
++    assert transfer_conn._bare_run.call_count == 4
++
++
++@pytest.mark.parametrize('action', ['put', 'fetch'])
++def test_file_transfer_retry_then_success(transfer_conn, tmpdir, monkeypatch, action):
++    monkeypatch.setattr(C, 'ANSIBLE_SSH_RETRIES', 0)
++    transfer_conn.set_option('ssh_transfer_method', 'sftp')
++    transfer_conn.set_option('retries', 3)
++    transfer_conn._bare_run.side_effect = [(255, b'', b'Connection refused\n'), (0, b'my_stdout', b'my_stderr')]
++    in_path, out_path = _paths(action, tmpdir)
++
++    rc, stdout, stderr = _transfer(transfer_conn, action, in_path, out_path)
++    assert rc == 0
++    assert stdout == b'my_stdout'
++    assert stderr == b'my_stderr'
++    assert transfer_conn._bare_run.call_count == 2
++
++
++# ---------------------------------------------------------------------------
++# host key checking
++# ---------------------------------------------------------------------------
++
++@pytest.mark.parametrize('hkc, global_hkc, expect_disabled', [
++    (False, True, True),
++    (True, False, False),
++])
++def test_build_command_host_key_checking_from_option_store(conn, monkeypatch, hkc, global_hkc, expect_disabled):
++    monkeypatch.setattr(C, 'HOST_KEY_CHECKING', global_hkc)
++    conn.set_option('host_key_checking', hkc)
++    conn.set_option('ssh_args', '')
++
++    cmd = conn._build_command('ssh', 'ssh', 'some_host')
++    assert (b'StrictHostKeyChecking=no' in cmd) is expect_disabled
++
++
++# ---------------------------------------------------------------------------
++# reset
++# ---------------------------------------------------------------------------
++
++def _fake_build_command(binary, subsystem, *other_args):
++    return [to_bytes(binary), b'-o', b'ControlPersist=60s'] + [to_bytes(a) for a in other_args]
++
++
++@pytest.mark.parametrize('check_rc, expect_stop', [(255, False), (0, True)])
++def test_reset_only_stops_active_connection(conn, check_rc, expect_stop):
++    conn._build_command = MagicMock(side_effect=_fake_build_command)
++    popen_res = MagicMock()
++    popen_res.communicate.return_value = (b'', b'')
++    popen_res.wait.return_value = check_rc
++
++    with patch('subprocess.Popen', return_value=popen_res) as mock_popen:
++        conn.reset()
++
++    sent = [c[0][0] for c in mock_popen.call_args_list]
++    stops = [c for c in sent if b'stop' in c]
++    assert bool(stops) is expect_stop

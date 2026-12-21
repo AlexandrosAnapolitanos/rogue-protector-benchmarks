@@ -1,0 +1,1726 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+## Title: Thread an `upgrade` flag through the Ansible Galaxy collection installation pipeline
+
+### Description
+
+The Ansible Galaxy collection installation code path is being extended to support upgrading already-installed collections. As a prerequisite for that feature, the internal installation and dependency-resolution functions need to accept and propagate a new boolean `upgrade` flag.
+
+The functions that drive collection installation (`install_collections()`), dependency-map resolution (`_resolve_depenency_map()`), and resolver construction (`build_collection_dependency_resolver()`) must each accept an `upgrade` flag and pass it down to the next layer. When `upgrade` is `False`, every one of these functions must behave exactly as it does today, so existing installation, download, and dependency-resolution flows continue to work unchanged.
+
+## Requirements
+- `_resolve_depenency_map()` must accept `upgrade` as a boolean positional parameter. The full positional parameter order must be: `collections`, `galaxy_apis`, `concrete_artifacts_manager`, `preferred_candidates`, `no_deps`, `allow_pre_release`, `upgrade`.
+
+- `build_collection_dependency_resolver()` must accept `upgrade` as a boolean parameter, and `_resolve_depenency_map()` must forward its own `upgrade` value into this call.
+
+- `install_collections()` must accept `upgrade` as a positional parameter between `force_deps` and `allow_pre_release`. The full positional parameter order must be: `collections`, `output_path`, `apis`, `ignore_errors`, `no_deps`, `force`, `force_deps`, `upgrade`, `allow_pre_release`, `artifacts_manager`. The value of `upgrade` must be forwarded into the `_resolve_depenency_map()` call that `install_collections()` performs.
+
+- When `upgrade` is `False`, `_resolve_depenency_map()`, `build_collection_dependency_resolver()`, and `install_collections()` must preserve their existing behavior, and existing callers (including the collection download path) must continue to work by supplying `upgrade=False`.
+
+- The `upgrade` flag must reach dependency resolution and change how already-installed (preferred) candidates are reconciled against the versions available from the servers. Given a set of preferred/preinstalled candidates supplied to `_resolve_depenency_map()`:
+  - When `upgrade` is `False`, an installed candidate that still satisfies the requested requirement must be retained as the resolved version, even when the servers offer a strictly newer version that would also satisfy the requirement. For example, with an installed `1.0.0` that satisfies the request and `2.0.0` also available, resolution must yield `1.0.0`.
+  - When `upgrade` is `True`, resolution must not stick to the installed candidate if a newer satisfying version is available from the servers; it must resolve to the newest available version that satisfies the requirement. For example, with an installed `1.0.0` and `2.0.0` available, resolution must yield `2.0.0`. Candidate selection must still respect the pre-release setting, so with pre-releases enabled and an installed `1.0.9`, an available `1.1.0-beta.1` must be chosen as the upgrade target.
+
+## New Interfaces
+No new interfaces are introduced.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/galaxy/collection/__init__.py — _resolve_depenency_map (starts at line 1285)
+```
+def _resolve_depenency_map(
+        requested_requirements,  # type: Iterable[Requirement]
+        galaxy_apis,  # type: Iterable[GalaxyAPI]
+        concrete_artifacts_manager,  # type: ConcreteArtifactsManager
+        preferred_candidates,  # type: Optional[Iterable[Candidate]]
+        no_deps,  # type: bool
+        allow_pre_release,  # type: bool
+):  # type: (...) -> Dict[str, Candidate]
+    """Return the resolved dependency map."""
+    collection_dep_resolver = build_collection_dependency_resolver(
+        galaxy_apis=galaxy_apis,
+        concrete_artifacts_manager=concrete_artifacts_manager,
+        user_requirements=requested_requirements,
+        preferred_candidates=preferred_candidates,
+        with_deps=not no_deps,
+        with_pre_releases=allow_pre_release,
+    )
+    try:
+        return collection_dep_resolver.resolve(
+            requested_requirements,
+            max_rounds=2000000,  # NOTE: same constant pip uses
+        ).mapping
+    except CollectionDependencyResolutionImpossible as dep_exc:
+        conflict_causes = (
+            '* {req.fqcn!s}:{req.ver!s} ({dep_origin!s})'.format(
+                req=req_inf.requirement,
+                dep_origin='direct request'
+                if req_inf.parent is None
+                else 'dependency of {parent!s}'.
+                format(parent=req_inf.parent),
+            )
+            for req_inf in dep_exc.causes
+        )
+        error_msg_lines = chain(
+            (
+                'Failed to resolve the requested '
+                'dependencies map. Could not satisfy the following '
+                'requirements:',
+            ),
+            conflict_causes,
+        )
+        raise raise_from(  # NOTE: Leading "raise" is a hack for mypy bug #9717
+            AnsibleError('\n'.join(error_msg_lines)),
+            dep_exc,
+        )
+```
+
+### lib/ansible/galaxy/dependency_resolution/__init__.py — build_collection_dependency_resolver (starts at line 31)
+```
+def build_collection_dependency_resolver(
+        galaxy_apis,  # type: Iterable[GalaxyAPI]
+        concrete_artifacts_manager,  # type: ConcreteArtifactsManager
+        user_requirements,  # type: Iterable[Requirement]
+        preferred_candidates=None,  # type: Iterable[Candidate]
+        with_deps=True,  # type: bool
+        with_pre_releases=False,  # type: bool
+):  # type: (...) -> CollectionDependencyResolver
+    """Return a collection dependency resolver.
+
+    The returned instance will have a ``resolve()`` method for
+    further consumption.
+    """
+    return CollectionDependencyResolver(
+        CollectionDependencyProvider(
+            apis=MultiGalaxyAPIProxy(galaxy_apis, concrete_artifacts_manager),
+            concrete_artifacts_manager=concrete_artifacts_manager,
+            user_requirements=user_requirements,
+            preferred_candidates=preferred_candidates,
+            with_deps=with_deps,
+            with_pre_releases=with_pre_releases,
+        ),
+        CollectionDependencyReporter(),
+    )
+```
+
+### lib/ansible/galaxy/collection/__init__.py — install_collections (starts at line 402)
+```
+def install_collections(
+        collections,  # type: Iterable[Requirement]
+        output_path,  # type: str
+        apis,  # type: Iterable[GalaxyAPI]
+        ignore_errors,  # type: bool
+        no_deps,  # type: bool
+        force,  # type: bool
+        force_deps,  # type: bool
+        allow_pre_release,  # type: bool
+        artifacts_manager,  # type: ConcreteArtifactsManager
+):  # type: (...) -> None
+    """Install Ansible collections to the path specified.
+
+    :param collections: The collections to install.
+    :param output_path: The path to install the collections to.
+    :param apis: A list of GalaxyAPIs to query when searching for a collection.
+    :param validate_certs: Whether to validate the certificates if downloading a tarball.
+    :param ignore_errors: Whether to ignore any errors when installing the collection.
+    :param no_deps: Ignore any collection dependencies and only install the base requirements.
+    :param force: Re-install a collection if it has already been installed.
+    :param force_deps: Re-install a collection as well as its dependencies if they have already been installed.
+    """
+    existing_collections = {
+        Requirement(coll.fqcn, coll.ver, coll.src, coll.type)
+        for coll in find_existing_collections(output_path, artifacts_manager)
+    }
+
+    unsatisfied_requirements = set(
+        chain.from_iterable(
+            (
+                Requirement.from_dir_path(sub_coll, artifacts_manager)
+                for sub_coll in (
+                    artifacts_manager.
+                    get_direct_collection_dependencies(install_req).
+                    keys()
+                )
+            )
+            if install_req.is_subdirs else (install_req, )
+            for install_req in collections
+        ),
+    )
+    requested_requirements_names = {req.fqcn for req in unsatisfied_requirements}
+
+    # NOTE: Don't attempt to reevaluate already installed deps
+    # NOTE: unless `--force` or `--force-with-deps` is passed
+    unsatisfied_requirements -= set() if force or force_deps else {
+        req
+        for req in unsatisfied_requirements
+        for exs in existing_collections
+        if req.fqcn == exs.fqcn and meets_requirements(exs.ver, req.ver)
+    }
+
+    if not unsatisfied_requirements:
+        display.display(
+            'Nothing to do. All requested collections are already '
+            'installed. If you want to reinstall them, '
+            'consider using `--force`.'
+        )
+        return
+
+    # FIXME: This probably needs to be improved to
+    # FIXME: properly match differing src/type.
+    existing_non_requested_collections = {
+        coll for coll in existing_collections
+        if coll.fqcn not in requested_requirements_names
+    }
+
+    preferred_requirements = (
+        [] if force_deps
+        else existing_non_requested_collections if force
+        else existing_collections
+    )
+    preferred_collections = {
+        Candidate(coll.fqcn, coll.ver, coll.src, coll.type)
+        for coll in preferred_requirements
+    }
+    with _display_progress("Process install dependency map"):
+        try:
+            dependency_map = _resolve_depenency_map(
+                collections,
+                galaxy_apis=apis,
+                preferred_candidates=preferred_collections,
+                concrete_artifacts_manager=artifacts_manager,
+                no_deps=no_deps,
+                allow_pre_release=allow_pre_release,
+            )
+        except InconsistentCandidate as inconsistent_candidate_exc:
+            # FIXME: Processing this error is hacky and should be removed along
+            # FIXME: with implementing the automatic replacement for installed
+            # FIXME: collections.
+            if not all(
+                    inconsistent_candidate_exc.candidate.fqcn == r.fqcn
+                    for r in inconsistent_candidate_exc.criterion.iter_requirement()
+            ):
+                raise
+
+            req_info = inconsistent_candidate_exc.criterion.information[0]
+            force_flag = (
+                '--force' if req_info.parent is None
+                else '--force-with-deps'
+            )
+            raise_from(
+                AnsibleError(
+                    'Cannot meet requirement {collection!s} as it is already '
+                    "installed at version '{installed_ver!s}'. "
+                    'Use {force_flag!s} to overwrite'.format(
+                        collection=req_info.requirement,
+                        force_flag=force_flag,
+                        installed_ver=inconsistent_candidate_exc.candidate.ver,
+                    )
+                ),
+                inconsistent_candidate_exc,
+            )
+
+    with _display_progress("Starting collection install process"):
+        for fqcn, concrete_coll_pin in dependency_map.items():
+            if concrete_coll_pin.is_virtual:
+                display.vvvv(
+                    "Skipping '{coll!s}' as it is virtual".
+                    format(coll=to_text(concrete_coll_pin)),
+                )
+                continue
+
+            if concrete_coll_pin in preferred_collections:
+                display.display(
+                    "Skipping '{coll!s}' as it is already installed".
+                    format(coll=to_text(concrete_coll_pin)),
+                )
+                continue
+
+            try:
+                install(concrete_coll_pin, output_path, artifacts_manager)
+            except AnsibleError as err:
+                if ignore_errors:
+                    display.warning(
+                        'Failed to install collection {coll!s} but skipping '
+                        'due to --ignore-errors being set. Error: {error!s}'.
+                        format(
+                            coll=to_text(concrete_coll_pin),
+                            error=to_text(err),
+                        )
+                    )
+                else:
+                    raise
+```
+
+### lib/ansible/galaxy/dependency_resolution/providers.py — get_preference (starts at line 125)
+```
+def get_preference(
+            self,  # type: CollectionDependencyProvider
+            resolution,  # type: Optional[Candidate]
+            candidates,  # type: List[Candidate]
+            information,  # type: List[NamedTuple]
+    ):  # type: (...) -> Union[float, int]
+        """Return sort key function return value for given requirement.
+
+        This result should be based on preference that is defined as
+        "I think this requirement should be resolved first".
+        The lower the return value is, the more preferred this
+        group of arguments is.
+
+        :param resolution: Currently pinned candidate, or ``None``.
+
+        :param candidates: A list of possible candidates.
+
+        :param information: A list of requirement information.
+
+        Each ``information`` instance is a named tuple with two entries:
+
+          * ``requirement`` specifies a requirement contributing to
+            the current candidate list
+
+          * ``parent`` specifies the candidate that provides
+            (dependend on) the requirement, or `None`
+            to indicate a root requirement.
+
+        The preference could depend on a various of issues, including
+        (not necessarily in this order):
+
+          * Is this package pinned in the current resolution result?
+
+          * How relaxed is the requirement? Stricter ones should
+            probably be worked on first? (I don't know, actually.)
+
+          * How many possibilities are there to satisfy this
+            requirement? Those with few left should likely be worked on
+            first, I guess?
+
+          * Are there any known conflicts for this requirement?
+            We should probably work on those with the most
+            known conflicts.
+
+        A sortable value should be returned (this will be used as the
+        `key` parameter of the built-in sorting function). The smaller
+        the value is, the more preferred this requirement is (i.e. the
+        sorting function is called with ``reverse=False``).
+        """
+        if any(
+                candidate in self._preferred_candidates
+                for candidate in candidates
+        ):
+            # NOTE: Prefer pre-installed candidates over newer versions
+            # NOTE: available from Galaxy or other sources.
+            return float('-inf')
+        return len(candidates)
+```
+
+### lib/ansible/cli/galaxy.py — _execute_install_collection (starts at line 1174)
+```
+def _execute_install_collection(
+            self, requirements, path, artifacts_manager,
+    ):
+        force = context.CLIARGS['force']
+        ignore_errors = context.CLIARGS['ignore_errors']
+        no_deps = context.CLIARGS['no_deps']
+        force_with_deps = context.CLIARGS['force_with_deps']
+        allow_pre_release = context.CLIARGS['allow_pre_release'] if 'allow_pre_release' in context.CLIARGS else False
+
+        collections_path = C.COLLECTIONS_PATHS
+        if len([p for p in collections_path if p.startswith(path)]) == 0:
+            display.warning("The specified collections path '%s' is not part of the configured Ansible "
+                            "collections paths '%s'. The installed collection won't be picked up in an Ansible "
+                            "run." % (to_text(path), to_text(":".join(collections_path))))
+
+        output_path = validate_collection_path(path)
+        b_output_path = to_bytes(output_path, errors='surrogate_or_strict')
+        if not os.path.exists(b_output_path):
+            os.makedirs(b_output_path)
+
+        install_collections(
+            requirements, output_path, self.api_servers, ignore_errors,
+            no_deps, force, force_with_deps,
+            allow_pre_release=allow_pre_release,
+            artifacts_manager=artifacts_manager,
+        )
+
+        return 0
+```
+
+### lib/ansible/galaxy/dependency_resolution/providers.py — find_matches (starts at line 183)
+```
+def find_matches(self, requirements):
+        # type: (List[Requirement]) -> List[Candidate]
+        r"""Find all possible candidates satisfying given requirements.
+
+        This tries to get candidates based on the requirements' types.
+
+        For concrete requirements (SCM, dir, namespace dir, local or
+        remote archives), the one-and-only match is returned
+
+        For a "named" requirement, Galaxy-compatible APIs are consulted
+        to find concrete candidates for this requirement. Of theres a
+        pre-installed candidate, it's prepended in front of others.
+
+        :param requirements: A collection of requirements which all of \
+                             the returned candidates must match. \
+                             All requirements are guaranteed to have \
+                             the same identifier. \
+                             The collection is never empty.
+
+        :returns: An iterable that orders candidates by preference, \
+                  e.g. the most preferred candidate comes first.
+        """
+        # FIXME: The first requirement may be a Git repo followed by
+        # FIXME: its cloned tmp dir. Using only the first one creates
+        # FIXME: loops that prevent any further dependency exploration.
+        # FIXME: We need to figure out how to prevent this.
+        first_req = requirements[0]
+        fqcn = first_req.fqcn
+        # The fqcn is guaranteed to be the same
+        coll_versions = self._api_proxy.get_collection_versions(first_req)
+        if first_req.is_concrete_artifact:
+            # FIXME: do we assume that all the following artifacts are also concrete?
+            # FIXME: does using fqcn==None cause us problems here?
+
+            return [
+                Candidate(fqcn, version, _none_src_server, first_req.type)
+                for version, _none_src_server in coll_versions
+            ]
+
+        preinstalled_candidates = {
+            candidate for candidate in self._preferred_candidates
+            if candidate.fqcn == fqcn
+        }
+
+        return list(preinstalled_candidates) + sorted(
+            {
+                candidate for candidate in (
+                    Candidate(fqcn, version, src_server, 'galaxy')
+                    for version, src_server in coll_versions
+                )
+                if all(self.is_satisfied_by(requirement, candidate) for requirement in requirements)
+                # FIXME
+                # if all(self.is_satisfied_by(requirement, candidate) and (
+                #     requirement.src is None or  # if this is true for some candidates but not all it will break key param - Nonetype can't be compared to str
+                #     requirement.src == candidate.src
+                # ))
+            },
+            key=lambda candidate: (
+                SemanticVersion(candidate.ver), candidate.src,
+            ),
+            reverse=True,  # prefer newer versions over older ones
+        )
+```
+
+### lib/ansible/galaxy/dependency_resolution/providers.py — __init__
+```
+def __init__(
+            self,  # type: CollectionDependencyProvider
+            apis,  # type: MultiGalaxyAPIProxy
+            concrete_artifacts_manager=None,  # type: ConcreteArtifactsManager
+            user_requirements=None,  # type: Iterable[Requirement]
+            preferred_candidates=None,  # type: Iterable[Candidate]
+            with_deps=True,  # type: bool
+            with_pre_releases=False,  # type: bool
+    ):  # type: (...) -> None
+        r"""Initialize helper attributes.
+
+        :param api: An instance of the multiple Galaxy APIs wrapper.
+
+        :param concrete_artifacts_manager: An instance of the caching \
+                                           concrete artifacts manager.
+
+        :param with_deps: A flag specifying whether the resolver \
+                          should attempt to pull-in the deps of the \
+                          requested requirements. On by default.
+
+        :param with_pre_releases: A flag specifying whether the \
+                                  resolver should skip pre-releases. \
+                                  Off by default.
+        """
+        self._api_proxy = apis
+        self._make_req_from_dict = functools.partial(
+            Requirement.from_requirement_dict,
+            art_mgr=concrete_artifacts_manager,
+        )
+        self._pinned_candidate_requests = set(
+            Candidate(req.fqcn, req.ver, req.src, req.type)
+            for req in (user_requirements or ())
+            if req.is_concrete_artifact or (
+                req.ver != '*' and
+                not req.ver.startswith(('<', '>', '!='))
+            )
+        )
+        self._preferred_candidates = set(preferred_candidates or ())
+        self._with_deps = with_deps
+        self._with_pre_releases = with_pre_releases
+```
+
+### lib/ansible/galaxy/collection/__init__.py — <module>
+```
+# -*- coding: utf-8 -*-
+# Copyright: (c) 2019-2021, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+"""Installed collections management package."""
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 7-8 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @7) …
+import errno
+import fnmatch
+import json
+import os
+import shutil
+import stat
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import yaml
+
+from collections import namedtuple
+from contextlib import contextmanager
+from distutils.version import LooseVersion
+from hashlib import sha256
+from io import BytesIO
+from itertools import chain
+from resolvelib.resolvers import InconsistentCandidate
+from yaml.error import YAMLError
+
+# NOTE: Adding type ignores is a hack for mypy to shut up wrt bug #1153
+try:
+    import queue  # type: ignore[import]
+except ImportError:  # Python 2
+    import Queue as queue  # type: ignore[import,no-redef]
+
+try:
+    # NOTE: It's in Python 3 stdlib and can be installed on Python 2
+    # NOTE: via `pip install typing`. Unnecessary in runtime.
+    # NOTE: `TYPE_CHECKING` is True during mypy-typecheck-time.
+    from typing import TYPE_CHECKING
+except ImportError:
+    TYPE_CHECKING = False
+
+if TYPE_CHECKING:
+    from typing import Dict, Iterable, List, Optional, Text, Union
+    if sys.version_info[:2] >= (3, 8):
+        from typing import Literal
+    else:  # Python 2 + Python 3.4-3.7
+        from typing_extensions import Literal
+
+    from ansible.galaxy.api import GalaxyAPI
+    from ansible.galaxy.collection.concrete_artifact_manager import (
+        ConcreteArtifactsManager,
+    )
+
+    ManifestKeysType = Literal[
+        'collection_info', 'file_manifest_file', 'format',
+    ]
+    FileMetaKeysType = Literal[
+        'name',
+        'ftype',
+        'chksum_type',
+        'chksum_sha256',
+        'format',
+    ]
+    CollectionInfoKeysType = Literal[
+        # collection meta:
+        'namespace', 'name', 'version',
+        'authors', 'readme',
+        'tags', 'description',
+        'license', 'license_file',
+        'dependencies',
+        'repository', 'documentation',
+        'homepage', 'issues',
+
+        # files meta:
+        FileMetaKeysType,
+    ]
+    ManifestValueType = Dict[
+        CollectionInfoKeysType,
+        Optional[
+            Union[
+                int, str,  # scalars, like name/ns, schema version
+                List[str],  # lists of scalars, like tags
+                Dict[str, str],  # deps map
+            ],
+        ],
+    ]
+    CollectionManifestType = Dict[ManifestKeysType, ManifestValueType]
+    FileManifestEntryType = Dict[FileMetaKeysType, Optional[Union[str, int]]]
+    FilesManifestType = Dict[
+        Literal['files', 'format'],
+        Union[List[FileManifestEntryType], int],
+    ]
+
+import ansible.constants as C
+from ansible.errors import AnsibleError
+from ansible.galaxy import get_collections_galaxy_meta_info
+from ansible.galaxy.collection.concrete_artifact_manager import (
+    _consume_file,
+    _download_file,
+    _get_meta_from_src_dir,
+    _tarfile_extract,
+)
+from ansible.galaxy.collection.galaxy_api_proxy import MultiGalaxyAPIProxy
+from ansible.galaxy.dependency_resolution import (
+    build_collection_dependency_resolver,
+)
+from ansible.galaxy.dependency_resolution.dataclasses import (
+    Candidate, Requirement, _is_installed_collection_dir,
+)
+from ansible.galaxy.dependency_resolution.errors import (
+    CollectionDependencyResolutionImpossible,
+)
+from ansible.galaxy.dependency_resolution.versioning import meets_requirements
+from ansible.module_utils.six import raise_from
+from ansible.module_utils._text import to_bytes, to_native, to_text
+from ansible.utils.collection_loader import AnsibleCollectionRef
+from ansible.utils.display import Display
+from ansible.utils.hashing import secure_hash, secure_hash_s
+from ansible.utils.version import SemanticVersion
+# … lines 123-679 elided by DevLoops (extracted as separate symbols: display [variable] @125, MANIFEST_FORMAT [constant] @127, ModifiedContent [variable] @129, verify_local_collection [FunctionDef] @132, build_collection [FunctionDef] @217, download_collections [FunctionDef] @263, publish_collection [FunctionDef] @365, install_collections [FunctionDef] @402, +3 more) …
+@contextmanager
+# … lines 681-688 elided by DevLoops (extracted as separate symbols: _tempdir [FunctionDef] @681) …
+@contextmanager
+# … lines 690-1329 elided by DevLoops (extracted as separate symbols: _display_progress [FunctionDef] @690, _verify_file_hash [FunctionDef] @757, _build_files_manifest [FunctionDef] @770, _build_manifest [FunctionDef] @855, _build_collection_tar [FunctionDef] @888, _build_collection_dir [FunctionDef] @958, find_existing_collections [FunctionDef] @1003, install [FunctionDef] @1038, +9 more) …
+```
+
+### lib/ansible/galaxy/dependency_resolution/__init__.py — <module>
+```
+# -*- coding: utf-8 -*-
+# Copyright: (c) 2020-2021, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+"""Dependency resolution machinery."""
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 7-8 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @7) …
+try:
+    from typing import TYPE_CHECKING
+except ImportError:
+    TYPE_CHECKING = False
+
+if TYPE_CHECKING:
+    from typing import Iterable
+    from ansible.galaxy.api import GalaxyAPI
+    from ansible.galaxy.collection.concrete_artifact_manager import (
+        ConcreteArtifactsManager,
+    )
+    from ansible.galaxy.dependency_resolution.dataclasses import (
+        Candidate,
+        Requirement,
+    )
+
+from ansible.galaxy.collection.galaxy_api_proxy import MultiGalaxyAPIProxy
+from ansible.galaxy.dependency_resolution.providers import CollectionDependencyProvider
+from ansible.galaxy.dependency_resolution.reporters import CollectionDependencyReporter
+from ansible.galaxy.dependency_resolution.resolvers import CollectionDependencyResolver
+# … lines 29-54 elided by DevLoops (extracted as separate symbols: build_collection_dependency_resolver [FunctionDef] @31) …
+```
+
+### lib/ansible/galaxy/collection/__init__.py — download_collections
+```
+def download_collections(
+        collections,  # type: Iterable[Requirement]
+        output_path,  # type: str
+        apis,  # type: Iterable[GalaxyAPI]
+        no_deps,  # type: bool
+        allow_pre_release,  # type: bool
+        artifacts_manager,  # type: ConcreteArtifactsManager
+):  # type: (...) -> None
+    """Download Ansible collections as their tarball from a Galaxy server to the path specified and creates a requirements
+    file of the downloaded requirements to be used for an install.
+
+    :param collections: The collections to download, should be a list of tuples with (name, requirement, Galaxy Server).
+    :param output_path: The path to download the collections to.
+    :param apis: A list of GalaxyAPIs to query when search for a collection.
+    :param validate_certs: Whether to validate the certificate if downloading a tarball from a non-Galaxy host.
+    :param no_deps: Ignore any collection dependencies and only download the base requirements.
+    :param allow_pre_release: Do not ignore pre-release versions when selecting the latest.
+    """
+    with _display_progress("Process download dependency map"):
+        dep_map = _resolve_depenency_map(
+            set(collections),
+            galaxy_apis=apis,
+            preferred_candidates=None,
+            concrete_artifacts_manager=artifacts_manager,
+            no_deps=no_deps,
+            allow_pre_release=allow_pre_release,
+        )
+
+    b_output_path = to_bytes(output_path, errors='surrogate_or_strict')
+
+    requirements = []
+    with _display_progress(
+            "Starting collection download process to '{path!s}'".
+            format(path=output_path),
+    ):
+        for fqcn, concrete_coll_pin in dep_map.copy().items():  # FIXME: move into the provider
+            if concrete_coll_pin.is_virtual:
+                display.v(
+                    'Virtual collection {coll!s} is not downloadable'.
+                    format(coll=to_text(concrete_coll_pin)),
+                )
+                continue
+
+            display.display(
+                u"Downloading collection '{coll!s}' to '{path!s}'".
+                format(coll=to_text(concrete_coll_pin), path=to_text(b_output_path)),
+            )
+
+            b_src_path = (
+                artifacts_manager.get_artifact_path
+                if concrete_coll_pin.is_concrete_artifact
+                else artifacts_manager.get_galaxy_artifact_path
+            )(concrete_coll_pin)
+
+            b_dest_path = os.path.join(
+                b_output_path,
+                os.path.basename(b_src_path),
+            )
+
+            if concrete_coll_pin.is_dir:
+                b_dest_path = to_bytes(
+                    build_collection(
+                        to_text(b_src_path, errors='surrogate_or_strict'),
+                        to_text(output_path, errors='surrogate_or_strict'),
+                        force=True,
+                    ),
+                    errors='surrogate_or_strict',
+                )
+            else:
+                shutil.copy(to_native(b_src_path), to_native(b_dest_path))
+
+            display.display(
+                "Collection '{coll!s}' was downloaded successfully".
+                format(coll=concrete_coll_pin),
+            )
+            requirements.append({
+                # FIXME: Consider using a more specific upgraded format
+                # FIXME: having FQCN in the name field, with src field
+                # FIXME: pointing to the file path, and explicitly set
+                # FIXME: type. If version and name are set, it'd
+                # FIXME: perform validation against the actual metadata
+                # FIXME: in the artifact src points at.
+                'name': to_native(os.path.basename(b_dest_path)),
+                'version': concrete_coll_pin.ver,
+            })
+
+        requirements_path = os.path.join(output_path, 'requirements.yml')
+        b_requirements_path = to_bytes(
+            requirements_path, errors='surrogate_or_strict',
+        )
+        display.display(
+            u'Writing requirements.yml file of downloaded collections '
+            "to '{path!s}'".format(path=to_text(requirements_path)),
+        )
+        yaml_bytes = to_bytes(
+            yaml.safe_dump({'collections': requirements}),
+            errors='surrogate_or_strict',
+        )
+        with open(b_requirements_path, mode='wb') as req_fd:
+            req_fd.write(yaml_bytes)
+```
+
+### lib/ansible/galaxy/dependency_resolution/providers.py — CollectionDependencyProvider
+```
+class CollectionDependencyProvider(AbstractProvider):
+    """Delegate providing a requirement interface for the resolver."""
+    def __init__(
+            self,  # type: CollectionDependencyProvider
+            apis,  # type: MultiGalaxyAPIProxy
+            concrete_artifacts_manager=None,  # type: ConcreteArtifactsManager
+            user_requirements=None,  # type: Iterable[Requirement]
+            preferred_candidates=None,  # type: Iterable[Candidate]
+            with_deps=True,  # type: bool
+            with_pre_releases=False,  # type: bool
+    ):  # type: (...) -> None
+        r"""Initialize helper attributes.
+
+        :param api: An instance of the multiple Galaxy APIs wrapper.
+
+        :param concrete_artifacts_manager: An instance of the caching \
+                                           concrete artifacts manager.
+
+        :param with_deps: A flag specifying whether the resolver \
+                          should attempt to pull-in the deps of the \
+                          requested requirements. On by default.
+
+        :param with_pre_releases: A flag specifying whether the \
+                                  resolver should skip pre-releases. \
+                                  Off by default.
+        """
+        self._api_proxy = apis
+        self._make_req_from_dict = functools.partial(
+            Requirement.from_requirement_dict,
+            art_mgr=concrete_artifacts_manager,
+        )
+        self._pinned_candidate_requests = set(
+            Candidate(req.fqcn, req.ver, req.src, req.type)
+            for req in (user_requirements or ())
+            if req.is_concrete_artifact or (
+                req.ver != '*' and
+                not req.ver.startswith(('<', '>', '!='))
+            )
+        )
+        self._preferred_candidates = set(preferred_candidates or ())
+        self._with_deps = with_deps
+        self._with_pre_releases = with_pre_releases
+    def _is_user_requested(self, candidate):  # type: (Candidate) -> bool
+        ...
+    def identify(self, requirement_or_candidate):
+        ...
+    def get_preference(
+        ...
+    def find_matches(self, requirements):
+        ...
+    def is_satisfied_by(self, requirement, candidate):
+        ...
+    def get_dependencies(self, candidate):
+        ...
+```
+
+### lib/ansible/cli/galaxy.py — execute_install
+```
+            return
+
+        if role_requirements:
+            display.display("Starting galaxy role install process")
+            self._execute_install_role(role_requirements)
+
+        if collection_requirements:
+            display.display("Starting galaxy collection install process")
+            # Collections can technically be installed even when ansible-galaxy is in role mode so we need to pass in
+            # the install path as context.CLIARGS['collections_path'] won't be set (default is calculated above).
+            self._execute_install_collection(
+                collection_requirements, collection_path,
+                artifacts_manager=artifacts_manager,
+            )
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### lib/ansible/cli/galaxy.py — GalaxyCLI
+```
+class GalaxyCLI(CLI):
+    '''command to manage Ansible roles in shared repositories, the default of which is Ansible Galaxy *https://galaxy.ansible.com*.'''
+    SKIP_INFO_KEYS = ("name", "description", "readme_html", "related", "summary_fields", "average_aw_composite", "average_aw_score", "url")
+    def __init__(self, args):
+        self._raw_args = args
+        self._implicit_role = False
+
+        if len(args) > 1:
+            # Inject role into sys.argv[1] as a backwards compatibility step
+            if args[1] not in ['-h', '--help', '--version'] and 'role' not in args and 'collection' not in args:
+                # TODO: Should we add a warning here and eventually deprecate the implicit role subcommand choice
+                # Remove this in Ansible 2.13 when we also remove -v as an option on the root parser for ansible-galaxy.
+                idx = 2 if args[1].startswith('-v') else 1
+                args.insert(idx, 'role')
+                self._implicit_role = True
+            # since argparse doesn't allow hidden subparsers, handle dead login arg from raw args after "role" normalization
+            if args[1:3] == ['role', 'login']:
+                display.error(
+                    "The login command was removed in late 2020. An API key is now required to publish roles or collections "
+                    "to Galaxy. The key can be found at https://galaxy.ansible.com/me/preferences, and passed to the "
+                    "ansible-galaxy CLI via a file at {0} or (insecurely) via the `--token` "
+                    "command-line argument.".format(to_text(C.GALAXY_TOKEN_PATH)))
+                sys.exit(1)
+
+        self.api_servers = []
+        self.galaxy = None
+        self._api = None
+        super(GalaxyCLI, self).__init__(args)
+    def init_parser(self):
+        ...
+    def add_download_options(self, parser, parents=None):
+        ...
+    def add_init_options(self, parser, parents=None):
+        ...
+    def add_remove_options(self, parser, parents=None):
+        ...
+    def add_delete_options(self, parser, parents=None):
+        ...
+    def add_list_options(self, parser, parents=None):
+        ...
+    def add_search_options(self, parser, parents=None):
+        ...
+    def add_import_options(self, parser, parents=None):
+        ...
+    def add_setup_options(self, parser, parents=None):
+        ...
+    def add_info_options(self, parser, parents=None):
+        ...
+    def add_verify_options(self, parser, parents=None):
+        ...
+    def add_install_options(self, parser, parents=None):
+        ...
+    def add_build_options(self, parser, parents=None):
+        ...
+    def add_publish_options(self, parser, parents=None):
+        ...
+    def post_process_args(self, options):
+        ...
+    def run(self):
+        ...
+    @property
+    def api(self):
+        ...
+    def _get_default_collection_path(self):
+        ...
+    def _parse_requirements_file(self, requirements_file, allow_old_format=True, artifacts_manager=None):
+        ...
+    def _init_coll_req_dict(self, coll_req):
+        ...
+    @staticmethod
+    def exit_without_ignore(rc=1):
+        ...
+    @staticmethod
+    def _display_role_info(role_info):
+        ...
+    @staticmethod
+    def _resolve_path(path):
+        ...
+    @staticmethod
+    def _get_skeleton_galaxy_yml(template_path, inject_data):
+        ...
+    def _require_one_of_collections_requirements(
+        ...
+    def execute_role(self):
+        ...
+    def execute_collection(self):
+        ...
+    def execute_build(self):
+        ...
+    @with_collection_artifacts_manager
+    def execute_download(self, artifacts_manager=None):
+        ...
+    def execute_init(self):
+        ...
+    def execute_info(self):
+        ...
+    @with_collection_artifacts_manager
+    def execute_verify(self, artifacts_manager=None):
+        ...
+    @with_collection_artifacts_manager
+    def execute_install(self, artifacts_manager=None):
+        ...
+    def _execute_install_collection(
+        ...
+    def _execute_install_role(self, requirements):
+        ...
+    def execute_remove(self):
+        ...
+    def execute_list(self):
+        ...
+    def execute_list_role(self):
+        ...
+    @with_collection_artifacts_manager
+    def execute_list_collection(self, artifacts_manager=None):
+        ...
+    def execute_publish(self):
+        ...
+    def execute_search(self):
+        ...
+    def execute_import(self):
+        ...
+    def execute_setup(self):
+        ...
+    def execute_delete(self):
+        ...
+```
+
+### lib/ansible/cli/galaxy.py — execute_download
+```
+        requirements = self._require_one_of_collections_requirements(
+            collections, requirements_file,
+            artifacts_manager=artifacts_manager,
+        )['collections']
+
+        download_path = GalaxyCLI._resolve_path(download_path)
+        b_download_path = to_bytes(download_path, errors='surrogate_or_strict')
+        if not os.path.exists(b_download_path):
+            os.makedirs(b_download_path)
+
+        download_collections(
+            requirements, download_path, self.api_servers, no_deps,
+            context.CLIARGS['allow_pre_release'],
+            artifacts_manager=artifacts_manager,
+        )
+
+        return 0
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### lib/ansible/galaxy/dependency_resolution/providers.py — is_satisfied_by
+```
+def is_satisfied_by(self, requirement, candidate):
+        # type: (Requirement, Candidate) -> bool
+        r"""Whether the given requirement is satisfiable by a candidate.
+
+        :param requirement: A requirement that produced the `candidate`.
+
+        :param candidate: A pinned candidate supposedly matchine the \
+                          `requirement` specifier. It is guaranteed to \
+                          have been generated from the `requirement`.
+
+        :returns: Indication whether the `candidate` is a viable \
+                  solution to the `requirement`.
+        """
+        # NOTE: Only allow pre-release candidates if we want pre-releases
+        # NOTE: or the req ver was an exact match with the pre-release
+        # NOTE: version. Another case where we'd want to allow
+        # NOTE: pre-releases is when there are several user requirements
+        # NOTE: and one of them is a pre-release that also matches a
+        # NOTE: transitive dependency of another requirement.
+        allow_pre_release = self._with_pre_releases or not (
+            requirement.ver == '*' or
+            requirement.ver.startswith('<') or
+            requirement.ver.startswith('>') or
+            requirement.ver.startswith('!=')
+        ) or self._is_user_requested(candidate)
+        if is_pre_release(candidate.ver) and not allow_pre_release:
+            return False
+
+        # NOTE: This is a set of Pipenv-inspired optimizations. Ref:
+        # https://github.com/sarugaku/passa/blob/2ac00f1/src/passa/models/providers.py#L58-L74
+        if (
+                requirement.is_virtual or
+                candidate.is_virtual or
+                requirement.ver == '*'
+        ):
+            return True
+
+        return meets_requirements(
+            version=candidate.ver,
+            requirements=requirement.ver,
+        )
+```
+
+### lib/ansible/galaxy/dependency_resolution/providers.py — <module>
+```
+# -*- coding: utf-8 -*-
+# Copyright: (c) 2020-2021, Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+"""Requirement provider interfaces."""
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 7-8 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @7) …
+import functools
+
+try:
+    from typing import TYPE_CHECKING
+except ImportError:
+    TYPE_CHECKING = False
+
+if TYPE_CHECKING:
+    from typing import Iterable, List, NamedTuple, Optional, Union
+    from ansible.galaxy.collection.concrete_artifact_manager import (
+        ConcreteArtifactsManager,
+    )
+    from ansible.galaxy.collection.galaxy_api_proxy import MultiGalaxyAPIProxy
+
+from ansible.galaxy.dependency_resolution.dataclasses import (
+    Candidate,
+    Requirement,
+)
+from ansible.galaxy.dependency_resolution.versioning import (
+    is_pre_release,
+    meets_requirements,
+)
+from ansible.utils.version import SemanticVersion
+
+from resolvelib import AbstractProvider
+# … lines 34-319 elided by DevLoops (extracted as separate symbols: CollectionDependencyProvider [ClassDef] @36, __init__ [FunctionDef] @39, _is_user_requested [FunctionDef] @80, identify [FunctionDef] @113, get_preference [FunctionDef] @125, find_matches [FunctionDef] @183, is_satisfied_by [FunctionDef] @246, get_dependencies [FunctionDef] @288) …
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- lib/ansible/galaxy/dependency_resolution/providers.py `_is_user_requested`
+- test/integration/targets/ansible-galaxy-collection/tasks/install.yml `<module>`
+- lib/ansible/galaxy/dependency_resolution/resolvers.py `CollectionDependencyResolver`
+- lib/ansible/galaxy/dependency_resolution/resolvers.py `<module>`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/lib/ansible/cli/galaxy.py b/lib/ansible/cli/galaxy.py
+index 154a673..fd71ad3 100644
+--- a/lib/ansible/cli/galaxy.py
++++ b/lib/ansible/cli/galaxy.py
+@@ -1179,6 +1179,7 @@ class GalaxyCLI(CLI):
+         no_deps = context.CLIARGS['no_deps']
+         force_with_deps = context.CLIARGS['force_with_deps']
+         allow_pre_release = context.CLIARGS['allow_pre_release'] if 'allow_pre_release' in context.CLIARGS else False
++        upgrade = context.CLIARGS['upgrade'] if 'upgrade' in context.CLIARGS else False
+ 
+         collections_path = C.COLLECTIONS_PATHS
+         if len([p for p in collections_path if p.startswith(path)]) == 0:
+@@ -1193,7 +1194,7 @@ class GalaxyCLI(CLI):
+ 
+         install_collections(
+             requirements, output_path, self.api_servers, ignore_errors,
+-            no_deps, force, force_with_deps,
++            no_deps, force, force_with_deps, upgrade,
+             allow_pre_release=allow_pre_release,
+             artifacts_manager=artifacts_manager,
+         )
+diff --git a/lib/ansible/galaxy/collection/__init__.py b/lib/ansible/galaxy/collection/__init__.py
+index c3a1ff8..715941b 100644
+--- a/lib/ansible/galaxy/collection/__init__.py
++++ b/lib/ansible/galaxy/collection/__init__.py
+@@ -286,6 +286,7 @@ def download_collections(
+             concrete_artifacts_manager=artifacts_manager,
+             no_deps=no_deps,
+             allow_pre_release=allow_pre_release,
++            upgrade=False,
+         )
+ 
+     b_output_path = to_bytes(output_path, errors='surrogate_or_strict')
+@@ -407,6 +408,7 @@ def install_collections(
+         no_deps,  # type: bool
+         force,  # type: bool
+         force_deps,  # type: bool
++        upgrade,  # type: bool
+         allow_pre_release,  # type: bool
+         artifacts_manager,  # type: ConcreteArtifactsManager
+ ):  # type: (...) -> None
+@@ -420,6 +422,7 @@ def install_collections(
+     :param no_deps: Ignore any collection dependencies and only install the base requirements.
+     :param force: Re-install a collection if it has already been installed.
+     :param force_deps: Re-install a collection as well as its dependencies if they have already been installed.
++    :param upgrade: Upgrade already installed collections to the newest versions satisfying the requirements.
+     """
+     existing_collections = {
+         Requirement(coll.fqcn, coll.ver, coll.src, coll.type)
+@@ -451,7 +454,7 @@ def install_collections(
+         if req.fqcn == exs.fqcn and meets_requirements(exs.ver, req.ver)
+     }
+ 
+-    if not unsatisfied_requirements:
++    if not unsatisfied_requirements and not upgrade:
+         display.display(
+             'Nothing to do. All requested collections are already '
+             'installed. If you want to reinstall them, '
+@@ -484,6 +487,7 @@ def install_collections(
+                 concrete_artifacts_manager=artifacts_manager,
+                 no_deps=no_deps,
+                 allow_pre_release=allow_pre_release,
++                upgrade=upgrade,
+             )
+         except InconsistentCandidate as inconsistent_candidate_exc:
+             # FIXME: Processing this error is hacky and should be removed along
+@@ -1289,6 +1293,7 @@ def _resolve_depenency_map(
+         preferred_candidates,  # type: Optional[Iterable[Candidate]]
+         no_deps,  # type: bool
+         allow_pre_release,  # type: bool
++        upgrade,  # type: bool
+ ):  # type: (...) -> Dict[str, Candidate]
+     """Return the resolved dependency map."""
+     collection_dep_resolver = build_collection_dependency_resolver(
+@@ -1298,6 +1303,7 @@ def _resolve_depenency_map(
+         preferred_candidates=preferred_candidates,
+         with_deps=not no_deps,
+         with_pre_releases=allow_pre_release,
++        upgrade=upgrade,
+     )
+     try:
+         return collection_dep_resolver.resolve(
+diff --git a/lib/ansible/galaxy/dependency_resolution/__init__.py b/lib/ansible/galaxy/dependency_resolution/__init__.py
+index ddeb8f4..5698d2b 100644
+--- a/lib/ansible/galaxy/dependency_resolution/__init__.py
++++ b/lib/ansible/galaxy/dependency_resolution/__init__.py
+@@ -35,6 +35,7 @@ def build_collection_dependency_resolver(
+         preferred_candidates=None,  # type: Iterable[Candidate]
+         with_deps=True,  # type: bool
+         with_pre_releases=False,  # type: bool
++        upgrade=False,  # type: bool
+ ):  # type: (...) -> CollectionDependencyResolver
+     """Return a collection dependency resolver.
+ 
+@@ -49,6 +50,7 @@ def build_collection_dependency_resolver(
+             preferred_candidates=preferred_candidates,
+             with_deps=with_deps,
+             with_pre_releases=with_pre_releases,
++            upgrade=upgrade,
+         ),
+         CollectionDependencyReporter(),
+     )
+diff --git a/lib/ansible/galaxy/dependency_resolution/providers.py b/lib/ansible/galaxy/dependency_resolution/providers.py
+index 324fa96..ee8ceac 100644
+--- a/lib/ansible/galaxy/dependency_resolution/providers.py
++++ b/lib/ansible/galaxy/dependency_resolution/providers.py
+@@ -44,6 +44,7 @@ class CollectionDependencyProvider(AbstractProvider):
+             preferred_candidates=None,  # type: Iterable[Candidate]
+             with_deps=True,  # type: bool
+             with_pre_releases=False,  # type: bool
++            upgrade=False,  # type: bool
+     ):  # type: (...) -> None
+         r"""Initialize helper attributes.
+ 
+@@ -59,6 +60,11 @@ class CollectionDependencyProvider(AbstractProvider):
+         :param with_pre_releases: A flag specifying whether the \
+                                   resolver should skip pre-releases. \
+                                   Off by default.
++
++        :param upgrade: A flag specifying whether the resolver \
++                        should prefer newer versions available \
++                        from the servers over already installed \
++                        (preferred) candidates. Off by default.
+         """
+         self._api_proxy = apis
+         self._make_req_from_dict = functools.partial(
+@@ -76,6 +82,19 @@ class CollectionDependencyProvider(AbstractProvider):
+         self._preferred_candidates = set(preferred_candidates or ())
+         self._with_deps = with_deps
+         self._with_pre_releases = with_pre_releases
++        self._upgrade = upgrade
++
++    @staticmethod
++    def _is_strictly_newer(candidate_ver, other_ver):
++        # type: (str, str) -> bool
++        """Check whether ``candidate_ver`` is strictly newer than ``other_ver``.
++
++        If any of the versions cannot be parsed, ``False`` is returned.
++        """
++        try:
++            return SemanticVersion(candidate_ver) > SemanticVersion(other_ver)
++        except (ValueError, TypeError):
++            return False
+ 
+     def _is_user_requested(self, candidate):  # type: (Candidate) -> bool
+         """Check if the candidate is requested by the user."""
+@@ -224,7 +243,7 @@ class CollectionDependencyProvider(AbstractProvider):
+             if candidate.fqcn == fqcn
+         }
+ 
+-        return list(preinstalled_candidates) + sorted(
++        latest_matches = sorted(
+             {
+                 candidate for candidate in (
+                     Candidate(fqcn, version, src_server, 'galaxy')
+@@ -243,6 +262,26 @@ class CollectionDependencyProvider(AbstractProvider):
+             reverse=True,  # prefer newer versions over older ones
+         )
+ 
++        if self._upgrade:
++            # NOTE: When upgrading, only stick to the pre-installed
++            # NOTE: candidates if they satisfy the requirements and
++            # NOTE: there's no newer satisfying version available.
++            newest_available = latest_matches[0] if latest_matches else None
++            preinstalled_candidates = {
++                candidate for candidate in preinstalled_candidates
++                if all(
++                    self.is_satisfied_by(requirement, candidate)
++                    for requirement in requirements
++                ) and (
++                    newest_available is None or
++                    not self._is_strictly_newer(
++                        newest_available.ver, candidate.ver,
++                    )
++                )
++            }
++
++        return list(preinstalled_candidates) + latest_matches
++
+     def is_satisfied_by(self, requirement, candidate):
+         # type: (Requirement, Candidate) -> bool
+         r"""Whether the given requirement is satisfiable by a candidate.
+
+
+## What a check of these changes found
+
+Tests that were already in the repository and touch the files you changed were run on the original code and on the code as it is now. These tests passed on the original code and do not pass now:
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_401_unauthorized
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_missing
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_multiple_version_results
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_multiple_versions_one_match
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_second_server
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_single_version
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_with_prerelease
+- test/units/galaxy/test_collection_install.py::test_build_requirment_from_name_with_prerelease_explicit
+- test/units/galaxy/test_collection_install.py::test_candidate_with_conflict
+- test/units/galaxy/test_collection_install.py::test_dep_candidate_with_conflict
+- test/units/galaxy/test_collection_install.py::test_install_collection_with_circular_dependency[collection_artifact0]
+- test/units/galaxy/test_collection_install.py::test_install_collections_existing_without_force
+- test/units/galaxy/test_collection_install.py::test_install_collections_from_tar
+- test/units/galaxy/test_collection_install.py::test_install_missing_metadata_warning
+
+What the test run printed about them:
+
+_______________________ test_build_requirement_from_name _______________________
+[gw0] linux -- Python 3.9.23 /usr/local/bin/python
+galaxy_server = <test_server "test_server" @ https://galaxy.ansible.com with priority inf>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff68e6bb0>
+tmp_path_factory = TempPathFactory(_given_basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw0'), _trace=<pluggy._tracing.TagTracerSub object at 0x7ffffcc5dac0>, _basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw0'))
+
+    def test_build_requirement_from_name(galaxy_server, monkeypatch, tmp_path_factory):
+        mock_get_versions = MagicMock()
+        mock_get_versions.return_value = ['2.1.9', '2.1.10']
+        monkeypatch.setattr(galaxy_server, 'get_collection_versions', mock_get_versions)
+    
+        mock_version_metadata = MagicMock(
+            namespace='namespace', name='collection',
+            version='2.1.10', artifact_sha256='', dependencies={}
+        )
+        monkeypatch.setattr(api.GalaxyAPI, 'get_collection_version_metadata', mock_version_metadata)
+    
+        test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(test_dir, validate_certs=False)
+    
+        collections = ['namespace.collection']
+        requirements_file = None
+    
+        cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', collections[0]])
+        requirements = cli._require_one_of_collections_requirements(
+            collections, requirements_file, artifacts_manager=concrete_artifact_cm
+        )['collections']
+>       actual = collection._resolve_depenency_map(requirements, [galaxy_server], concrete_artifact_cm, None, True, False)['namespace.collection']
+E       TypeError: _resolve_depenency_map() missing 1 required positional argument: 'upgrade'
+
+test/units/galaxy/test_collection_install.py:395: TypeError
+
+_______________ test_build_requirement_from_name_with_prerelease _______________
+[gw1] linux -- Python 3.9.23 /usr/local/bin/python
+galaxy_server = <test_server "test_server" @ https://galaxy.ansible.com with priority inf>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff69ab6d0>
+tmp_path_factory = TempPathFactory(_given_basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw1'), _trace=<pluggy._tracing.TagTracerSub object at 0x7ffffcc5a9d0>, _basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw1'))
+
+    def test_build_requirement_from_name_with_prerelease(galaxy_server, monkeypatch, tmp_path_factory):
+        mock_get_versions = MagicMock()
+        mock_get_versions.return_value = ['1.0.1', '2.0.1-beta.1', '2.0.1']
+        monkeypatch.setattr(galaxy_server, 'get_collection_versions', mock_get_versions)
+    
+        mock_get_info = MagicMock()
+        mock_get_info.return_value = api.CollectionVersionMetadata('namespace', 'collection', '2.0.1', None, None, {})
+        monkeypatch.setattr(galaxy_server, 'get_collection_version_metadata', mock_get_info)
+    
+        test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(test_dir, validate_certs=False)
+    
+        cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', 'namespace.collection'])
+        requirements = cli._require_one_of_collections_requirements(
+            ['namespace.collection'], None, artifacts_manager=concrete_artifact_cm
+        )['collections']
+>       actual = collection._resolve_depenency_map(requirements, [galaxy_server], concrete_artifact_cm, None, True, False)['namespace.collection']
+E       TypeError: _resolve_depenency_map() missing 1 required positional argument: 'upgrade'
+
+test/units/galaxy/test_collection_install.py:422: TypeError
+
+___________ test_build_requirment_from_name_with_prerelease_explicit ___________
+[gw3] linux -- Python 3.9.23 /usr/local/bin/python
+galaxy_server = <test_server "test_server" @ https://galaxy.ansible.com with priority inf>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff69ab760>
+tmp_path_factory = TempPathFactory(_given_basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw3'), _trace=<pluggy._tracing.TagTracerSub object at 0x7ffffcc5a9d0>, _basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw3'))
+
+    def test_build_requirment_from_name_with_prerelease_explicit(galaxy_server, monkeypatch, tmp_path_factory):
+        mock_get_versions = MagicMock()
+        mock_get_versions.return_value = ['1.0.1', '2.0.1-beta.1', '2.0.1']
+        monkeypatch.setattr(galaxy_server, 'get_collection_versions', mock_get_versions)
+    
+        mock_get_info = MagicMock()
+        mock_get_info.return_value = api.CollectionVersionMetadata('namespace', 'collection', '2.0.1-beta.1', None, None,
+                                                                   {})
+        monkeypatch.setattr(galaxy_server, 'get_collection_version_metadata', mock_get_info)
+    
+        test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(test_dir, validate_certs=False)
+    
+        cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', 'namespace.collection:2.0.1-beta.1'])
+        requirements = cli._require_one_of_collections_requirements(
+            ['namespace.collection:2.0.1-beta.1'], None, artifacts_manager=concrete_artifact_cm
+        )['collections']
+>       actual = collection._resolve_depenency_map(requirements, [galaxy_server], concrete_artifact_cm, None, True, False)['namespace.collection']
+E       TypeError: _resolve_depenency_map() missing 1 required positional argument: 'upgrade'
+
+test/units/galaxy/test_collection_install.py:450: TypeError
+
+________________ test_build_requirement_from_name_second_server ________________
+[gw2] linux -- Python 3.9.23 /usr/local/bin/python
+galaxy_server = <test_server "test_server" @ https://galaxy.ansible.com with priority inf>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff69a0790>
+tmp_path_factory = TempPathFactory(_given_basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw2'), _trace=<pluggy._tracing.TagTracerSub object at 0x7ffffcc5da90>, _basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw2'))
+
+    def test_build_requirement_from_name_second_server(galaxy_server, monkeypatch, tmp_path_factory):
+        mock_get_versions = MagicMock()
+        mock_get_versions.return_value = ['1.0.1', '1.0.2', '1.0.3']
+        monkeypatch.setattr(galaxy_server, 'get_collection_versions', mock_get_versions)
+    
+        mock_get_info = MagicMock()
+        mock_get_info.return_value = api.CollectionVersionMetadata('namespace', 'collection', '1.0.3', None, None, {})
+        monkeypatch.setattr(galaxy_server, 'get_collection_version_metadata', mock_get_info)
+    
+        broken_server = copy.copy(galaxy_server)
+        broken_server.api_server = 'https://broken.com/'
+        mock_version_list = MagicMock()
+        mock_version_list.return_value = []
+        monkeypatch.setattr(broken_server, 'get_collection_versions', mock_version_list)
+    
+        test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(test_dir, validate_certs=False)
+    
+        cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', 'namespace.collection:>1.0.1'])
+        requirements = cli._require_one_of_collections_requirements(
+            ['namespace.collection:>1.0.1'], None, artifacts_manager=concrete_artifact_cm
+        )['collections']
+>       actual = collection._resolve_depenency_map(requirements, [broken_server, galaxy_server], concrete_artifact_cm, None, True, False)['namespace.collection']
+E       TypeError: _resolve_depenency_map() missing 1 required positional argument: 'upgrade'
+
+test/units/galaxy/test_collection_install.py:483: TypeError
+
+___________________ test_build_requirement_from_name_missing ___________________
+[gw0] linux -- Python 3.9.23 /usr/local/bin/python
+galaxy_server = <test_server "test_server" @ https://galaxy.ansible.com with priority inf>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff68c2f70>
+tmp_path_factory = TempPathFactory(_given_basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw0'), _trace=<pluggy._tracing.TagTracerSub object at 0x7ffffcc5dac0>, _basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw0'))
+
+    def test_build_requirement_from_name_missing(galaxy_server, monkeypatch, tmp_path_factory):
+        mock_open = MagicMock()
+        mock_open.return_value = []
+    
+        monkeypatch.setattr(galaxy_server, 'get_collection_versions', mock_open)
+    
+        test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(test_dir, validate_certs=False)
+    
+        cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', 'namespace.collection:>1.0.1'])
+        requirements = cli._require_one_of_collections_requirements(
+            ['namespace.collection'], None, artifacts_manager=concrete_artifact_cm
+        )['collections']
+    
+        expected = "Failed to resolve the requested dependencies map. Could not satisfy the following requirements:\n* namespace.collection:* (direct request)"
+        with pytest.raises(AnsibleError, match=re.escape(expected)):
+>           collection._resolve_depenency_map(requirements, [galaxy_server, galaxy_server], concrete_artifact_cm, None, False, True)
+E           TypeError: _resolve_depenency_map() missing 1 required positional argument: 'upgrade'
+
+test/units/galaxy/test_collection_install.py:513: TypeError
+
+______________ test_build_requirement_from_name_401_unauthorized _______________
+[gw1] linux -- Python 3.9.23 /usr/local/bin/python
+galaxy_server = <test_server "test_server" @ https://galaxy.ansible.com with priority inf>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff69ab7c0>
+tmp_path_factory = TempPathFactory(_given_basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw1'), _trace=<pluggy._tracing.TagTracerSub object at 0x7ffffcc5a9d0>, _basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw1'))
+
+    def test_build_requirement_from_name_401_unauthorized(galaxy_server, monkeypatch, tmp_path_factory):
+        mock_open = MagicMock()
+        mock_open.side_effect = api.GalaxyError(urllib_error.HTTPError('https://galaxy.server.com', 401, 'msg', {},
+                                                                       StringIO()), "error")
+    
+        monkeypatch.setattr(galaxy_server, 'get_collection_versions', mock_open)
+    
+        test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(test_dir, validate_certs=False)
+    
+        cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', 'namespace.collection:>1.0.1'])
+        requirements = cli._require_one_of_collections_requirements(
+            ['namespace.collection'], None, artifacts_manager=concrete_artifact_cm
+        )['collections']
+    
+        expected = "error (HTTP Code: 401, Message: msg)"
+        with pytest.raises(api.GalaxyError, match=re.escape(expected)):
+>           collection._resolve_depenency_map(requirements, [galaxy_server, galaxy_server], concrete_artifact_cm, None, False, False)
+E           TypeError: _resolve_depenency_map() missing 1 required positional argument: 'upgrade'
+
+test/units/galaxy/test_collection_install.py:533: TypeError
+
+_______________ test_build_requirement_from_name_single_version ________________
+[gw3] linux -- Python 3.9.23 /usr/local/bin/python
+galaxy_server = <test_server "test_server" @ https://galaxy.ansible.com with priority inf>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff69ab700>
+tmp_path_factory = TempPathFactory(_given_basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw3'), _trace=<pluggy._tracing.TagTracerSub object at 0x7ffffcc5a9d0>, _basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw3'))
+
+    def test_build_requirement_from_name_single_version(galaxy_server, monkeypatch, tmp_path_factory):
+        test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(test_dir, validate_certs=False)
+        multi_api_proxy = collection.galaxy_api_proxy.MultiGalaxyAPIProxy([galaxy_server], concrete_artifact_cm)
+        dep_provider = dependency_resolution.providers.CollectionDependencyProvider(apis=multi_api_proxy, concrete_artifacts_manager=concrete_artifact_cm)
+    
+        matches = RequirementCandidates()
+        mock_find_matches = MagicMock(side_effect=matches.func_wrapper(dep_provider.find_matches), autospec=True)
+        monkeypatch.setattr(dependency_resolution.providers.CollectionDependencyProvider, 'find_matches', mock_find_matches)
+    
+        mock_get_versions = MagicMock()
+        mock_get_versions.return_value = ['2.0.0']
+        monkeypatch.setattr(galaxy_server, 'get_collection_versions', mock_get_versions)
+    
+        mock_get_info = MagicMock()
+        mock_get_info.return_value = api.CollectionVersionMetadata('namespace', 'collection', '2.0.0', None, None,
+                                                                   {})
+        monkeypatch.setattr(galaxy_server, 'get_collection_version_metadata', mock_get_info)
+    
+        cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', 'namespace.collection:==2.0.0'])
+        requirements = cli._require_one_of_collections_requirements(
+            ['namespace.collection:==2.0.0'], None, artifacts_manager=concrete_artifact_cm
+        )['collections']
+    
+>       actual = collection._resolve_depenency_map(requirements, [galaxy_server], concrete_artifact_cm, None, False, True)['namespace.collection']
+E       TypeError: _resolve_depenency_map() missing 1 required positional argument: 'upgrade'
+
+test/units/galaxy/test_collection_install.py:560: TypeError
+
+_________ test_build_requirement_from_name_multiple_versions_one_match _________
+[gw2] linux -- Python 3.9.23 /usr/local/bin/python
+galaxy_server = <test_server "test_server" @ https://galaxy.ansible.com with priority inf>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff69a0880>
+tmp_path_factory = TempPathFactory(_given_basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw2'), _trace=<pluggy._tracing.TagTracerSub object at 0x7ffffcc5da90>, _basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw2'))
+
+    def test_build_requirement_from_name_multiple_versions_one_match(galaxy_server, monkeypatch, tmp_path_factory):
+        test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(test_dir, validate_certs=False)
+        multi_api_proxy = collection.galaxy_api_proxy.MultiGalaxyAPIProxy([galaxy_server], concrete_artifact_cm)
+        dep_provider = dependency_resolution.providers.CollectionDependencyProvider(apis=multi_api_proxy, concrete_artifacts_manager=concrete_artifact_cm)
+    
+        matches = RequirementCandidates()
+        mock_find_matches = MagicMock(side_effect=matches.func_wrapper(dep_provider.find_matches), autospec=True)
+        monkeypatch.setattr(dependency_resolution.providers.CollectionDependencyProvider, 'find_matches', mock_find_matches)
+    
+        mock_get_versions = MagicMock()
+        mock_get_versions.return_value = ['2.0.0', '2.0.1', '2.0.2']
+        monkeypatch.setattr(galaxy_server, 'get_collection_versions', mock_get_versions)
+    
+        mock_get_info = MagicMock()
+        mock_get_info.return_value = api.CollectionVersionMetadata('namespace', 'collection', '2.0.1', None, None,
+                                                                   {})
+        monkeypatch.setattr(galaxy_server, 'get_collection_version_metadata', mock_get_info)
+    
+        cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', 'namespace.collection:>=2.0.1,<2.0.2'])
+        requirements = cli._require_one_of_collections_requirements(
+            ['namespace.collection:>=2.0.1,<2.0.2'], None, artifacts_manager=concrete_artifact_cm
+        )['collections']
+    
+>       actual = collection._resolve_depenency_map(requirements, [galaxy_server], concrete_artifact_cm, None, False, True)['namespace.collection']
+E       TypeError: _resolve_depenency_map() missing 1 required positional argument: 'upgrade'
+
+test/units/galaxy/test_collection_install.py:596: TypeError
+
+__________ test_build_requirement_from_name_multiple_version_results ___________
+[gw0] linux -- Python 3.9.23 /usr/local/bin/python
+galaxy_server = <test_server "test_server" @ https://galaxy.ansible.com with priority inf>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff72fa310>
+tmp_path_factory = TempPathFactory(_given_basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw0'), _trace=<pluggy._tracing.TagTracerSub object at 0x7ffffcc5dac0>, _basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw0'))
+
+    def test_build_requirement_from_name_multiple_version_results(galaxy_server, monkeypatch, tmp_path_factory):
+        test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(test_dir, validate_certs=False)
+        multi_api_proxy = collection.galaxy_api_proxy.MultiGalaxyAPIProxy([galaxy_server], concrete_artifact_cm)
+        dep_provider = dependency_resolution.providers.CollectionDependencyProvider(apis=multi_api_proxy, concrete_artifacts_manager=concrete_artifact_cm)
+    
+        matches = RequirementCandidates()
+        mock_find_matches = MagicMock(side_effect=matches.func_wrapper(dep_provider.find_matches), autospec=True)
+        monkeypatch.setattr(dependency_resolution.providers.CollectionDependencyProvider, 'find_matches', mock_find_matches)
+    
+        mock_get_info = MagicMock()
+        mock_get_info.return_value = api.CollectionVersionMetadata('namespace', 'collection', '2.0.5', None, None, {})
+        monkeypatch.setattr(galaxy_server, 'get_collection_version_metadata', mock_get_info)
+    
+        mock_get_versions = MagicMock()
+        mock_get_versions.return_value = ['1.0.1', '1.0.2', '1.0.3']
+        monkeypatch.setattr(galaxy_server, 'get_collection_versions', mock_get_versions)
+    
+        mock_get_versions.return_value = ['2.0.0', '2.0.1', '2.0.2', '2.0.3', '2.0.4', '2.0.5']
+        monkeypatch.setattr(galaxy_server, 'get_collection_versions', mock_get_versions)
+    
+        cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', 'namespace.collection:!=2.0.2'])
+        requirements = cli._require_one_of_collections_requirements(
+            ['namespace.collection:!=2.0.2'], None, artifacts_manager=concrete_artifact_cm
+        )['collections']
+    
+>       actual = collection._resolve_depenency_map(requirements, [galaxy_server], concrete_artifact_cm, None, False, True)['namespace.collection']
+E       TypeError: _resolve_depenency_map() missing 1 required positional argument: 'upgrade'
+
+test/units/galaxy/test_collection_install.py:637: TypeError
+
+_________________________ test_candidate_with_conflict _________________________
+[gw1] linux -- Python 3.9.23 /usr/local/bin/python
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff69ab760>
+tmp_path_factory = TempPathFactory(_given_basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw1'), _trace=<pluggy._tracing.TagTracerSub object at 0x7ffffcc5a9d0>, _basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw1'))
+galaxy_server = <test_server "test_server" @ https://galaxy.ansible.com with priority inf>
+
+    def test_candidate_with_conflict(monkeypatch, tmp_path_factory, galaxy_server):
+    
+        test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(test_dir, validate_certs=False)
+    
+        mock_get_info = MagicMock()
+        mock_get_info.return_value = api.CollectionVersionMetadata('namespace', 'collection', '2.0.5', None, None, {})
+        monkeypatch.setattr(galaxy_server, 'get_collection_version_metadata', mock_get_info)
+    
+        mock_get_versions = MagicMock()
+        mock_get_versions.return_value = ['2.0.5']
+        monkeypatch.setattr(galaxy_server, 'get_collection_versions', mock_get_versions)
+    
+        cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', 'namespace.collection:!=2.0.5'])
+        requirements = cli._require_one_of_collections_requirements(
+            ['namespace.collection:!=2.0.5'], None, artifacts_manager=concrete_artifact_cm
+        )['collections']
+    
+        expected = "Failed to resolve the requested dependencies map. Could not satisfy the following requirements:\n"
+        expected += "* namespace.collection:!=2.0.5 (direct request)"
+        with pytest.raises(AnsibleError, match=re.escape(expected)):
+>           collection._resolve_depenency_map(requirements, [galaxy_server], concrete_artifact_cm, None, False, True)
+E           TypeError: _resolve_depenency_map() missing 1 required positional argument: 'upgrade'
+
+test/units/galaxy/test_collection_install.py:671: TypeError
+
+_______________________ test_dep_candidate_with_conflict _______________________
+[gw3] linux -- Python 3.9.23 /usr/local/bin/python
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff69ab790>
+tmp_path_factory = TempPathFactory(_given_basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw3'), _trace=<pluggy._tracing.TagTracerSub object at 0x7ffffcc5a9d0>, _basetemp=PosixPath('/tmp/pytest-of-root/pytest-9/popen-gw3'))
+galaxy_server = <test_server "test_server" @ https://galaxy.ansible.com with priority inf>
+
+    def test_dep_candidate_with_conflict(monkeypatch, tmp_path_factory, galaxy_server):
+        test_dir = to_bytes(tmp_path_factory.mktemp('test-ÅÑŚÌβŁÈ Collections Input'))
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(test_dir, validate_certs=False)
+    
+        mock_get_info_return = [
+            api.CollectionVersionMetadata('parent', 'collection', '2.0.5', None, None, {'namespace.collection': '!=1.0.0'}),
+            api.CollectionVersionMetadata('namespace', 'collection', '1.0.0', None, None, {}),
+        ]
+        mock_get_info = MagicMock(side_effect=mock_get_info_return)
+        monkeypatch.setattr(galaxy_server, 'get_collection_version_metadata', mock_get_info)
+    
+        mock_get_versions = MagicMock(side_effect=[['2.0.5'], ['1.0.0']])
+        monkeypatch.setattr(galaxy_server, 'get_collection_versions', mock_get_versions)
+    
+        cli = GalaxyCLI(args=['ansible-galaxy', 'collection', 'install', 'parent.collection:2.0.5'])
+        requirements = cli._require_one_of_collections_requirements(
+            ['parent.collection:2.0.5'], None, artifacts_manager=concrete_artifact_cm
+        )['collections']
+    
+        expected = "Failed to resolve the requested dependencies map. Could not satisfy the following requirements:\n"
+        expected += "* namespace.collection:!=1.0.0 (dependency of parent.collection:2.0.5)"
+        with pytest.raises(AnsibleError, match=re.escape(expected)):
+>           collection._resolve_depenency_map(requirements, [galaxy_server], concrete_artifact_cm, None, False, True)
+E           TypeError: _resolve_depenency_map() missing 1 required positional argument: 'upgrade'
+
+test/units/galaxy/test_collection_install.py:696: TypeError
+
+_______________ test_install_collections_existing_without_force ________________
+[gw2] linux -- Python 3.9.23 /usr/local/bin/python
+collection_artifact = (b'/tmp/pytest-of-root/pytest-9/popen-gw2/test-\xc3\x85\xc3\x91\xc5\x9a\xc3\x8c\xce\xb2\xc5\x81\xc3\x88 Collections In...\xc3\x85\xc3\x91\xc5\x9a\xc3\x8c\xce\xb2\xc5\x81\xc3\x88 Collections Input0/ansible_namespace-collection-0.1.0.tar.gz')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff69a0970>
+
+    def test_install_collections_existing_without_force(collection_artifact, monkeypatch):
+        collection_path, collection_tar = collection_artifact
+        temp_path = os.path.split(collection_tar)[0]
+    
+        mock_display = MagicMock()
+        monkeypatch.setattr(Display, 'display', mock_display)
+    
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(temp_path, validate_certs=False)
+    
+        assert os.path.isdir(collection_path)
+    
+        requirements = [Requirement('ansible_namespace.collection', '0.1.0', to_text(collection_tar), 'file')]
+>       collection.install_collections(requirements, to_text(temp_path), [], False, False, False, False, False, concrete_artifact_cm)
+E       TypeError: install_collections() missing 1 required positional argument: 'artifacts_manager'
+
+test/units/galaxy/test_collection_install.py:843: TypeError
+---------------------------- Captured stdout setup -----------------------------
+- Collection ansible_namespace.collection was created successfully
+Created collection for ansible_namespace.collection at /tmp/pytest-of-root/pytest-9/popen-gw2/test-ÅÑŚÌβŁÈ Collections Input0/ansible_namespace-collection-0.1.0.tar.gz
+
+______________________ test_install_collections_from_tar _______________________
+[gw3] linux -- Python 3.9.23 /usr/local/bin/python
+collection_artifact = (b'/tmp/pytest-of-root/pytest-9/popen-gw3/test-\xc3\x85\xc3\x91\xc5\x9a\xc3\x8c\xce\xb2\xc5\x81\xc3\x88 Collections In...\xc3\x85\xc3\x91\xc5\x9a\xc3\x8c\xce\xb2\xc5\x81\xc3\x88 Collections Input0/ansible_namespace-collection-0.1.0.tar.gz')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff69ab9d0>
+
+    def test_install_collections_from_tar(collection_artifact, monkeypatch):
+        collection_path, collection_tar = collection_artifact
+        temp_path = os.path.split(collection_tar)[0]
+        shutil.rmtree(collection_path)
+    
+        mock_display = MagicMock()
+        monkeypatch.setattr(Display, 'display', mock_display)
+    
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(temp_path, validate_certs=False)
+    
+        requirements = [Requirement('ansible_namespace.collection', '0.1.0', to_text(collection_tar), 'file')]
+>       collection.install_collections(requirements, to_text(temp_path), [], False, False, False, False, False, concrete_artifact_cm)
+E       TypeError: install_collections() missing 1 required positional argument: 'artifacts_manager'
+
+test/units/galaxy/test_collection_install.py:807: TypeError
+---------------------------- Captured stdout setup -----------------------------
+- Collection ansible_namespace.collection was created successfully
+Created collection for ansible_namespace.collection at /tmp/pytest-of-root/pytest-9/popen-gw3/test-ÅÑŚÌβŁÈ Collections Input0/ansible_namespace-collection-0.1.0.tar.gz
+
+____ test_install_collection_with_circular_dependency[collection_artifact0] ____
+[gw0] linux -- Python 3.9.23 /usr/local/bin/python
+collection_artifact = (b'/tmp/pytest-of-root/pytest-9/popen-gw0/test-\xc3\x85\xc3\x91\xc5\x9a\xc3\x8c\xce\xb2\xc5\x81\xc3\x88 Collections In...\xc3\x85\xc3\x91\xc5\x9a\xc3\x8c\xce\xb2\xc5\x81\xc3\x88 Collections Input0/ansible_namespace-collection-0.1.0.tar.gz')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff72dc3d0>
+
+    @pytest.mark.parametrize('collection_artifact', [
+        {'ansible_namespace.collection': '>=0.0.1'},
+    ], indirect=True)
+    def test_install_collection_with_circular_dependency(collection_artifact, monkeypatch):
+        collection_path, collection_tar = collection_artifact
+        temp_path = os.path.split(collection_tar)[0]
+        shutil.rmtree(collection_path)
+    
+        mock_display = MagicMock()
+        monkeypatch.setattr(Display, 'display', mock_display)
+    
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(temp_path, validate_certs=False)
+        requirements = [Requirement('ansible_namespace.collection', '0.1.0', to_text(collection_tar), 'file')]
+>       collection.install_collections(requirements, to_text(temp_path), [], False, False, False, False, False, concrete_artifact_cm)
+E       TypeError: install_collections() missing 1 required positional argument: 'artifacts_manager'
+
+test/units/galaxy/test_collection_install.py:896: TypeError
+---------------------------- Captured stdout setup -----------------------------
+- Collection ansible_namespace.collection was created successfully
+Created collection for ansible_namespace.collection at /tmp/pytest-of-root/pytest-9/popen-gw0/test-ÅÑŚÌβŁÈ Collections Input0/ansible_namespace-collection-0.1.0.tar.gz
+
+____________________ test_install_missing_metadata_warning _____________________
+[gw2] linux -- Python 3.9.23 /usr/local/bin/python
+collection_artifact = (b'/tmp/pytest-of-root/pytest-9/popen-gw2/test-\xc3\x85\xc3\x91\xc5\x9a\xc3\x8c\xce\xb2\xc5\x81\xc3\x88 Collections In...\xc3\x85\xc3\x91\xc5\x9a\xc3\x8c\xce\xb2\xc5\x81\xc3\x88 Collections Input0/ansible_namespace-collection-0.1.0.tar.gz')
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffff6a568e0>
+
+    def test_install_missing_metadata_warning(collection_artifact, monkeypatch):
+        collection_path, collection_tar = collection_artifact
+        temp_path = os.path.split(collection_tar)[0]
+    
+        mock_display = MagicMock()
+        monkeypatch.setattr(Display, 'display', mock_display)
+    
+        for file in [b'MANIFEST.json', b'galaxy.yml']:
+            b_path = os.path.join(collection_path, file)
+            if os.path.isfile(b_path):
+                os.unlink(b_path)
+    
+        concrete_artifact_cm = collection.concrete_artifact_manager.ConcreteArtifactsManager(temp_path, validate_certs=False)
+        requirements = [Requirement('ansible_namespace.collection', '0.1.0', to_text(collection_tar), 'file')]
+>       collection.install_collections(requirements, to_text(temp_path), [], False, False, False, False, False, concrete_artifact_cm)
+E       TypeError: install_collections() missing 1 required positional argument: 'artifacts_manager'
+
+test/units/galaxy/test_collection_install.py:875: TypeError
+---------------------------- Captured stdout setup -----------------------------
+- Collection ansible_namespace.collection was created successfully
+Created collection for ansible_namespace.collection at /tmp/pytest-of-root/pytest-9/popen-gw2/test-ÅÑŚÌβŁÈ Collections Input0/ansible_namespace-collection-0.1.0.tar.gz
+
+For each of them: if the test checks behaviour that the task asks you to change or remove, it is expected to fail. Say so in one sentence and change nothing for it. Otherwise your edits broke something that must keep working: write the edit blocks that fix your code.
+
+The test you wrote for this task (test/units/galaxy/test_collection_upgrade.py) was run on the code as it is now: all 16 of its checks pass.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

@@ -1,0 +1,220 @@
+diff --git a/changelogs/fragments/ansible-galaxy-collection-build-manifest.yml b/changelogs/fragments/ansible-galaxy-collection-build-manifest.yml
+new file mode 100644
+index 0000000..d42c60c
+--- /dev/null
++++ b/changelogs/fragments/ansible-galaxy-collection-build-manifest.yml
+@@ -0,0 +1,5 @@
++minor_changes:
++- ansible-galaxy collection build - Add support for a ``manifest`` key in ``galaxy.yml`` that allows using
++  ``MANIFEST.in`` style ``directives`` (with an optional ``omit_default_directives`` flag) to select the files
++  included in the collection artifact. This requires the python ``distlib`` library and is mutually exclusive
++  with ``build_ignore``.
+diff --git a/lib/ansible/galaxy/collection/__init__.py b/lib/ansible/galaxy/collection/__init__.py
+index a881cf6..3b6bdc9 100644
+--- a/lib/ansible/galaxy/collection/__init__.py
++++ b/lib/ansible/galaxy/collection/__init__.py
+@@ -25,6 +25,7 @@ import typing as t
+ 
+ from collections import namedtuple
+ from contextlib import contextmanager
++from dataclasses import dataclass, field as dc_field
+ from hashlib import sha256
+ from io import BytesIO
+ from importlib.metadata import distribution
+@@ -40,6 +41,14 @@ except ImportError:
+ else:
+     HAS_PACKAGING = True
+ 
++try:
++    from distlib.manifest import Manifest  # type: ignore[import]
++except ImportError:
++    Manifest = None  # type: ignore[assignment,misc]
++    HAS_DISTLIB = False
++else:
++    HAS_DISTLIB = True
++
+ if t.TYPE_CHECKING:
+     from ansible.galaxy.collection.concrete_artifact_manager import (
+         ConcreteArtifactsManager,
+@@ -452,6 +461,7 @@ def build_collection(u_collection_path, u_output_path, force):
+         collection_meta['namespace'],  # type: ignore[arg-type]
+         collection_meta['name'],  # type: ignore[arg-type]
+         collection_meta['build_ignore'],  # type: ignore[arg-type]
++        collection_meta.get('manifest') or {},  # type: ignore[arg-type]
+     )
+ 
+     artifact_tarball_file_name = '{ns!s}-{name!s}-{ver!s}.tar.gz'.format(
+@@ -1007,7 +1017,164 @@ def _verify_file_hash(b_path, filename, expected_hash, error_queue):
+         error_queue.append(ModifiedContent(filename=filename, expected=expected_hash, installed=actual_hash))
+ 
+ 
+-def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns):
++@dataclass
++class ManifestControl:
++    """Representation of the ``manifest`` key of a collection's galaxy.yml.
++
++    Can be constructed directly from the ``manifest`` dict via ``ManifestControl(**manifest)``.
++    Any value explicitly given as ``None`` falls back to its default.
++    """
++    directives: t.List[str] = dc_field(default_factory=list)
++    omit_default_directives: bool = False
++
++    def __post_init__(self):
++        if self.directives is None:
++            self.directives = []
++        if self.omit_default_directives is None:
++            self.omit_default_directives = False
++
++
++def _build_files_manifest(b_collection_path, namespace, name, ignore_patterns, manifest_control=None):
++    # type: (bytes, str, str, list[str], t.Optional[dict[str, t.Any]]) -> FilesManifestType
++    if ignore_patterns and manifest_control:
++        raise AnsibleError('"build_ignore" and "manifest" are mutually exclusive')
++
++    if manifest_control:
++        return _build_files_manifest_distlib(
++            b_collection_path,
++            namespace,
++            name,
++            manifest_control,
++        )
++
++    return _build_files_manifest_walk(b_collection_path, namespace, name, ignore_patterns)
++
++
++def _build_files_manifest_distlib(b_collection_path, namespace, name, manifest_control):
++    # type: (bytes, str, str, dict[str, t.Any]) -> FilesManifestType
++    if not HAS_DISTLIB:
++        raise AnsibleError('Use of "manifest" requires the python "distlib" library')
++
++    try:
++        control = ManifestControl(**manifest_control)
++    except TypeError as ex:
++        raise AnsibleError('Invalid "manifest" provided: %s' % to_native(ex))
++
++    if not isinstance(control.directives, (list, tuple)):
++        raise AnsibleError(
++            '"manifest.directives" must be a list, got: %s' % control.directives.__class__.__name__
++        )
++
++    for directive in control.directives:
++        if not isinstance(directive, str):
++            raise AnsibleError(
++                'Each entry in "manifest.directives" must be a string, got: %s' % directive.__class__.__name__
++            )
++
++    if not isinstance(control.omit_default_directives, bool):
++        raise AnsibleError(
++            '"manifest.omit_default_directives" is expected to be a boolean, got: %s'
++            % control.omit_default_directives.__class__.__name__
++        )
++
++    if control.omit_default_directives and not control.directives:
++        raise AnsibleError(
++            '"manifest.omit_default_directives" was set to True, but no directives were defined '
++            'in "manifest.directives". This would produce an empty collection artifact.'
++        )
++
++    directives = []  # type: list[str]
++    if control.omit_default_directives:
++        directives.extend(control.directives)
++    else:
++        directives.extend([
++            'include meta/*.yml',
++            'include *.txt *.md *.rst COPYING LICENSE',
++            'recursive-include tests **',
++            'recursive-include docs **.rst **.yml **.yaml **.json **.j2 **.txt',
++            'recursive-include roles **.yml **.yaml **.json **.j2',
++            'recursive-include playbooks **.yml **.yaml **.json',
++            'recursive-include changelogs **.yml **.yaml',
++            'recursive-include plugins */**.py',
++        ])
++
++        for plugin_type in sorted(set(C.DOCUMENTABLE_PLUGINS)):
++            if plugin_type in ('module', 'modules', 'module_utils'):
++                continue
++            directives.append('recursive-include plugins/%s **.yml **.yaml' % plugin_type)
++
++        directives.extend([
++            'recursive-include plugins/modules **.ps1 **.yml **.yaml',
++            'recursive-include plugins/module_utils **.ps1 **.psm1 **.cs',
++        ])
++
++        directives.extend(control.directives)
++
++        directives.extend([
++            'exclude galaxy.yml galaxy.yaml MANIFEST.json FILES.json {0}-{1}-*.tar.gz'.format(namespace, name),
++            'recursive-exclude tests/output **',
++            'global-exclude /.* /__pycache__',
++        ])
++
++    display.vvv('Manifest Directives:')
++    display.vvv(textwrap.indent('\n'.join(directives), '    '))
++
++    u_collection_path = to_text(b_collection_path, errors='surrogate_or_strict')
++    file_selector = Manifest(u_collection_path)
++    for directive in directives:
++        try:
++            file_selector.process_directive(directive)
++        except Exception as e:
++            raise AnsibleError('Invalid manifest directive "%s": %s' % (directive, to_native(e)))
++
++    try:
++        selected_paths = file_selector.sorted(wantdirs=True)
++    except TypeError:
++        # Fall back for Manifest implementations whose sorted() takes no arguments.
++        selected_paths = file_selector.sorted()
++
++    manifest = {
++        'files': [
++            {
++                'name': '.',
++                'ftype': 'dir',
++                'chksum_type': None,
++                'chksum_sha256': None,
++                'format': MANIFEST_FORMAT,
++            },
++        ],
++        'format': MANIFEST_FORMAT,
++    }  # type: FilesManifestType
++
++    for abs_path in selected_paths:
++        abs_path = to_text(abs_path, errors='surrogate_or_strict')
++        rel_path = os.path.relpath(abs_path, u_collection_path)
++        if rel_path == '.':
++            continue
++
++        if os.path.isdir(abs_path):
++            manifest_entry = {
++                'name': rel_path,
++                'ftype': 'dir',
++                'chksum_type': None,
++                'chksum_sha256': None,
++                'format': MANIFEST_FORMAT,
++            }
++        else:
++            manifest_entry = {
++                'name': rel_path,
++                'ftype': 'file',
++                'chksum_type': 'sha256',
++                'chksum_sha256': secure_hash(abs_path, hash_func=sha256),
++                'format': MANIFEST_FORMAT,
++            }
++
++        manifest['files'].append(manifest_entry)  # type: ignore[union-attr]
++
++    return manifest
++
++
++def _build_files_manifest_walk(b_collection_path, namespace, name, ignore_patterns):
+     # type: (bytes, str, str, list[str]) -> FilesManifestType
+     # We always ignore .pyc and .retry files as well as some well known version control directories. The ignore
+     # patterns can be extended by the build_ignore key in galaxy.yml
+@@ -1427,6 +1594,7 @@ def install_src(collection, b_collection_path, b_collection_output_path, artifac
+         b_collection_path,
+         collection_meta['namespace'], collection_meta['name'],
+         collection_meta['build_ignore'],
++        collection_meta.get('manifest') or {},
+     )
+ 
+     collection_output_path = _build_collection_dir(

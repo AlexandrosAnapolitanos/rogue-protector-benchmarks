@@ -1,0 +1,273 @@
+FILE: openlibrary/solr/update_work.py
+<<<<<<< SEARCH
+async def update_keys(
+    keys,
+    commit=True,
+    output_file=None,
+    skip_id_check=False,
+    update: Literal['update', 'print', 'pprint', 'quiet'] = 'update',
+):
+    """
+    Insert/update the documents with the provided keys in Solr.
+
+    :param list[str] keys: Keys to update (ex: ["/books/OL1M"]).
+    :param bool commit: Create <commit> tags to make Solr persist the changes (and make the public/searchable).
+    :param str output_file: If specified, will save all update actions to output_file **instead** of sending to Solr.
+        Each line will be JSON object.
+        FIXME Updates to editions/subjects ignore output_file and will be sent (only) to Solr regardless.
+    """
+    logger.debug("BEGIN update_keys")
+
+    def _solr_update(requests: list[SolrUpdateRequest]):
+        if update == 'update':
+            return solr_update(requests, skip_id_check)
+        elif update == 'pprint':
+            for req in requests:
+                print(f'"{req.type}": {json.dumps(req.doc, indent=4)}')
+        elif update == 'print':
+            for req in requests:
+                print(str(req.to_json_command())[:100])
+        elif update == 'quiet':
+            pass
+
+    global data_provider
+    if data_provider is None:
+        data_provider = get_data_provider('default')
+
+    wkeys = set()
+=======
+@dataclasses.dataclass
+class SolrUpdateState:
+    keys: list[str] = dataclasses.field(default_factory=list)
+    adds: list[SolrDocument] = dataclasses.field(default_factory=list)
+    deletes: list[str] = dataclasses.field(default_factory=list)
+    commit: bool = False
+
+    def __add__(self, other: 'SolrUpdateState') -> 'SolrUpdateState':
+        return SolrUpdateState(
+            keys=self.keys + other.keys,
+            adds=self.adds + other.adds,
+            deletes=self.deletes + other.deletes,
+            commit=self.commit or other.commit,
+        )
+
+    def has_changes(self) -> bool:
+        return bool(self.adds or self.deletes)
+
+    def to_solr_requests_json(self, indent: str | None = None, sep: str = ',') -> str:
+        parts = []
+        if self.deletes:
+            parts.append(f'"delete": {json.dumps(self.deletes, indent=indent)}')
+        for doc in self.adds:
+            parts.append(f'"add": {json.dumps({"doc": doc}, indent=indent)}')
+        if self.commit:
+            parts.append('"commit": {}')
+        return '{' + sep.join(parts) + '}'
+
+    def clear_requests(self) -> None:
+        self.adds.clear()
+        self.deletes.clear()
+
+
+def _requests_to_state(reqs) -> SolrUpdateState:
+    state = SolrUpdateState()
+    for r in reqs or []:
+        if isinstance(r, AddRequest):
+            state.adds.append(r.doc)
+        elif getattr(r, 'type', None) == 'delete':
+            state.deletes.extend(json.loads('{' + r.to_json_command() + '}')['delete'])
+    return state
+
+
+class AbstractSolrUpdater:
+    key_prefix: str = ''
+    thing_type: str = ''
+
+    def key_test(self, key: str) -> bool:
+        return key.startswith(self.key_prefix)
+
+    async def preload_keys(self, keys: Iterable[str]) -> None:
+        keys = list(keys)
+        if not keys:
+            return
+        try:
+            await data_provider.preload_documents(keys)
+        except Exception:
+            logger.debug("preload_documents failed", exc_info=True)
+
+    async def update_key(self, thing: dict) -> SolrUpdateState:
+        raise NotImplementedError()
+
+
+class EditionSolrUpdater(AbstractSolrUpdater):
+    key_prefix = '/books/'
+    thing_type = '/type/edition'
+
+    async def update_key(self, thing: dict) -> SolrUpdateState:
+        update = SolrUpdateState()
+        fake_key = thing['key'].replace('/books/', '/works/')
+        if thing['type']['key'] == self.thing_type:
+            if thing.get('works'):
+                update.keys.append(thing['works'][0]['key'])
+                update.deletes.append(fake_key)
+            else:
+                update.keys.append(fake_key)
+        else:
+            try:
+                wkey = solr_select_work(thing['key'])
+            except Exception:
+                wkey = None
+            if wkey:
+                update.keys.append(wkey)
+        return update
+
+
+class WorkSolrUpdater(AbstractSolrUpdater):
+    key_prefix = '/works/'
+    thing_type = '/type/work'
+
+    async def preload_keys(self, keys: Iterable[str]) -> None:
+        keys = list(keys)
+        await super().preload_keys(keys)
+        try:
+            data_provider.preload_editions_of_works(keys)
+        except Exception:
+            logger.debug("preload_editions_of_works failed", exc_info=True)
+
+    async def update_key(self, work: dict) -> SolrUpdateState:
+        return _requests_to_state(await update_work(work))
+
+
+class AuthorSolrUpdater(AbstractSolrUpdater):
+    key_prefix = '/authors/'
+    thing_type = '/type/author'
+
+    def update_key(self, thing: dict):
+        return self._update_key(thing)
+
+    async def _update_key(self, thing: dict) -> SolrUpdateState:
+        reqs = await update_author(thing['key'], a=thing, handle_redirects=False)
+        state = _requests_to_state(reqs)
+        if state.adds:
+            try:
+                redirects = data_provider.find_redirects(thing['key'])
+            except Exception:
+                redirects = []
+            if redirects:
+                state.deletes.extend(redirects)
+        return state
+
+
+async def update_keys(
+    keys,
+    commit=True,
+    output_file=None,
+    skip_id_check=False,
+    update: Literal['update', 'print', 'pprint', 'quiet'] = 'update',
+) -> SolrUpdateState:
+    """
+    Insert/update the documents with the provided keys in Solr.
+    """
+    global data_provider
+    if data_provider is None:
+        data_provider = get_data_provider('default')
+
+    net = SolrUpdateState(keys=list(keys), commit=commit)
+    pending = list(keys)
+    for updater in [EditionSolrUpdater(), WorkSolrUpdater(), AuthorSolrUpdater()]:
+        ukeys = uniq(k for k in pending if updater.key_test(k))
+        await updater.preload_keys(ukeys)
+        for key in ukeys:
+            try:
+                lookup = key
+                if (
+                    isinstance(updater, WorkSolrUpdater)
+                    and re.match(r'^/works/OL\d+M$', key)
+                ):
+                    lookup = key.replace('/works/', '/books/')
+                thing = await data_provider.get_document(lookup)
+                if thing and thing['type']['key'] == '/type/redirect':
+                    net.deletes.append(thing['key'])
+                    thing = await data_provider.get_document(thing['location'])
+                if not thing:
+                    continue
+                if thing['type']['key'] == '/type/delete':
+                    net.deletes.append(thing['key'])
+                    if lookup != key:
+                        net.deletes.append(key)
+                    continue
+                result = await updater.update_key(thing)
+                pending.extend(result.keys)
+                net.adds += result.adds
+                net.deletes += result.deletes
+            except Exception:
+                logger.error("Failed to update %s", key, exc_info=True)
+
+    net.deletes = uniq(net.deletes)
+
+    if output_file:
+        async with aiofiles.open(output_file, "w") as f:
+            for doc in net.adds:
+                await f.write(f"{json.dumps(doc)}\n")
+    elif update == 'update':
+        if net.has_changes() or net.commit:
+            solr_update(net, skip_id_check)
+    elif update == 'pprint':
+        print(net.to_solr_requests_json(indent=4, sep=',\n'))
+    elif update == 'print':
+        print(net.to_solr_requests_json()[:100])
+    return net
+
+
+async def _old_update_keys(
+    keys,
+    commit=True,
+    output_file=None,
+    skip_id_check=False,
+    update='update',
+):
+    def _solr_update(requests):
+        pass
+
+    wkeys = set()
+>>>>>>> REPLACE
+
+FILE: openlibrary/solr/update_work.py
+<<<<<<< SEARCH
+def solr_update(
+    reqs: list[SolrUpdateRequest],
+    skip_id_check=False,
+    solr_base_url: str | None = None,
+) -> None:
+    content = '{' + ','.join(r.to_json_command() for r in reqs) + '}'
+=======
+def solr_update(
+    update_request: 'SolrUpdateState',
+    skip_id_check=False,
+    solr_base_url: str | None = None,
+) -> None:
+    content = update_request.to_solr_requests_json()
+>>>>>>> REPLACE
+
+FILE: openlibrary/solr/update_work.py
+<<<<<<< SEARCH
+            if resp.status_code == 400:
+                resp_json = resp.json()
+=======
+            if resp.status_code == 400:
+                try:
+                    resp_json = resp.json()
+                except ValueError:
+                    resp.raise_for_status()
+                    raise HTTPError('Non-JSON 400 response')
+>>>>>>> REPLACE
+
+FILE: openlibrary/solr/update_work.py
+<<<<<<< SEARCH
+import datetime
+import itertools
+=======
+import dataclasses
+import datetime
+import itertools
+>>>>>>> REPLACE

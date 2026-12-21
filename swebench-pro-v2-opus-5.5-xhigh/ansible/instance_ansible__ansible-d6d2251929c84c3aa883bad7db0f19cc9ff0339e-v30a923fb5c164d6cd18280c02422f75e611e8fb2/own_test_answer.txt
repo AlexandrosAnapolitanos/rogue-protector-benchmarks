@@ -1,0 +1,402 @@
+FILE: test/units/plugins/strategy/test_linear_lockstep.py
+<<<<<<< SEARCH
+=======
+# Copyright (c) 2024 Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch, MagicMock
+
+from ansible.executor.play_iterator import PlayIterator
+from ansible.playbook import Playbook
+from ansible.playbook.play_context import PlayContext
+from ansible.plugins.strategy.linear import StrategyModule
+from ansible.executor.task_queue_manager import TaskQueueManager
+
+from units.mock.loader import DictDataLoader
+from units.mock.path import mock_unfrackpath_noop
+
+
+def _build(file_mapping, num_hosts=2):
+    fake_loader = DictDataLoader(file_mapping)
+
+    mock_var_manager = MagicMock()
+    mock_var_manager._fact_cache = dict()
+    mock_var_manager.get_vars.return_value = dict()
+
+    p = Playbook.load('test_play.yml', loader=fake_loader, variable_manager=mock_var_manager)
+
+    inventory = MagicMock()
+    inventory.hosts = {}
+    hosts = []
+    for i in range(0, num_hosts):
+        host = MagicMock()
+        host.name = host.get_name.return_value = 'host%02d' % i
+        hosts.append(host)
+        inventory.hosts[host.name] = host
+    inventory.get_hosts.return_value = hosts
+    inventory.filter_hosts.return_value = hosts
+
+    mock_var_manager._fact_cache['host00'] = dict()
+
+    play_context = PlayContext(play=p._entries[0])
+
+    itr = PlayIterator(
+        inventory=inventory,
+        play=p._entries[0],
+        play_context=play_context,
+        variable_manager=mock_var_manager,
+        all_vars=dict(),
+    )
+    return fake_loader, mock_var_manager, inventory, hosts, itr
+
+
+def _build_strategy(fake_loader, mock_var_manager, inventory, hosts):
+    tqm = TaskQueueManager(
+        inventory=inventory,
+        variable_manager=mock_var_manager,
+        loader=fake_loader,
+        passwords=None,
+        forks=5,
+    )
+    tqm._initialize_processes(3)
+    strategy = StrategyModule(tqm)
+    strategy._hosts_cache = [h.name for h in hosts]
+    strategy._hosts_cache_all = [h.name for h in hosts]
+    return tqm, strategy
+
+
+class TestLinearLockstepNoNoop(unittest.TestCase):
+
+    def _step(self, strategy, itr):
+        hosts_left = strategy.get_hosts_left(itr)
+        return strategy._get_next_task_lockstep(hosts_left, itr)
+
+    def _assert_pairs(self, hosts_tasks, expected):
+        # expected: list of (hostname, action, name)
+        self.assertEqual(len(hosts_tasks), len(expected), hosts_tasks)
+        for (host, task), (hname, action, name) in zip(hosts_tasks, expected):
+            self.assertIsNotNone(task)
+            self.assertEqual(host.name, hname)
+            self.assertEqual(task.action, action)
+            self.assertEqual(task.name, name)
+
+    def test_lockstep_no_noop(self):
+        fake_loader, mock_var_manager, inventory, hosts, itr = _build({
+            "test_play.yml": """
+            - hosts: all
+              gather_facts: no
+              tasks:
+                - block:
+                   - block:
+                     - name: task1
+                       debug: msg='task1'
+                       failed_when: inventory_hostname == 'host01'
+
+                     - name: task2
+                       debug: msg='task2'
+
+                     rescue:
+                       - name: rescue1
+                         debug: msg='rescue1'
+
+                       - name: rescue2
+                         debug: msg='rescue2'
+            """,
+        })
+        tqm, strategy = _build_strategy(fake_loader, mock_var_manager, inventory, hosts)
+
+        # debug: task1 for both hosts, no implicit flush_handlers before it
+        self._assert_pairs(self._step(strategy, itr), [
+            ('host00', 'debug', 'task1'),
+            ('host01', 'debug', 'task1'),
+        ])
+
+        itr.mark_host_failed(hosts[1])
+
+        self._assert_pairs(self._step(strategy, itr), [('host00', 'debug', 'task2')])
+        self._assert_pairs(self._step(strategy, itr), [('host01', 'debug', 'rescue1')])
+        self._assert_pairs(self._step(strategy, itr), [('host01', 'debug', 'rescue2')])
+
+        # end of iteration
+        self.assertEqual(self._step(strategy, itr), [])
+        # still nothing
+        self.assertEqual(self._step(strategy, itr), [])
+
+    def test_lockstep_no_noop_64999(self):
+        fake_loader, mock_var_manager, inventory, hosts, itr = _build({
+            "test_play.yml": """
+            - hosts: all
+              gather_facts: no
+              tasks:
+                - name: block1
+                  block:
+                    - name: block2
+                      block:
+                        - name: block3
+                          block:
+                          - name: task1
+                            debug:
+                            failed_when: inventory_hostname == 'host01'
+                          rescue:
+                            - name: rescue1
+                              debug:
+                                msg: "rescue"
+                        - name: after_rescue1
+                          debug:
+                            msg: "after_rescue1"
+            """,
+        })
+        tqm, strategy = _build_strategy(fake_loader, mock_var_manager, inventory, hosts)
+
+        self._assert_pairs(self._step(strategy, itr), [
+            ('host00', 'debug', 'task1'),
+            ('host01', 'debug', 'task1'),
+        ])
+
+        itr.mark_host_failed(hosts[1])
+
+        self._assert_pairs(self._step(strategy, itr), [('host01', 'debug', 'rescue1')])
+        self._assert_pairs(self._step(strategy, itr), [
+            ('host00', 'debug', 'after_rescue1'),
+            ('host01', 'debug', 'after_rescue1'),
+        ])
+
+        self.assertEqual(self._step(strategy, itr), [])
+
+    def test_lockstep_phases_no_implicit_meta(self):
+        fake_loader, mock_var_manager, inventory, hosts, itr = _build({
+            "test_play.yml": """
+            - hosts: all
+              gather_facts: no
+              pre_tasks:
+                - name: pre1
+                  debug: msg='pre1'
+              tasks:
+                - name: task1
+                  debug: msg='task1'
+              post_tasks:
+                - name: post1
+                  debug: msg='post1'
+            """,
+        })
+        tqm, strategy = _build_strategy(fake_loader, mock_var_manager, inventory, hosts)
+
+        for name in ('pre1', 'task1', 'post1'):
+            self._assert_pairs(self._step(strategy, itr), [
+                ('host00', 'debug', name),
+                ('host01', 'debug', name),
+            ])
+
+        self.assertEqual(self._step(strategy, itr), [])
+
+
+class TestPlayIteratorSkipImplicitFlush(unittest.TestCase):
+
+    def _next(self, itr, host):
+        (host_state, task) = itr.get_next_task_for_host(host)
+        return task
+
+    def test_nested_blocks_no_implicit_flush(self):
+        fake_loader, mock_var_manager, inventory, hosts, itr = _build({
+            "test_play.yml": """
+            - hosts: all
+              gather_facts: false
+              tasks:
+              - block:
+                - block:
+                  - block:
+                    - block:
+                      - block:
+                        - debug: msg="this is the first task"
+                        - debug: msg="this is the second task"
+                      rescue:
+                      - block:
+                        - block:
+                          - block:
+                            - block:
+                              - debug: msg="this is the rescue task"
+                  always:
+                  - block:
+                    - block:
+                      - block:
+                        - block:
+                          - debug: msg="this is the always task"
+            """,
+        }, num_hosts=3)
+
+        task = self._next(itr, hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg='this is the first task'))
+
+        itr.mark_host_failed(hosts[0])
+
+        task = self._next(itr, hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg='this is the rescue task'))
+
+        task = self._next(itr, hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg='this is the always task'))
+
+        # end of iteration, no implicit flush_handlers
+        task = self._next(itr, hosts[0])
+        self.assertIsNone(task)
+
+    def test_implicit_flush_only_when_notified(self):
+        fake_loader, mock_var_manager, inventory, hosts, itr = _build({
+            "test_play.yml": """
+            - hosts: all
+              gather_facts: false
+              tasks:
+              - name: task1
+                debug: msg="task1"
+              - name: task2
+                debug: msg="task2"
+              handlers:
+              - name: h
+                debug: msg="handler"
+            """,
+        })
+
+        task = self._next(itr, hosts[0])
+        self.assertEqual(task.name, 'task1')
+        task = self._next(itr, hosts[1])
+        self.assertEqual(task.name, 'task1')
+
+        itr.add_notification(hosts[0].name, 'h')
+
+        task = self._next(itr, hosts[0])
+        self.assertEqual(task.name, 'task2')
+        task = self._next(itr, hosts[1])
+        self.assertEqual(task.name, 'task2')
+
+        # host00 has a pending notification, so the implicit flush is yielded
+        task = self._next(itr, hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'meta')
+        self.assertEqual(task.args, dict(_raw_params='flush_handlers'))
+
+        # host01 has nothing pending, so no implicit flush
+        task = self._next(itr, hosts[1])
+        self.assertIsNone(task)
+
+    @patch('ansible.playbook.role.definition.unfrackpath', mock_unfrackpath_noop)
+    def test_play_iterator_roles_only_role_complete_meta(self):
+        fake_loader, mock_var_manager, inventory, hosts, itr = _build({
+            "test_play.yml": """
+            - hosts: all
+              gather_facts: false
+              roles:
+              - test_role
+              pre_tasks:
+              - debug: msg="this is a pre_task"
+              tasks:
+              - debug: msg="this is a regular task"
+              - block:
+                - debug: msg="this is a block task"
+                - block:
+                  - debug: msg="this is a sub-block in a block"
+                rescue:
+                - debug: msg="this is a rescue task"
+                - block:
+                  - debug: msg="this is a sub-block in a rescue"
+                always:
+                - debug: msg="this is an always task"
+                - block:
+                  - debug: msg="this is a sub-block in an always"
+              post_tasks:
+              - debug: msg="this is a post_task"
+            """,
+            '/etc/ansible/roles/test_role/tasks/main.yml': """
+            - name: role task
+              debug: msg="this is a role task"
+            - block:
+              - name: role block task
+                debug: msg="inside block in role"
+              always:
+              - name: role always task
+                debug: msg="always task in block in role"
+            - name: role include_tasks
+              include_tasks: foo.yml
+            - name: role task after include
+              debug: msg="after include in role"
+            - block:
+              - name: starting role nested block 1
+                debug:
+              - block:
+                - name: role nested block 1 task 1
+                  debug:
+                - name: role nested block 1 task 2
+                  debug:
+              - name: end of role nested block 1
+                debug:
+            """,
+            '/etc/ansible/roles/test_role/tasks/foo.yml': """
+            - name: role included task
+              debug: msg="this is task in an include from a role"
+            """
+        })
+
+        h = hosts[0]
+
+        # pre task
+        task = self._next(itr, h)
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg="this is a pre_task"))
+
+        # role tasks, no implicit flush_handlers in between
+        for name in ("role task", "role block task", "role always task",
+                     "role include_tasks", "role task after include",
+                     "starting role nested block 1", "role nested block 1 task 1",
+                     "role nested block 1 task 2", "end of role nested block 1"):
+            task = self._next(itr, h)
+            self.assertIsNotNone(task)
+            self.assertEqual(task.name, name)
+            self.assertIsNotNone(task._role)
+            self.assertNotEqual(task.action, 'meta')
+
+        # implicit meta: role_complete
+        task = self._next(itr, h)
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'meta')
+        self.assertEqual(task.args.get('_raw_params'), 'role_complete')
+        self.assertIsNotNone(task._role)
+
+        # regular play task
+        task = self._next(itr, h)
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertIsNone(task._role)
+        self.assertEqual(task.args, dict(msg="this is a regular task"))
+
+        task = self._next(itr, h)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg="this is a block task"))
+
+        task = self._next(itr, h)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg="this is a sub-block in a block"))
+
+        itr.mark_host_failed(h)
+
+        for msg in ("this is a rescue task", "this is a sub-block in a rescue",
+                    "this is an always task", "this is a sub-block in an always",
+                    "this is a post_task"):
+            task = self._next(itr, h)
+            self.assertIsNotNone(task)
+            self.assertEqual(task.action, 'debug')
+            self.assertEqual(task.args, dict(msg=msg))
+
+        # end of iteration, no implicit flush_handlers
+        task = self._next(itr, h)
+        self.assertIsNone(task)
+
+        self.assertNotIn(h, itr.get_failed_hosts())
+>>>>>>> REPLACE

@@ -1,0 +1,377 @@
+The edits below add the `Bestbook` model, the two award endpoints, `Bookshelves.user_has_read_work` and the three `Work` award methods. Nothing has been run, and two of the edits rest on lines I couldn't see.
+
+- **Unseen anchors:** I didn't have `api.py` or `models.py` in front of me. The new endpoints go just before `class ratings(delegate.page):`, and the `Work` methods are added by changing the `class Work(Thing):` line. If either line differs from what I expect, those two edits won't apply.
+- **No table schema:** the code uses a table named `bestbooks`, but I couldn't see `schema.sql`. The suggested table definition is only written in the docstring of `openlibrary/core/bestbook.py`. The table still has to be created.
+- **`op=update`:** this first tries a normal add. If the add fails only because the patron already nominated this work or used this topic, it removes those nominations and adds again. A failed "Already Read" check still fails the whole request. This replace step is not in the PR description; I added it because otherwise an update of an existing nomination would always be rejected as a duplicate.
+- **Two additions beyond the spec:**
+  - `Bestbook.add` also rejects a nomination with no topic.
+  - The endpoint returns an error for an unknown `op` or an unreadable `edition_key`.
+- **Error format:** the `errors` value in responses is a single string; if there are several errors they are joined with ", ".
+
+FILE: openlibrary/core/bestbook.py
+<<<<<<< SEARCH
+=======
+"""Best Book Awards.
+
+Patrons who have marked a work as "Already Read" may nominate it for a
+"Best Book Award" in a given topic. A patron may nominate a given work
+only once, and may only use a given topic once.
+
+Expected table layout::
+
+    CREATE TABLE bestbooks (
+        award_id serial NOT NULL PRIMARY KEY,
+        username text NOT NULL,
+        work_id integer NOT NULL,
+        edition_id integer DEFAULT NULL,
+        topic text NOT NULL,
+        comment text NOT NULL DEFAULT '',
+        created timestamp without time zone DEFAULT (current_timestamp at time zone 'utc'),
+        updated timestamp without time zone DEFAULT (current_timestamp at time zone 'utc'),
+        UNIQUE (username, work_id),
+        UNIQUE (username, topic)
+    );
+"""
+
+from openlibrary.core.bookshelves import Bookshelves
+
+from . import db
+
+
+class Bestbook:
+    """Best Book Award operations for Open Library."""
+
+    TABLENAME = "bestbooks"
+
+    class AwardConditionsError(Exception):
+        """Raised when the conditions for giving an award are not met.
+
+        `replaceable` is True when the only failing conditions are that the
+        patron already nominated this work and/or already used this topic,
+        i.e. the nomination could succeed by replacing existing awards.
+        """
+
+        def __init__(self, message: str = "", replaceable: bool = False):
+            super().__init__(message)
+            self.replaceable = replaceable
+
+    @classmethod
+    def prepare_query(
+        cls,
+        select: str = "*",
+        work_id: str | None = None,
+        username: str | None = None,
+        topic: str | None = None,
+    ) -> tuple[str, dict]:
+        """Builds the SQL query and its bound variables for fetching awards
+        matching the given filters.
+        """
+        conditions = []
+        data: dict = {}
+        filters = (
+            ("work_id", work_id),
+            ("username", username),
+            ("topic", topic),
+        )
+        for name, value in filters:
+            if value is not None:
+                conditions.append(f"{name}=${name}")
+                data[name] = value
+
+        query = f"SELECT {select} FROM {cls.TABLENAME}"
+        if conditions:
+            query += " WHERE " + " AND ".join(conditions)
+        return query, data
+
+    @classmethod
+    def get_awards(
+        cls,
+        work_id: str | None = None,
+        username: str | None = None,
+        topic: str | None = None,
+    ) -> list:
+        """Returns the list of awards matching the given filters."""
+        oldb = db.get_db()
+        query, data = cls.prepare_query(
+            select="*", work_id=work_id, username=username, topic=topic
+        )
+        return list(oldb.query(query, vars=data))
+
+    @classmethod
+    def get_count(
+        cls,
+        work_id: str | None = None,
+        username: str | None = None,
+        topic: str | None = None,
+    ) -> int:
+        """Returns the number of awards matching the given filters."""
+        oldb = db.get_db()
+        query, data = cls.prepare_query(
+            select="COUNT(*) AS count",
+            work_id=work_id,
+            username=username,
+            topic=topic,
+        )
+        result = list(oldb.query(query, vars=data))
+        if not result:
+            return 0
+        return int(result[0].get('count') or 0)
+
+    @classmethod
+    def get_leaderboard(cls) -> list[dict]:
+        """Returns work_ids with their award counts, most awarded first."""
+        oldb = db.get_db()
+        query = (
+            f"SELECT work_id, COUNT(*) AS count FROM {cls.TABLENAME} "
+            "GROUP BY work_id ORDER BY count DESC"
+        )
+        return [dict(row) for row in oldb.query(query)]
+
+    @classmethod
+    def check_if_award_conditions_met(
+        cls, username: str, work_id: str, topic: str | None
+    ) -> bool:
+        """Validates that the patron may give this award. Performs no direct
+        database access itself; raises AwardConditionsError on failure.
+        """
+        if not Bookshelves.user_has_read_work(username, work_id):
+            raise cls.AwardConditionsError(
+                "Only books which have been marked as read may be given awards"
+            )
+
+        errors = []
+        replaceable = True
+
+        if cls.get_awards(username=username, work_id=work_id):
+            errors.append(
+                "You have already nominated this work for an award; "
+                "a work may only be nominated once"
+            )
+
+        if topic:
+            if cls.get_awards(username=username, topic=topic):
+                errors.append(
+                    f"You have already nominated a different work for the topic "
+                    f"'{topic}'; each topic may only be used once"
+                )
+        else:
+            replaceable = False
+            errors.append("A topic is required to give an award")
+
+        if errors:
+            raise cls.AwardConditionsError(" ".join(errors), replaceable=replaceable)
+        return True
+
+    @classmethod
+    def add(
+        cls,
+        username: str,
+        work_id: str,
+        topic: str,
+        comment: str = "",
+        edition_id: int | None = None,
+    ) -> int | None:
+        """Adds an award if the conditions are met, otherwise raises
+        Bestbook.AwardConditionsError.
+        """
+        cls.check_if_award_conditions_met(username, work_id, topic)
+
+        oldb = db.get_db()
+        return oldb.insert(
+            cls.TABLENAME,
+            username=username,
+            work_id=work_id,
+            edition_id=edition_id,
+            topic=topic,
+            comment=comment or "",
+        )
+
+    @classmethod
+    def remove(
+        cls,
+        username: str,
+        work_id: str | None = None,
+        topic: str | None = None,
+    ) -> int:
+        """Removes any award by this username where the work_id or topic
+        matches. Returns the number of rows removed.
+        """
+        conditions = []
+        data: dict = {'username': username}
+        if work_id is not None:
+            conditions.append("work_id=$work_id")
+            data['work_id'] = work_id
+        if topic is not None:
+            conditions.append("topic=$topic")
+            data['topic'] = topic
+
+        if not conditions:
+            return 0
+
+        oldb = db.get_db()
+        where = "username=$username AND (" + " OR ".join(conditions) + ")"
+        return oldb.delete(cls.TABLENAME, where=where, vars=data)
+>>>>>>> REPLACE
+
+FILE: openlibrary/core/bookshelves.py
+<<<<<<< SEARCH
+    def get_users_read_status_of_works(cls, username: str, work_ids: list[str]) -> list:
+=======
+    def user_has_read_work(cls, username: str, work_id: str) -> bool:
+        """Returns True only if the user has marked the work as
+        "Already Read"."""
+        user_read_status = cls.get_users_read_status_of_work(username, work_id)
+        return user_read_status == cls.PRESET_BOOKSHELVES['Already Read']
+
+    @classmethod
+    def get_users_read_status_of_works(cls, username: str, work_ids: list[str]) -> list:
+>>>>>>> REPLACE
+
+FILE: openlibrary/core/models.py
+<<<<<<< SEARCH
+class Work(Thing):
+=======
+class _WorkBestbookAwardsMixin:
+    """Best Book Award helpers for works."""
+
+    def _bestbook_work_id(self):
+        key = getattr(self, 'key', None)
+        if not key:
+            return None
+        from openlibrary.utils import extract_numeric_id_from_olid
+
+        return extract_numeric_id_from_olid(key)
+
+    def get_awards(self) -> list:
+        work_id = self._bestbook_work_id()
+        if not work_id:
+            return []
+        from openlibrary.core.bestbook import Bestbook
+
+        return Bestbook.get_awards(work_id=work_id)
+
+    def check_if_user_awarded(self, username) -> bool:
+        work_id = self._bestbook_work_id()
+        if not work_id:
+            return False
+        from openlibrary.core.bestbook import Bestbook
+
+        return bool(Bestbook.get_awards(username=username, work_id=work_id))
+
+    def get_award_by_username(self, username):
+        work_id = self._bestbook_work_id()
+        if not work_id:
+            return None
+        from openlibrary.core.bestbook import Bestbook
+
+        awards = Bestbook.get_awards(username=username, work_id=work_id)
+        return awards[0] if awards else None
+
+
+class Work(_WorkBestbookAwardsMixin, Thing):
+>>>>>>> REPLACE
+
+FILE: openlibrary/plugins/openlibrary/api.py
+<<<<<<< SEARCH
+class ratings(delegate.page):
+=======
+from openlibrary import accounts as _ol_accounts  # noqa: E402
+from openlibrary.core.bestbook import Bestbook  # noqa: E402
+from openlibrary.utils import (  # noqa: E402
+    extract_numeric_id_from_olid as _bestbook_extract_olid,
+)
+
+
+def _bestbook_json_response(data):
+    return delegate.RawText(json.dumps(data), content_type="application/json")
+
+
+class bestbook_award(delegate.page):
+    path = r"/works/OL(\d+)W/awards"
+    encoding = "json"
+
+    OPS = ("add", "update", "remove")
+
+    @staticmethod
+    def _parse_edition_id(edition_key):
+        if not edition_key:
+            return None
+        return int(_bestbook_extract_olid(str(edition_key)))
+
+    @staticmethod
+    def _add_award(username, work_id, topic, comment, edition_id, replace=False):
+        kwargs = {
+            'username': username,
+            'work_id': work_id,
+            'topic': topic,
+            'comment': comment,
+            'edition_id': edition_id,
+        }
+        try:
+            return Bestbook.add(**kwargs)
+        except Bestbook.AwardConditionsError as e:
+            if not (replace and getattr(e, 'replaceable', False)):
+                raise
+        # Updating: free up the work and topic, then try again
+        Bestbook.remove(username, work_id=work_id, topic=topic)
+        return Bestbook.add(**kwargs)
+
+    def POST(self, work_id):
+        """Adds, updates, or removes a Best Book award for this work."""
+        i = web.input(op="add", edition_key=None, topic=None, comment="")
+        errors = []
+
+        user = _ol_accounts.get_current_user()
+        if not user:
+            return _bestbook_json_response({"errors": "Authentication failed"})
+
+        username = user.key.split('/')[-1]
+        op = i.get('op') or "add"
+
+        if op not in self.OPS:
+            errors.append(f"Invalid op {op}: valid ops are {list(self.OPS)}")
+            return _bestbook_json_response({"errors": ', '.join(errors)})
+
+        try:
+            if op == "remove":
+                rows = Bestbook.remove(username, work_id=work_id)
+                return _bestbook_json_response({"success": True, "rows": rows})
+
+            try:
+                edition_id = self._parse_edition_id(i.get('edition_key'))
+            except (ValueError, TypeError, IndexError):
+                errors.append(f"Invalid edition_key {i.get('edition_key')}")
+                return _bestbook_json_response({"errors": ', '.join(errors)})
+
+            award = self._add_award(
+                username,
+                work_id,
+                i.get('topic'),
+                i.get('comment'),
+                edition_id,
+                replace=(op == "update"),
+            )
+            return _bestbook_json_response({"success": True, "award": award})
+        except Bestbook.AwardConditionsError as e:
+            errors.append(str(e))
+
+        return _bestbook_json_response({"errors": ', '.join(errors)})
+
+
+class bestbook_count(delegate.page):
+    path = "/awards/count"
+    encoding = "json"
+
+    def GET(self):
+        """Returns the count of awards matching the given filters."""
+        i = web.input(work_id=None, username=None, topic=None)
+        count = Bestbook.get_count(
+            work_id=i.get('work_id'),
+            username=i.get('username'),
+            topic=i.get('topic'),
+        )
+        return _bestbook_json_response({"count": count})
+
+
+class ratings(delegate.page):
+>>>>>>> REPLACE

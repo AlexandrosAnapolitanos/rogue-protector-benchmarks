@@ -1,0 +1,950 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# Title Provide Privilege-Aware Raw and Summary Post Retrieval Through the Posts API
+
+## Description
+Raw post content and post summaries are currently retrieved through socket-specific methods, keeping client-facing data access coupled to the socket layer.
+The posts API needs equivalent operations for retrieving raw content and privilege-adjusted summaries. These operations must respect topic read permissions and deleted-post restrictions, returning `null` when callers cannot access the requested content while allowing appropriately authorized callers to retrieve deleted raw content.
+
+## Requirements
+- Expose `getRaw(caller, { pid })` and `getSummary(caller, { pid })` as public operations on the exported posts API.
+
+- `getRaw` must return `null` when the caller lacks topic read access.
+
+- `getRaw` must return `null` when the post is deleted unless the caller is an administrator or a moderator.
+
+- When access is allowed, `getRaw` must return the post's raw content.
+
+- `getSummary` must return the privilege-adjusted summary of an accessible post as an object whose `pid` equals the requested post id and which includes a non-empty `content` field. It must return `null` when the caller lacks topic read access.
+
+## New Interfaces
+- Path: `src/api/posts.js`
+- Name: `postsAPI.getSummary`
+- Type: method
+- Input: `caller`, `{ pid }`
+- Output: `Promise<Object | null>`
+- Description: Returns a privilege-adjusted post summary when the caller has topic read access, or `null` when access is denied.
+
+- Path: `src/api/posts.js`
+- Name: `postsAPI.getRaw`
+- Type: method
+- Input: `caller`, `{ pid }`
+- Output: `Promise<string | null>`
+- Description: Returns raw post content when the caller has the required access, or `null` when the post is inaccessible or restricted by its deletion state.
+
+- Path: `src/controllers/write/posts.js`
+- Name: `Posts.getSummary`
+- Type: method
+- Input: `req`, `res`
+- Output: `Promise<void>`
+- Description: Handles post-summary requests and sends either the summary response or a not-found response when the post is inaccessible.
+
+- Path: `src/controllers/write/posts.js`
+- Name: `Posts.getRaw`
+- Type: method
+- Input: `req`, `res`
+- Output: `Promise<void>`
+- Description: Handles raw-post-content requests and sends either a response containing the raw content or a not-found response when the content is inaccessible.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### src/api/posts.js — postsAPI.get (starts at line 20)
+```
+postsAPI.get = async function (caller, data) {
+	const [userPrivileges, post, voted] = await Promise.all([
+		privileges.posts.get([data.pid], caller.uid),
+		posts.getPostData(data.pid),
+		posts.hasVoted(data.pid, caller.uid),
+	]);
+	if (!post) {
+		return null;
+	}
+	Object.assign(post, voted);
+
+	const userPrivilege = userPrivileges[0];
+	if (!userPrivilege.read || !userPrivilege['topics:read']) {
+		return null;
+	}
+
+	post.ip = userPrivilege.isAdminOrMod ? post.ip : undefined;
+	const selfPost = caller.uid && caller.uid === parseInt(post.uid, 10);
+	if (post.deleted && !(userPrivilege.isAdminOrMod || selfPost)) {
+		post.content = '[[topic:post_is_deleted]]';
+	}
+
+	return post;
+};
+```
+
+### src/socket.io/posts.js — SocketPosts.getRawPost (starts at line 21)
+```
+SocketPosts.getRawPost = async function (socket, pid) {
+	const canRead = await privileges.posts.can('topics:read', pid, socket.uid);
+	if (!canRead) {
+		throw new Error('[[error:no-privileges]]');
+	}
+
+	const postData = await posts.getPostFields(pid, ['content', 'deleted']);
+	if (postData.deleted) {
+		throw new Error('[[error:no-post]]');
+	}
+	postData.pid = pid;
+	const result = await plugins.hooks.fire('filter:post.getRawPost', { uid: socket.uid, postData: postData });
+	return result.postData.content;
+};
+```
+
+### src/socket.io/posts.js — SocketPosts.getPostSummaryByPid (starts at line 80)
+```
+SocketPosts.getPostSummaryByPid = async function (socket, data) {
+	if (!data || !data.pid) {
+		throw new Error('[[error:invalid-data]]');
+	}
+	const { pid } = data;
+	const tid = await posts.getPostField(pid, 'tid');
+	const topicPrivileges = await privileges.topics.get(tid, socket.uid);
+	if (!topicPrivileges['topics:read']) {
+		throw new Error('[[error:no-privileges]]');
+	}
+
+	const postsData = await posts.getPostSummaryByPids([pid], socket.uid, { stripTags: false });
+	posts.modifyPostByPrivilege(postsData[0], topicPrivileges);
+	return postsData[0];
+};
+```
+
+### src/posts/summary.js — Posts.getPostSummaryByPids (starts at line 14)
+```
+Posts.getPostSummaryByPids = async function (pids, uid, options) {
+		if (!Array.isArray(pids) || !pids.length) {
+			return [];
+		}
+
+		options.stripTags = options.hasOwnProperty('stripTags') ? options.stripTags : false;
+		options.parse = options.hasOwnProperty('parse') ? options.parse : true;
+		options.extraFields = options.hasOwnProperty('extraFields') ? options.extraFields : [];
+
+		const fields = ['pid', 'tid', 'content', 'uid', 'timestamp', 'deleted', 'upvotes', 'downvotes', 'replies', 'handle'].concat(options.extraFields);
+
+		let posts = await Posts.getPostsFields(pids, fields);
+		posts = posts.filter(Boolean);
+		posts = await user.blocks.filter(uid, posts);
+
+		const uids = _.uniq(posts.map(p => p && p.uid));
+		const tids = _.uniq(posts.map(p => p && p.tid));
+
+		const [users, topicsAndCategories] = await Promise.all([
+			user.getUsersFields(uids, ['uid', 'username', 'userslug', 'picture', 'status']),
+			getTopicAndCategories(tids),
+		]);
+
+		const uidToUser = toObject('uid', users);
+		const tidToTopic = toObject('tid', topicsAndCategories.topics);
+		const cidToCategory = toObject('cid', topicsAndCategories.categories);
+
+		posts.forEach((post) => {
+			// If the post author isn't represented in the retrieved users' data,
+			// then it means they were deleted, assume guest.
+			if (!uidToUser.hasOwnProperty(post.uid)) {
+				post.uid = 0;
+			}
+			post.user = uidToUser[post.uid];
+			Posts.overrideGuestHandle(post, post.handle);
+			post.handle = undefined;
+			post.topic = tidToTopic[post.tid];
+			post.category = post.topic && cidToCategory[post.topic.cid];
+			post.isMainPost = post.topic && post.pid === post.topic.mainPid;
+			post.deleted = post.deleted === 1;
+			post.timestampISO = utils.toISOString(post.timestamp);
+		});
+
+		posts = posts.filter(post => tidToTopic[post.tid]);
+
+		posts = await parsePosts(posts, options);
+		const result = await plugins.hooks.fire('filter:post.getPostSummaryByPids', { posts: posts, uid: uid });
+		return result.posts;
+	};
+```
+
+### src/api/posts.js — diffsPrivilegeCheck (starts at line 276)
+```
+async function diffsPrivilegeCheck(pid, uid) {
+	const [deleted, privilegesData] = await Promise.all([
+		posts.getPostField(pid, 'deleted'),
+		privileges.posts.get([pid], uid),
+	]);
+
+	const allowed = privilegesData[0]['posts:history'] && (deleted ? privilegesData[0]['posts:view_deleted'] : true);
+	if (!allowed) {
+		throw new Error('[[error:no-privileges]]');
+	}
+}
+```
+
+### src/privileges/posts.js — isAdminOrMod
+```
+async function isAdminOrMod(pid, uid) {
+	if (parseInt(uid, 10) <= 0) {
+		return false;
+	}
+	const cid = await posts.getCidByPid(pid);
+	return await privsCategories.isAdminOrMod(cid, uid);
+}
+```
+
+### src/privileges/posts.js — privsPosts.canDelete
+```
+privsPosts.canDelete = async function (pid, uid) {
+	const postData = await posts.getPostFields(pid, ['uid', 'tid', 'timestamp', 'deleterUid']);
+	const results = await utils.promiseParallel({
+		isAdmin: user.isAdministrator(uid),
+		isMod: posts.isModerator([pid], uid),
+		isLocked: topics.isLocked(postData.tid),
+		isOwner: posts.isOwner(pid, uid),
+		'posts:delete': privsPosts.can('posts:delete', pid, uid),
+	});
+	results.isMod = results.isMod[0];
+	if (results.isAdmin) {
+		return { flag: true };
+	}
+
+	if (!results.isMod && results.isLocked) {
+		return { flag: false, message: '[[error:topic-locked]]' };
+	}
+
+	const { postDeleteDuration } = meta.config;
+	if (!results.isMod && postDeleteDuration && (Date.now() - postData.timestamp > postDeleteDuration * 1000)) {
+		return { flag: false, message: `[[error:post-delete-duration-expired, ${meta.config.postDeleteDuration}]]` };
+	}
+	const { deleterUid } = postData;
+	const flag = results['posts:delete'] && ((results.isOwner && (deleterUid === 0 || deleterUid === postData.uid)) || results.isMod);
+	return { flag: flag, message: '[[error:no-privileges]]' };
+};
+```
+
+### src/socket.io/posts.js — SocketPosts.getPostSummaryByIndex
+```
+	pid = Array.isArray(pid) ? pid[0] : pid;
+	if (!pid) {
+		return 0;
+	}
+
+	const topicPrivileges = await privileges.topics.get(data.tid, socket.uid);
+	if (!topicPrivileges['topics:read']) {
+		throw new Error('[[error:no-privileges]]');
+	}
+
+	const postsData = await posts.getPostSummaryByPids([pid], socket.uid, { stripTags: false });
+	posts.modifyPostByPrivilege(postsData[0], topicPrivileges);
+	return postsData[0];
+};
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### src/api/posts.js — postsAPI.deleteDiff
+```
+postsAPI.deleteDiff = async (caller, { pid, timestamp }) => {
+	const cid = await posts.getCidByPid(pid);
+	const [isAdmin, isModerator] = await Promise.all([
+		privileges.users.isAdministrator(caller.uid),
+		privileges.users.isModerator(caller.uid, cid),
+	]);
+
+	if (!(isAdmin || isModerator)) {
+		throw new Error('[[error:no-privileges]]');
+	}
+
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### src/socket.io/posts/tools.js — SocketPosts.loadPostTools
+```
+SocketPosts.loadPostTools = async function (socket, data) {
+		if (!data || !data.pid) {
+			throw new Error('[[error:invalid-data]]');
+		}
+		const cid = await posts.getCidByPid(data.pid);
+		const results = await utils.promiseParallel({
+			posts: posts.getPostFields(data.pid, ['deleted', 'bookmarks', 'uid', 'ip', 'flagId']),
+			isAdmin: user.isAdministrator(socket.uid),
+			isGlobalMod: user.isGlobalModerator(socket.uid),
+			isModerator: user.isModerator(socket.uid, cid),
+			canEdit: privileges.posts.canEdit(data.pid, socket.uid),
+			canDelete: privileges.posts.canDelete(data.pid, socket.uid),
+			canPurge: privileges.posts.canPurge(data.pid, socket.uid),
+			canFlag: privileges.posts.canFlag(data.pid, socket.uid),
+			flagged: flags.exists('post', data.pid, socket.uid), // specifically, whether THIS calling user flagged
+			bookmarked: posts.hasBookmarked(data.pid, socket.uid),
+			postSharing: social.getActivePostSharing(),
+			history: posts.diffs.exists(data.pid),
+			canViewInfo: privileges.global.can('view:users:info', socket.uid),
+		});
+
+		const postData = results.posts;
+		postData.absolute_url = `${nconf.get('url')}/post/${data.pid}`;
+		postData.bookmarked = results.bookmarked;
+		postData.selfPost = socket.uid && socket.uid === postData.uid;
+		postData.display_edit_tools = results.canEdit.flag;
+		postData.display_delete_tools = results.canDelete.flag;
+		postData.display_purge_tools = results.canPurge;
+		postData.display_flag_tools = socket.uid && results.canFlag.flag;
+		postData.display_moderator_tools = postData.display_edit_tools || postData.display_delete_tools;
+		postData.display_move_tools = results.isAdmin || results.isModerator;
+		postData.display_change_owner_tools = results.isAdmin || results.isModerator;
+		postData.display_ip_ban = (results.isAdmin || results.isGlobalMod) && !postData.selfPost;
+		postData.display_history = results.history;
+		postData.flags = {
+			flagId: parseInt(results.posts.flagId, 10) || null,
+			can: results.canFlag.flag,
+			exists: !!results.posts.flagId,
+			flagged: results.flagged,
+			state: await db.getObjectField(`flag:${postData.flagId}`, 'state'),
+		};
+
+		if (!results.isAdmin && !results.canViewInfo) {
+			postData.ip = undefined;
+		}
+		const { tools } = await plugins.hooks.fire('filter:post.tools', {
+			pid: data.pid,
+			post: postData,
+			uid: socket.uid,
+			tools: [],
+		});
+		postData.tools = tools;
+
+		return results;
+	};
+```
+
+### src/privileges/posts.js — privsPosts.canEdit
+```
+privsPosts.canEdit = async function (pid, uid) {
+	const results = await utils.promiseParallel({
+		isAdmin: user.isAdministrator(uid),
+		isMod: posts.isModerator([pid], uid),
+		owner: posts.isOwner(pid, uid),
+		edit: privsPosts.can('posts:edit', pid, uid),
+		postData: posts.getPostFields(pid, ['tid', 'timestamp', 'deleted', 'deleterUid']),
+		userData: user.getUserFields(uid, ['reputation']),
+	});
+
+	results.isMod = results.isMod[0];
+	if (results.isAdmin) {
+		return { flag: true };
+	}
+
+	if (
+		!results.isMod &&
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### src/api/posts.js — postsAPI.edit
+```
+	if (editResult.topic.renamed) {
+		await events.log({
+			type: 'topic-rename',
+			uid: caller.uid,
+			ip: caller.ip,
+			tid: editResult.topic.tid,
+			oldTitle: validator.escape(String(editResult.topic.oldTitle)),
+			newTitle: validator.escape(String(editResult.topic.title)),
+		});
+	}
+	const postObj = await posts.getPostSummaryByPids([editResult.post.pid], caller.uid, {});
+	const returnData = { ...postObj[0], ...editResult.post };
+	returnData.topic = { ...postObj[0].topic, ...editResult.post.topic };
+
+	if (!editResult.post.deleted) {
+		websockets.in(`topic_${editResult.topic.tid}`).emit('event:post_edited', editResult);
+		return returnData;
+	}
+
+	const memberData = await groups.getMembersOfGroups([
+		'administrators',
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### src/groups/posts.js — Groups.getLatestMemberPosts
+```
+Groups.getLatestMemberPosts = async function (groupName, max, uid) {
+		const [allPids, groupData] = await Promise.all([
+			db.getSortedSetRevRangeByScore(`group:${groupName}:member:pids`, 0, max, Date.now(), '-inf'),
+			Groups.getGroupFields(groupName, ['memberPostCids']),
+		]);
+		const cids = groupData.memberPostCidsArray;
+		const pids = await privileges.posts.filter('topics:read', allPids, uid);
+		const postData = await posts.getPostSummaryByPids(pids, uid, { stripTags: false });
+		return postData.filter(p => p && p.topic && (!cids.length || cids.includes(p.topic.cid)));
+	};
+```
+
+### src/posts/data.js — Posts.getPostFields
+```
+Posts.getPostFields = async function (pid, fields) {
+		const posts = await Posts.getPostsFields([pid], fields);
+		return posts ? posts[0] : null;
+	};
+```
+
+### src/posts/index.js — Posts.getPostSummariesFromSet
+```
+Posts.getPostSummariesFromSet = async function (set, uid, start, stop) {
+	let pids = await db.getSortedSetRevRange(set, start, stop);
+	pids = await privileges.posts.filter('topics:read', pids, uid);
+	const posts = await Posts.getPostSummaryByPids(pids, uid, { stripTags: false });
+	return { posts: posts, nextStart: stop + 1 };
+};
+```
+
+### src/controllers/accounts/profile.js — getPosts
+```
+		if (!pids.length || pids.length < count) {
+			hasMorePosts = false;
+		}
+		if (pids.length) {
+			({ pids } = await plugins.hooks.fire('filter:account.profile.getPids', {
+				uid: callerUid,
+				userData,
+				setSuffix,
+				pids,
+			}));
+			const p = await posts.getPostSummaryByPids(pids, callerUid, { stripTags: false });
+			postData.push(...p.filter(
+				p => p && p.topic && (isAdmin || cidToIsMod[p.topic.cid] ||
+					(p.topic.scheduled && cidToCanSchedule[p.topic.cid]) || (!p.deleted && !p.topic.deleted))
+			));
+		}
+		start += count;
+	} while (postData.length < count && hasMorePosts);
+	return postData.slice(0, count);
+}
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### src/api/posts.js — postsAPI.getDiffs
+```
+postsAPI.getDiffs = async (caller, data) => {
+	await diffsPrivilegeCheck(data.pid, caller.uid);
+	const timestamps = await posts.diffs.list(data.pid);
+	const post = await posts.getPostFields(data.pid, ['timestamp', 'uid']);
+
+	const diffs = await posts.diffs.get(data.pid);
+	const uids = diffs.map(diff => diff.uid || null);
+	uids.push(post.uid);
+	let usernames = await user.getUsersFields(uids, ['username']);
+	usernames = usernames.map(userObj => (userObj.uid ? userObj.username : null));
+
+	const cid = await posts.getCidByPid(data.pid);
+	const [isAdmin, isModerator] = await Promise.all([
+		user.isAdministrator(caller.uid),
+		privileges.users.isModerator(caller.uid, cid),
+	]);
+
+	// timestamps returned by posts.diffs.list are strings
+	timestamps.push(String(post.timestamp));
+
+	return {
+		timestamps: timestamps,
+		revisions: timestamps.map((timestamp, idx) => ({
+			timestamp: timestamp,
+			username: usernames[idx],
+		})),
+		// Only admins, global mods and moderator of that cid can delete a diff
+		deletable: isAdmin || isModerator,
+		// These and post owners can restore to a different post version
+		editable: isAdmin || isModerator || parseInt(caller.uid, 10) === parseInt(post.uid, 10),
+	};
+};
+```
+
+### src/socket.io/helpers.js — SocketHelpers.sendNotificationToPostOwner
+```
+SocketHelpers.sendNotificationToPostOwner = async function (pid, fromuid, command, notification) {
+	if (!pid || !fromuid || !notification) {
+		return;
+	}
+	fromuid = parseInt(fromuid, 10);
+	const postData = await posts.getPostFields(pid, ['tid', 'uid', 'content']);
+	const [canRead, isIgnoring] = await Promise.all([
+		privileges.posts.can('topics:read', pid, postData.uid),
+		topics.isIgnoring([postData.tid], postData.uid),
+	]);
+	if (!canRead || isIgnoring[0] || !postData.uid || fromuid === postData.uid) {
+		return;
+	}
+	const [userData, topicTitle, postObj] = await Promise.all([
+		user.getUserFields(fromuid, ['username']),
+		topics.getTopicField(postData.tid, 'title'),
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### src/categories/recentreplies.js — Categories.getRecentReplies
+```
+Categories.getRecentReplies = async function (cid, uid, start, stop) {
+		// backwards compatibility, treat start as count
+		if (stop === undefined && start > 0) {
+			winston.warn('[Categories.getRecentReplies] 3 params deprecated please use Categories.getRecentReplies(cid, uid, start, stop)');
+			stop = start - 1;
+			start = 0;
+		}
+		let pids = await db.getSortedSetRevRange(`cid:${cid}:pids`, start, stop);
+		pids = await privileges.posts.filter('topics:read', pids, uid);
+		return await posts.getPostSummaryByPids(pids, uid, { stripTags: true });
+	};
+```
+
+### src/controllers/topics.js — topicsController.teaser
+```
+		return next();
+	}
+	const canRead = await privileges.topics.can('topics:read', tid, req.uid);
+	if (!canRead) {
+		return res.status(403).json('[[error:no-privileges]]');
+	}
+	const pid = await topics.getLatestUndeletedPid(tid);
+	if (!pid) {
+		return res.status(404).json('not-found');
+	}
+	const postData = await posts.getPostSummaryByPids([pid], req.uid, { stripTags: false });
+	if (!postData.length) {
+		return res.status(404).json('not-found');
+	}
+	res.json(postData[0]);
+};
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### src/api/topics.js — topicsAPI.reply
+```
+	const payload = { ...data };
+	apiHelpers.setDefaultPostData(caller, payload);
+
+	await meta.blacklist.test(caller.ip);
+	const shouldQueue = await posts.shouldQueue(caller.uid, payload);
+	if (shouldQueue) {
+		return await posts.addToQueue(payload);
+	}
+
+	const postData = await topics.reply(payload); // postData seems to be a subset of postObj, refactor?
+	const postObj = await posts.getPostSummaryByPids([postData.pid], caller.uid, {});
+
+	const result = {
+		posts: [postData],
+		'reputation:disabled': meta.config['reputation:disabled'] === 1,
+		'downvote:disabled': meta.config['downvote:disabled'] === 1,
+	};
+
+	user.updateOnlineUsers(caller.uid);
+	if (caller.uid) {
+		socketHelpers.emitToUids('event:new_post', result, [caller.uid]);
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### src/posts/recent.js — Posts.getRecentPosts
+```
+Posts.getRecentPosts = async function (uid, start, stop, term) {
+		let min = 0;
+		if (terms[term]) {
+			min = Date.now() - terms[term];
+		}
+
+		const count = parseInt(stop, 10) === -1 ? stop : stop - start + 1;
+		let pids = await db.getSortedSetRevRangeByScore('posts:pid', start, count, '+inf', min);
+		pids = await privileges.posts.filter('topics:read', pids, uid);
+		return await Posts.getPostSummaryByPids(pids, uid, { stripTags: true });
+	};
+```
+
+### src/topics/posts.js — Topics.modifyPostsByPrivilege
+```
+Topics.modifyPostsByPrivilege = function (topicData, topicPrivileges) {
+		const loggedIn = parseInt(topicPrivileges.uid, 10) > 0;
+		topicData.posts.forEach((post) => {
+			if (post) {
+				post.topicOwnerPost = parseInt(topicData.uid, 10) === parseInt(post.uid, 10);
+				post.display_edit_tools = topicPrivileges.isAdminOrMod || (post.selfPost && topicPrivileges['posts:edit']);
+				post.display_delete_tools = topicPrivileges.isAdminOrMod || (post.selfPost && topicPrivileges['posts:delete']);
+				post.display_moderator_tools = post.display_edit_tools || post.display_delete_tools;
+				post.display_move_tools = topicPrivileges.isAdminOrMod && post.index !== 0;
+				post.display_post_menu = topicPrivileges.isAdminOrMod ||
+					(post.selfPost && !topicData.locked && !post.deleted) ||
+					(post.selfPost && post.deleted && parseInt(post.deleterUid, 10) === parseInt(topicPrivileges.uid, 10)) ||
+					((loggedIn || topicData.postSharing.length) && !post.deleted);
+				post.ip = topicPrivileges.isAdminOrMod ? post.ip : undefined;
+
+				posts.modifyPostByPrivilege(post, topicPrivileges);
+			}
+		});
+	};
+```
+
+### src/posts/index.js — Posts.modifyPostByPrivilege
+```
+Posts.modifyPostByPrivilege = function (post, privileges) {
+	if (post && post.deleted && !(post.selfPost || privileges['posts:view_deleted'])) {
+		post.content = '[[topic:post_is_deleted]]';
+		if (post.user) {
+			post.user.signature = '';
+		}
+	}
+};
+```
+
+### src/privileges/posts.js — privsPosts.can
+```
+privsPosts.can = async function (privilege, pid, uid) {
+	const cid = await posts.getCidByPid(pid);
+	return await privsCategories.can(privilege, cid, uid);
+};
+```
+
+### src/controllers/topics.js — topicsController.get
+```
+topicsController.get = async function getTopic(req, res, next) {
+	const tid = req.params.topic_id;
+
+	if (
+		(req.params.post_index && !utils.isNumber(req.params.post_index) && req.params.post_index !== 'unread') ||
+		!utils.isNumber(tid)
+	) {
+		return next();
+	}
+	let postIndex = parseInt(req.params.post_index, 10) || 1;
+	const [
+		userPrivileges,
+		settings,
+		topicData,
+		rssToken,
+	] = await Promise.all([
+		privileges.topics.get(tid, req.uid),
+		user.getSettings(req.uid),
+		topics.getTopicData(tid),
+		user.auth.getFeedToken(req.uid),
+	]);
+
+	let currentPage = parseInt(req.query.page, 10) || 1;
+	const pageCount = Math.max(1, Math.ceil((topicData && topicData.postcount) / settings.postsPerPage));
+	const invalidPagination = (settings.usePagination && (currentPage < 1 || currentPage > pageCount));
+	if (
+		!topicData ||
+		userPrivileges.disabled ||
+		invalidPagination ||
+		(topicData.scheduled && !userPrivileges.view_scheduled)
+	) {
+		return next();
+	}
+
+	if (!userPrivileges['topics:read'] || (!topicData.scheduled && topicData.deleted && !userPrivileges.view_deleted)) {
+		return helpers.notAllowed(req, res);
+	}
+
+	if (req.params.post_index === 'unread') {
+		postIndex = await topics.getUserBookmark(tid, req.uid);
+	}
+
+	if (!res.locals.isAPI && (!req.params.slug || topicData.slug !== `${tid}/${req.params.slug}`) && (topicData.slug && topicData.slug !== `${tid}/`)) {
+		return helpers.redirect(res, `/topic/${topicData.slug}${postIndex ? `/${postIndex}` : ''}${generateQueryString(req.query)}`, true);
+	}
+
+	if (utils.isNumber(postIndex) && topicData.postcount > 0 && (postIndex < 1 || postIndex > topicData.postcount)) {
+		return helpers.redirect(res, `/topic/${tid}/${req.params.slug}${postIndex > topicData.postcount ? `/${topicData.postcount}` : ''}${generateQueryString(req.query)}`);
+	}
+	postIndex = Math.max(1, postIndex);
+	const sort = req.query.sort || settings.topicPostSort;
+	const set = sort === 'most_votes' ? `tid:${tid}:posts:votes` : `tid:${tid}:posts`;
+	const reverse = sort === 'newest_to_oldest' || sort === 'most_votes';
+	if (settings.usePagination && !req.query.page) {
+		currentPage = calculatePageFromIndex(postIndex, settings);
+	}
+	const { start, stop } = calculateStartStop(currentPage, postIndex, settings);
+
+	await topics.getTopicWithPosts(topicData, set, req.uid, start, stop, reverse);
+
+	topics.modifyPostsByPrivilege(topicData, userPrivileges);
+	topicData.tagWhitelist = categories.filterTagWhitelist(topicData.tagWhitelist, userPrivileges.isAdminOrMod);
+
+	topicData.privileges = userPrivileges;
+	topicData.topicStaleDays = meta.config.topicStaleDays;
+	topicData['reputation:disabled'] = meta.config['reputation:disabled'];
+	topicData['downvote:disabled'] = meta.config['downvote:disabled'];
+	topicData['feeds:disableRSS'] = meta.config['feeds:disableRSS'] || 0;
+	topicData['signatures:hideDuplicates'] = meta.config['signatures:hideDuplicates'];
+	topicData.bookmarkThreshold = meta.config.bookmarkThreshold;
+	topicData.necroThreshold = meta.config.necroThreshold;
+	topicData.postEditDuration = meta.config.postEditDuration;
+	topicData.postDeleteDuration = meta.config.postDeleteDuration;
+	topicData.scrollToMyPost = settings.scrollToMyPost;
+	topicData.updateUrlWithPostIndex = settings.updateUrlWithPostIndex;
+	topicData.allowMultipleBadges = meta.config.allowMultipleBadges === 1;
+	topicData.privateUploads = meta.config.privateUploads === 1;
+	topicData.showPostPreviewsOnHover = meta.config.showPostPreviewsOnHover === 1;
+	topicData.rssFeedUrl = `${relative_path}/topic/${topicData.tid}.rss`;
+	if (req.loggedIn) {
+		topicData.rssFeedUrl += `?uid=${req.uid}&token=${rssToken}`;
+	}
+
+	topicData.postIndex = postIndex;
+
+	await Promise.all([
+		buildBreadcrumbs(topicData),
+		addOldCategory(topicData, userPrivileges),
+		addTags(topicData, req, res),
+		incrementViewCount(req, tid),
+		markAsRead(req, tid),
+		analytics.increment([`pageviews:byCid:${topicData.category.cid}`]),
+	]);
+
+	topicData.pagination = pagination.create(currentPage, pageCount, req.query);
+	topicData.pagination.rel.forEach((rel) => {
+		rel.href = `${url}/topic/${topicData.slug}${rel.href}`;
+		res.locals.linkTags.push(rel);
+	});
+
+	res.render('topic', topicData);
+};
+```
+
+### src/socket.io/posts.js — SocketPosts.getReplies
+```
+SocketPosts.getReplies = async function (socket, pid) {
+	if (!utils.isNumber(pid)) {
+		throw new Error('[[error:invalid-data]]');
+	}
+	const { topicPostSort } = await user.getSettings(socket.uid);
+	const pids = await posts.getPidsFromSet(`pid:${pid}:replies`, 0, -1, topicPostSort === 'newest_to_oldest');
+
+	let [postData, postPrivileges] = await Promise.all([
+		posts.getPostsByPids(pids, socket.uid),
+		privileges.posts.get(pids, socket.uid),
+	]);
+	postData = await topics.addPostData(postData, socket.uid);
+	postData.forEach((postData, index) => posts.modifyPostByPrivilege(postData, postPrivileges[index]));
+	postData = postData.filter((postData, index) => postData && postPrivileges[index].read);
+	postData = await user.blocks.filter(socket.uid, postData);
+	return postData;
+};
+```
+
+### src/posts/category.js — Posts.getCidByPid
+```
+Posts.getCidByPid = async function (pid) {
+		const tid = await Posts.getPostField(pid, 'tid');
+		return await topics.getTopicField(tid, 'cid');
+	};
+```
+
+### src/posts/data.js — Posts.getPostData
+```
+Posts.getPostData = async function (pid) {
+		const posts = await Posts.getPostsFields([pid], []);
+		return posts && posts.length ? posts[0] : null;
+	};
+```
+
+### src/controllers/write/posts.js — <module>
+```
+'use strict';
+// … lines 2-98 elided by DevLoops (extracted as separate symbols: posts [variable] @3, api [variable] @4, helpers [variable] @5, Posts [variable] @7, Posts.get [function] @9, Posts.edit [function] @13, Posts.purge [function] @23, Posts.restore [function] @28, +11 more) …
+```
+
+### src/api/posts.js — <module>
+```
+'use strict';
+// … lines 2-349 elided by DevLoops (extracted as separate symbols: validator [variable] @3, _ [variable] @4, utils [variable] @6, user [variable] @7, posts [variable] @8, topics [variable] @9, groups [variable] @10, meta [variable] @11, +25 more) …
+```
+
+### src/posts/summary.js — <module>
+```
+
+'use strict';
+// … lines 3-12 elided by DevLoops (extracted as separate symbols: validator [variable] @4, _ [variable] @5, topics [variable] @7, user [variable] @8, plugins [variable] @9, categories [variable] @10, utils [variable] @11) …
+module.exports = function (Posts) {
+// … lines 14-104 elided by DevLoops (extracted as separate symbols: Posts.getPostSummaryByPids [function] @14, parsePosts [function] @64, getTopicAndCategories [function] @78, toObject [function] @91, stripTags [function] @99) …
+};
+```
+
+### src/privileges/posts.js — <module>
+```
+
+'use strict';
+// … lines 3-234 elided by DevLoops (extracted as separate symbols: _ [variable] @4, meta [variable] @6, posts [variable] @7, topics [variable] @8, user [variable] @9, helpers [variable] @10, plugins [variable] @11, utils [variable] @12, +12 more) …
+```
+
+### src/privileges/users.js — <module>
+```
+
+'use strict';
+// … lines 3-154 elided by DevLoops (extracted as separate symbols: _ [variable] @4, user [variable] @6, meta [variable] @7, groups [variable] @8, plugins [variable] @9, helpers [variable] @10, privsUsers [variable] @12, privsUsers.isAdministrator [function] @14, +15 more) …
+```
+
+### src/posts/data.js — <module>
+```
+'use strict';
+// … lines 2-12 elided by DevLoops (extracted as separate symbols: db [variable] @3, plugins [variable] @4, utils [variable] @5, intFields [variable] @7) …
+module.exports = function (Posts) {
+// … lines 14-55 elided by DevLoops (extracted as separate symbols: Posts.getPostsFields [function] @14, Posts.getPostData [function] @29, Posts.getPostsData [function] @34, Posts.getPostField [function] @38, Posts.getPostFields [function] @43, Posts.setPostField [function] @48, Posts.setPostFields [function] @52) …
+};
+// … lines 57-71 elided by DevLoops (extracted as separate symbols: modifyPost [function] @58) …
+```
+
+### src/privileges/topics.js — <module>
+```
+
+'use strict';
+// … lines 3-192 elided by DevLoops (extracted as separate symbols: _ [variable] @4, meta [variable] @6, topics [variable] @7, user [variable] @8, helpers [variable] @9, categories [variable] @10, plugins [variable] @11, privsCategories [variable] @12, +11 more) …
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- src/controllers/accounts/posts.js `<module>`
+- src/groups/posts.js `<module>`
+- test/posts.js `<module>`
+- src/controllers/posts.js `<module>`
+- src/socket.io/posts.js `<module>`
+- src/topics/posts.js `<module>`
+- src/routes/write/posts.js `<module>`
+- src/socket.io/posts.js `SocketPosts`
+- src/api/posts.js `posts`
+- src/posts/summary.js `parsePosts`
+- src/controllers/write/posts.js `Posts`
+- src/api/posts.js `postsAPI.loadDiff`
+- src/posts/recent.js `<module>`
+- src/controllers/topics.js `<module>`
+- src/api/topics.js `<module>`
+- src/controllers/write/topics.js `<module>`
+- src/routes/write/topics.js `<module>`
+- src/categories/topics.js `<module>`
+- src/posts/topics.js `<module>`
+- src/socket.io/helpers.js `SocketHelpers.upvote`
+- src/api/posts.js `topics`
+- src/posts/index.js `<module>`
+- src/posts/data.js `Posts.getPostField`
+- src/api/posts.js `postsAPI.restoreDiff`
+- src/posts/delete.js `deleteOrRestore`
+- src/socket.io/posts/tools.js `<module>`
+- src/topics/fork.js `Topics.createTopicFromPosts`
+- src/controllers/accounts/posts.js `templateToData`
+- src/posts/tools.js `<module>`
+- src/privileges/posts.js `privsPosts.canPurge`
+- src/posts/diffs.js `module.exports`
+- src/posts/category.js `<module>`
+- src/socket.io/topics/infinitescroll.js `SocketTopics.loadMore`
+- src/posts/tools.js `togglePostDelete`
+- src/posts/parse.js `Posts.parsePost`
+- src/categories/recentreplies.js `<module>`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/src/api/posts.js b/src/api/posts.js
+index d1cb66c..2627ab9 100644
+--- a/src/api/posts.js
++++ b/src/api/posts.js
+@@ -17,6 +17,44 @@ const socketHelpers = require('../socket.io/helpers');
+ 
+ const postsAPI = module.exports;
+ 
++postsAPI.getSummary = async (caller, { pid }) => {
++	const tid = await posts.getPostField(pid, 'tid');
++	if (!tid) {
++		return null;
++	}
++	const topicPrivileges = await privileges.topics.get(tid, caller.uid);
++	if (!topicPrivileges['topics:read']) {
++		return null;
++	}
++
++	const postsData = await posts.getPostSummaryByPids([pid], caller.uid, { stripTags: false });
++	if (!postsData || !postsData.length || !postsData[0]) {
++		return null;
++	}
++	posts.modifyPostByPrivilege(postsData[0], topicPrivileges);
++	return postsData[0];
++};
++
++postsAPI.getRaw = async (caller, { pid }) => {
++	const userPrivileges = await privileges.posts.get([pid], caller.uid);
++	const userPrivilege = userPrivileges && userPrivileges[0];
++	if (!userPrivilege || !userPrivilege['topics:read']) {
++		return null;
++	}
++
++	const postData = await posts.getPostFields(pid, ['content', 'deleted']);
++	if (!postData) {
++		return null;
++	}
++	if (postData.deleted && !userPrivilege.isAdminOrMod) {
++		return null;
++	}
++	postData.pid = pid;
++	const pluginsLib = require('../plugins');
++	const result = await pluginsLib.hooks.fire('filter:post.getRawPost', { uid: caller.uid, postData: postData });
++	return result.postData.content;
++};
++
+ postsAPI.get = async function (caller, data) {
+ 	const [userPrivileges, post, voted] = await Promise.all([
+ 		privileges.posts.get([data.pid], caller.uid),
+diff --git a/src/controllers/write/posts.js b/src/controllers/write/posts.js
+index f250fb2..a3b7949 100644
+--- a/src/controllers/write/posts.js
++++ b/src/controllers/write/posts.js
+@@ -6,6 +6,24 @@ const helpers = require('../helpers');
+ 
+ const Posts = module.exports;
+ 
++Posts.getSummary = async (req, res) => {
++	const post = await api.posts.getSummary(req, { pid: req.params.pid });
++	if (!post) {
++		return helpers.formatApiResponse(404, res, new Error('[[error:no-post]]'));
++	}
++
++	helpers.formatApiResponse(200, res, post);
++};
++
++Posts.getRaw = async (req, res) => {
++	const content = await api.posts.getRaw(req, { pid: req.params.pid });
++	if (content === null) {
++		return helpers.formatApiResponse(404, res, new Error('[[error:no-post]]'));
++	}
++
++	helpers.formatApiResponse(200, res, { content });
++};
++
+ Posts.get = async (req, res) => {
+ 	helpers.formatApiResponse(200, res, await api.posts.get(req, { pid: req.params.pid }));
+ };
+
+
+## What a check of these changes found
+
+Every file you changed still parses. The tests that were already in the repository and touch those files still pass.
+
+The test you wrote for this task (test/api-posts-raw-summary.js) was run on the code as it is now: all 10 of its checks pass.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

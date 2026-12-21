@@ -1,0 +1,370 @@
+diff --git a/openlibrary/plugins/openlibrary/lists.py b/openlibrary/plugins/openlibrary/lists.py
+index 29a39cb..11d97da 100644
+--- a/openlibrary/plugins/openlibrary/lists.py
++++ b/openlibrary/plugins/openlibrary/lists.py
+@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
+ import json
+ import random
+ from typing import TypedDict
++from urllib.parse import parse_qsl
+ import web
+ 
+ from infogami.utils import delegate
+@@ -42,38 +43,93 @@ class ListRecord:
+             else:
+                 return {'key': seed if seed.startswith('/') else olid_to_key(seed)}
+         else:
+-            if seed['key'].startswith('/subjects/'):
+-                return seed['key'].split('/', 2)[-1]
++            seed_key = seed.get('key') or ''
++            if isinstance(seed_key, str) and seed_key.startswith('/subjects/'):
++                return seed_key.split('/', 2)[-1]
+             else:
+                 return seed
+ 
++    @staticmethod
++    def _drop_conflicting_parents(d: dict, separator: str = '--') -> dict:
++        """Remove simple keys that are ancestors of nested/indexed keys.
++
++        e.g. if both `seeds` and `seeds--0--key` exist, `seeds` is dropped.
++        """
++        ancestors = set()
++        for k in d:
++            if not isinstance(k, str):
++                continue
++            parts = k.split(separator)
++            for n in range(1, len(parts)):
++                ancestors.add(separator.join(parts[:n]))
++        return {k: v for k, v in d.items() if k not in ancestors}
++
+     @staticmethod
+     def from_input():
+-        i = utils.unflatten(
+-            web.input(
+-                key=None,
+-                name='',
+-                description='',
+-                seeds=[],
+-            )
+-        )
++        DEFAULTS = {
++            'key': None,
++            'name': '',
++            'description': '',
++            'seeds': [],
++        }
++
++        data = web.data()
++        if data:
++            # Body data takes precedence; the query string is not merged.
++            if isinstance(data, bytes):
++                text = data.decode('utf-8', errors='replace')
++            else:
++                text = str(data)
++            raw: dict = {}
++            for k, v in parse_qsl(text, keep_blank_values=True):
++                raw[k] = v
++        else:
++            raw = dict(web.input(**DEFAULTS))
++
++        raw = ListRecord._drop_conflicting_parents(raw)
++        i = utils.unflatten(web.storage(raw))
++        if not isinstance(i, dict):
++            i = web.storage()
++        elif not isinstance(i, web.storage):
++            i = web.storage(i)
++
++        # Defaults only fill keys that are absent after unflattening
++        for k, v in DEFAULTS.items():
++            if k not in i:
++                i[k] = list(v) if isinstance(v, list) else v
++
++        seeds = i.get('seeds')
++        if seeds is None:
++            seeds = []
++        elif isinstance(seeds, (str, dict)):
++            seeds = [seeds]
++        elif not isinstance(seeds, list):
++            seeds = list(seeds) if isinstance(seeds, tuple) else []
++
++        normalized_seeds: list = []
++        for seed_list in seeds:
++            if isinstance(seed_list, str):
++                candidates = [s.strip() for s in seed_list.split(',')]
++            else:
++                candidates = [seed_list]
++            for seed in candidates:
++                if not seed:
++                    continue
++                if not isinstance(seed, (str, dict)):
++                    continue
++                try:
++                    normalized = ListRecord.normalize_input_seed(seed)
++                except (KeyError, IndexError, ValueError, AttributeError, TypeError):
++                    continue
++                if not normalized:
++                    continue
++                if isinstance(normalized, str) or normalized.get('key'):
++                    normalized_seeds.append(normalized)
+ 
+-        normalized_seeds = [
+-            ListRecord.normalize_input_seed(seed)
+-            for seed_list in i.seeds
+-            for seed in (
+-                seed_list.split(',') if isinstance(seed_list, str) else [seed_list]
+-            )
+-        ]
+-        normalized_seeds = [
+-            seed
+-            for seed in normalized_seeds
+-            if seed and (isinstance(seed, str) or seed.get('key'))
+-        ]
+         return ListRecord(
+-            key=i.key,
+-            name=i.name,
+-            description=i.description,
++            key=i.get('key'),
++            name=i.get('name') or '',
++            description=i.get('description') or '',
+             seeds=normalized_seeds,
+         )
+ 
+diff --git a/openlibrary/plugins/upstream/utils.py b/openlibrary/plugins/upstream/utils.py
+index 38dc26d..d8afbb2 100644
+--- a/openlibrary/plugins/upstream/utils.py
++++ b/openlibrary/plugins/upstream/utils.py
+@@ -284,13 +284,16 @@ def unflatten(d: Storage, separator: str = "--") -> Storage:
+             return False
+ 
+     def setvalue(data, k, v):
+-        if '--' in k:
++        if separator in k:
+             k, k2 = k.split(separator, 1)
+-            setvalue(data.setdefault(k, {}), k2, v)
++            if not isinstance(data.get(k), dict):
++                # A nested key must live inside a dict; replace any
++                # conflicting non-dict value rather than crashing.
++                data[k] = {}
++            setvalue(data[k], k2, v)
+         else:
+-            # Don't overwrite if the key already exists
+-            if k not in data:
+-                data[k] = v
++            # Simple keys overwrite any existing value
++            data[k] = v
+ 
+     def makelist(d):
+         """Convert d into a list if all the keys of d are integers."""
+diff --git a/openlibrary/plugins/openlibrary/tests/test_list_record_from_input.py b/openlibrary/plugins/openlibrary/tests/test_list_record_from_input.py
+new file mode 100644
+index 0000000..6dbf38c
+--- /dev/null
++++ b/openlibrary/plugins/openlibrary/tests/test_list_record_from_input.py
+@@ -0,0 +1,207 @@
++from types import SimpleNamespace
++
++import pytest
++import web
++
++from openlibrary.plugins.openlibrary.lists import ListRecord
++from openlibrary.plugins.upstream import utils
++
++
++DEFAULT_INPUT_KWARGS = {
++    'key': None,
++    'name': '',
++    'description': '',
++    'seeds': [],
++}
++
++
++class StrictCtx:
++    """Stand-in for web.ctx that fails on any request-context access."""
++
++    def __getattr__(self, name):
++        raise AssertionError(f"web.ctx.{name} must not be accessed")
++
++    def __getitem__(self, name):
++        raise AssertionError(f"web.ctx[{name!r}] must not be accessed")
++
++    def __contains__(self, name):
++        raise AssertionError(f"'{name}' in web.ctx must not be checked")
++
++
++@pytest.fixture
++def fake_web(monkeypatch):
++    state = SimpleNamespace(
++        body=b'',
++        input_values={},
++        input_calls=[],
++        data_calls=0,
++    )
++
++    def fake_data():
++        state.data_calls += 1
++        return state.body
++
++    def fake_input(*args, **kwargs):
++        state.input_calls.append((args, kwargs))
++        result = web.storage(kwargs)
++        result.update(state.input_values)
++        return result
++
++    monkeypatch.setattr(web, 'data', fake_data)
++    monkeypatch.setattr(web, 'input', fake_input)
++    monkeypatch.setattr(web, 'ctx', StrictCtx())
++    return state
++
++
++class TestFromInputWithoutBody:
++    def test_uses_web_input_with_standard_defaults(self, fake_web):
++        fake_web.body = b''
++        fake_web.input_values = {'name': 'foo', 'description': 'bar'}
++
++        result = ListRecord.from_input()
++
++        assert fake_web.data_calls >= 1
++        assert len(fake_web.input_calls) == 1
++        args, kwargs = fake_web.input_calls[0]
++        assert args == ()
++        assert kwargs == DEFAULT_INPUT_KWARGS
++        assert result == ListRecord(
++            key=None, name='foo', description='bar', seeds=[]
++        )
++
++    @pytest.mark.parametrize(
++        'seeds,expected',
++        [
++            ([], []),
++            (['OL1M'], [{'key': '/books/OL1M'}]),
++            (
++                ['OL1M', 'OL2W'],
++                [{'key': '/books/OL1M'}, {'key': '/works/OL2W'}],
++            ),
++            (
++                ['OL1M,OL2W'],
++                [{'key': '/books/OL1M'}, {'key': '/works/OL2W'}],
++            ),
++            (
++                ['OL1M', 'OL2M,OL3A'],
++                [
++                    {'key': '/books/OL1M'},
++                    {'key': '/books/OL2M'},
++                    {'key': '/authors/OL3A'},
++                ],
++            ),
++            (['/books/OL1M'], [{'key': '/books/OL1M'}]),
++            (['/subjects/history'], ['/subjects/history']),
++        ],
++    )
++    def test_query_seeds(self, fake_web, seeds, expected):
++        fake_web.body = b''
++        fake_web.input_values = {'name': 'foo', 'seeds': seeds}
++
++        result = ListRecord.from_input()
++
++        assert result == ListRecord(
++            key=None, name='foo', description='', seeds=expected
++        )
++
++
++class TestFromInputWithBody:
++    def test_body_with_nested_seeds_ignores_query(self, fake_web):
++        fake_web.body = (
++            b'key=%2Flists%2FOL1L&name=My+List&description=some+desc'
++            b'&seeds--0--key=%2Fbooks%2FOL1M&seeds--1--key=%2Fworks%2FOL2W'
++        )
++        # Conflicting values that would be present in the query string
++        fake_web.input_values = {
++            'key': '/lists/OL999L',
++            'name': 'query name',
++            'description': 'query desc',
++            'seeds': ['OL9M'],
++        }
++
++        result = ListRecord.from_input()
++
++        assert fake_web.data_calls >= 1
++        assert fake_web.input_calls == []
++        assert result == ListRecord(
++            key='/lists/OL1L',
++            name='My List',
++            description='some desc',
++            seeds=[{'key': '/books/OL1M'}, {'key': '/works/OL2W'}],
++        )
++
++    def test_body_with_only_nested_seeds_does_not_crash(self, fake_web):
++        fake_web.body = b'name=foo&seeds--0--key=%2Fbooks%2FOL1M'
++
++        result = ListRecord.from_input()
++
++        assert fake_web.input_calls == []
++        assert result == ListRecord(
++            key=None,
++            name='foo',
++            description='',
++            seeds=[{'key': '/books/OL1M'}],
++        )
++
++    def test_body_defaults_fill_missing_keys(self, fake_web):
++        fake_web.body = b'name=foo'
++
++        result = ListRecord.from_input()
++
++        assert fake_web.input_calls == []
++        assert result == ListRecord(key=None, name='foo', description='', seeds=[])
++
++    def test_body_comma_separated_seeds(self, fake_web):
++        fake_web.body = b'name=foo&seeds=OL1M%2COL2W%2C%2Fsubjects%2Fhistory'
++
++        result = ListRecord.from_input()
++
++        assert fake_web.input_calls == []
++        assert result == ListRecord(
++            key=None,
++            name='foo',
++            description='',
++            seeds=[
++                {'key': '/books/OL1M'},
++                {'key': '/works/OL2W'},
++                '/subjects/history',
++            ],
++        )
++
++    def test_body_empty_comma_items_ignored(self, fake_web):
++        fake_web.body = b'name=foo&seeds=OL1M%2C%2COL2M'
++
++        result = ListRecord.from_input()
++
++        assert result.seeds == [{'key': '/books/OL1M'}, {'key': '/books/OL2M'}]
++
++    def test_body_empty_nested_seed_ignored(self, fake_web):
++        fake_web.body = b'name=foo&seeds--0--key=&seeds--1--key=%2Fbooks%2FOL1M'
++
++        result = ListRecord.from_input()
++
++        assert result.seeds == [{'key': '/books/OL1M'}]
++
++    def test_body_form_decoding(self, fake_web):
++        fake_web.body = b'name=a%2Bb+c&description=%C3%A9t%C3%A9'
++
++        result = ListRecord.from_input()
++
++        assert result.name == 'a+b c'
++        assert isinstance(result.name, str)
++        assert result.description == '\u00e9t\u00e9'
++        assert isinstance(result.description, str)
++
++
++class TestUnflatten:
++    def test_docstring_example(self):
++        d = web.storage({"a": 1, "b--x": 2, "b--y": 3, "c--0": 4, "c--1": 5})
++        assert utils.unflatten(d) == {'a': 1, 'b': {'x': 2, 'y': 3}, 'c': [4, 5]}
++
++    def test_nested_list_of_dicts(self):
++        d = web.storage({"a--0--x": 1, "a--0--y": 2, "a--1--x": 3, "a--1--y": 4})
++        assert utils.unflatten(d) == {'a': [{'x': 1, 'y': 2}, {'x': 3, 'y': 4}]}
++
++    def test_simple_key_overwrites_existing_value(self):
++        d = web.storage({"a--b": 1, "a": 2})
++        assert utils.unflatten(d) == {'a': 2}

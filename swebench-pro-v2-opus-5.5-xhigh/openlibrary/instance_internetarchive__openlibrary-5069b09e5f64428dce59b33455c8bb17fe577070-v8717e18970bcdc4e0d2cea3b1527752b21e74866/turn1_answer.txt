@@ -1,0 +1,162 @@
+`Booknotes.update_work_id` now leaves existing booknotes untouched when the target `work_id` already exists; `Bookshelves` still deletes the old row as before. I haven't run any tests. Nothing changed in `openlibrary/tests/core/test_db.py`, so the existing collision test still covers `Bookshelves` only. No test covers the `Booknotes` conflict case yet.
+
+- **Opt-out flag:** `CommonExtras` gets a class flag, `ALLOW_DELETE_ON_CONFLICT`. It defaults to on, and `Booknotes` turns it off.
+- **Conflict handling:** when a row can't be moved because of a conflict, it is deleted only if the flag is on. Otherwise it is kept and counted in `failed_deletes`. SQLite's `IntegrityError` and PostgreSQL's `UniqueViolation` are handled the same way.
+- **Return value:** `update_work_id` returns a dict with exactly `rows_changed`, `rows_deleted` and `failed_deletes`. For the `Booknotes` conflict case it gives `{'rows_changed': 0, 'rows_deleted': 0, 'failed_deletes': 1}`.
+
+**Callers:** anything that unpacks the old two-value result (`rows_changed, rows_deleted = ...`) will break. I couldn't see the callers, so check them.
+
+I made two further changes in the per-row update:
+- **Parameterised queries:** the per-row `UPDATE` and `DELETE` now take their values as query parameters instead of pasting them into the SQL text.
+- **Explicit rollback:** a failed per-row update now rolls back its own transaction before carrying on.
+
+FILE: openlibrary/core/db.py
+<<<<<<< SEARCH
+    @classmethod
+    def update_work_id(cls, current_work_id, new_work_id, _test=False):
+        """This method allows all instances of a work_id (such as that of a
+        redirect) to be updated to a new work_id.
+        """
+        oldb = get_db()
+        t = oldb.transaction()
+        rows_changed = 0
+        rows_deleted = 0
+
+        try:
+            rows_changed = oldb.update(
+                cls.TABLENAME,
+                where="work_id=$work_id",
+                work_id=new_work_id,
+                vars={"work_id": current_work_id})
+        except (UniqueViolation, IntegrityError):
+            rows_changed, rows_deleted = cls.update_work_ids_individually(
+                current_work_id,
+                new_work_id,
+                _test=_test
+            )
+        t.rollback() if _test else t.commit()
+        return rows_changed, rows_deleted
+
+    @classmethod
+    def update_work_ids_individually(cls, current_work_id, new_work_id, _test=False):
+        oldb = get_db()
+        rows_changed = 0
+        rows_deleted = 0
+        # get records with old work_id
+        # `list` used to solve sqlite cursor test
+        rows = list(oldb.select(
+            cls.TABLENAME,
+            where="work_id=$work_id",
+            vars={"work_id": current_work_id}))
+        for row in rows:
+            where = " AND ".join([
+                f"{k}='{v}'"
+                for k, v in row.items()
+                if k in cls.PRIMARY_KEY
+            ])
+            try:
+                # try to update the row to new_work_id
+                t_update = oldb.transaction()
+                oldb.query(f"UPDATE {cls.TABLENAME} set work_id={new_work_id} where {where}")
+                rows_changed += 1
+                t_update.rollback() if _test else t_update.commit()
+            except (UniqueViolation, IntegrityError):
+                t_delete = oldb.transaction()
+                # otherwise, delete row with current_work_id if failed
+                oldb.query(f"DELETE FROM {cls.TABLENAME} WHERE {where}")
+                rows_deleted += 1
+                t_delete.rollback() if _test else t_delete.commit()
+        return rows_changed, rows_deleted
+=======
+    # Whether rows carrying the old work_id may be deleted when updating
+    # them to the new work_id fails due to a conflict (i.e. the new work_id
+    # already exists for the same primary key).
+    ALLOW_DELETE_ON_CONFLICT = True
+
+    @classmethod
+    def update_work_id(cls, current_work_id, new_work_id, _test=False):
+        """This method allows all instances of a work_id (such as that of a
+        redirect) to be updated to a new work_id.
+        """
+        oldb = get_db()
+        t = oldb.transaction()
+        rows_changed = 0
+        rows_deleted = 0
+        failed_deletes = 0
+
+        try:
+            rows_changed = oldb.update(
+                cls.TABLENAME,
+                where="work_id=$work_id",
+                work_id=new_work_id,
+                vars={"work_id": current_work_id})
+        except (UniqueViolation, IntegrityError):
+            # make sure the failed transaction is not left dangling
+            # (no-op if it has already been rolled back)
+            t.rollback()
+            (
+                rows_changed,
+                rows_deleted,
+                failed_deletes,
+            ) = cls.update_work_ids_individually(
+                current_work_id,
+                new_work_id,
+                _test=_test
+            )
+        t.rollback() if _test else t.commit()
+        return {
+            'rows_changed': rows_changed,
+            'rows_deleted': rows_deleted,
+            'failed_deletes': failed_deletes,
+        }
+
+    @classmethod
+    def update_work_ids_individually(cls, current_work_id, new_work_id, _test=False):
+        oldb = get_db()
+        rows_changed = 0
+        rows_deleted = 0
+        failed_deletes = 0
+        # get records with old work_id
+        # `list` used to solve sqlite cursor test
+        rows = list(oldb.select(
+            cls.TABLENAME,
+            where="work_id=$work_id",
+            vars={"work_id": current_work_id}))
+        for row in rows:
+            keys = [k for k in cls.PRIMARY_KEY if k in row]
+            where = " AND ".join([f"{k}=${k}" for k in keys])
+            where_vars = {k: row[k] for k in keys}
+            t_update = oldb.transaction()
+            try:
+                # try to update the row to new_work_id
+                oldb.update(
+                    cls.TABLENAME,
+                    where=where,
+                    work_id=new_work_id,
+                    vars=where_vars)
+            except (UniqueViolation, IntegrityError):
+                # rollback the failed update (no-op if already rolled back)
+                t_update.rollback()
+                if cls.ALLOW_DELETE_ON_CONFLICT:
+                    # otherwise, delete row with current_work_id if failed
+                    t_delete = oldb.transaction()
+                    oldb.delete(cls.TABLENAME, where=where, vars=where_vars)
+                    rows_deleted += 1
+                    t_delete.rollback() if _test else t_delete.commit()
+                else:
+                    failed_deletes += 1
+                continue
+            rows_changed += 1
+            t_update.rollback() if _test else t_update.commit()
+        return rows_changed, rows_deleted, failed_deletes
+>>>>>>> REPLACE
+
+FILE: openlibrary/core/booknotes.py
+<<<<<<< SEARCH
+    TABLENAME = "booknotes"
+    PRIMARY_KEY = ["username", "work_id", "edition_id"]
+=======
+    TABLENAME = "booknotes"
+    PRIMARY_KEY = ["username", "work_id", "edition_id"]
+    ALLOW_DELETE_ON_CONFLICT = False
+>>>>>>> REPLACE

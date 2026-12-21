@@ -1,0 +1,266 @@
+diff --git a/lib/ansible/executor/process/worker.py b/lib/ansible/executor/process/worker.py
+index f5e7b97..5d45f61 100644
+--- a/lib/ansible/executor/process/worker.py
++++ b/lib/ansible/executor/process/worker.py
+@@ -17,19 +17,35 @@
+ 
+ from __future__ import annotations
+ 
++import io
+ import os
+ import sys
+ import traceback
++import typing as t
+ 
+ from jinja2.exceptions import TemplateNotFound
+ from multiprocessing.queues import Queue
+ 
++from ansible import context
+ from ansible.errors import AnsibleConnectionFailure, AnsibleError
+ from ansible.executor.task_executor import TaskExecutor
++from ansible.module_utils.common.collections import is_sequence
+ from ansible.module_utils.common.text.converters import to_text
++from ansible.plugins.loader import init_plugin_loader
+ from ansible.utils.display import Display
+ from ansible.utils.multiprocessing import context as multiprocessing_context
+ 
++if t.TYPE_CHECKING:
++    import types
++
++    from ansible.executor.task_queue_manager import FinalQueue
++    from ansible.inventory.host import Host
++    from ansible.parsing.dataloader import DataLoader
++    from ansible.playbook.play_context import PlayContext
++    from ansible.playbook.task import Task
++    from ansible.utils.context_objects import CLIArgs
++    from ansible.vars.manager import VariableManager
++
+ __all__ = ['WorkerProcess']
+ 
+ display = Display()
+@@ -53,7 +69,20 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+     for reading later.
+     """
+ 
+-    def __init__(self, final_q, task_vars, host, task, play_context, loader, variable_manager, shared_loader_obj, worker_id):
++    def __init__(
++            self,
++            *,
++            final_q: FinalQueue,
++            task_vars: dict[str, t.Any],
++            host: Host,
++            task: Task,
++            play_context: PlayContext,
++            loader: DataLoader,
++            variable_manager: VariableManager,
++            shared_loader_obj: types.ModuleType,
++            worker_id: int,
++            cliargs: CLIArgs,
++    ) -> None:
+ 
+         super(WorkerProcess, self).__init__()
+         # takes a task queue manager as the sole param:
+@@ -65,6 +94,8 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+         self._loader = loader
+         self._variable_manager = variable_manager
+         self._shared_loader_obj = shared_loader_obj
++        # the parent's CLI args, needed to re-establish context under non-fork start methods
++        self._cliargs = cliargs
+ 
+         # NOTE: this works due to fork, if switching to threads this should change to per thread storage of temp files
+         # clear var to ensure we only delete files for this child
+@@ -73,39 +104,41 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+         self.worker_queue = WorkerQueue(ctx=multiprocessing_context)
+         self.worker_id = worker_id
+ 
+-    def _save_stdin(self):
+-        self._new_stdin = None
+-        try:
+-            if sys.stdin.isatty() and sys.stdin.fileno() is not None:
+-                try:
+-                    self._new_stdin = os.fdopen(os.dup(sys.stdin.fileno()))
+-                except OSError:
+-                    # couldn't dupe stdin, most likely because it's
+-                    # not a valid file descriptor
+-                    pass
+-        except (AttributeError, ValueError):
+-            # couldn't get stdin's fileno
+-            pass
+-
+-        if self._new_stdin is None:
+-            self._new_stdin = open(os.devnull)
+-
+-    def start(self):
++    def _detach(self) -> None:
+         """
+-        multiprocessing.Process replaces the worker's stdin with a new file
+-        but we wish to preserve it if it is connected to a terminal.
+-        Therefore dup a copy prior to calling the real start(),
+-        ensuring the descriptor is preserved somewhere in the new child, and
+-        make sure it is closed in the parent when start() completes.
++        Detach the worker from the inherited stdio file descriptors (including any
++        controlling terminal). Workers must use Display, which proxies over the
++        final queue, instead of interacting directly with stdio.
++        """
++        # start a new session/process group, dropping any controlling terminal
++        os.setsid()
++
++        # replace the stdio fds with the null device
++        # NOTE: the extra devnull fd is non-inheritable (PEP 446) and is intentionally
++        # kept open for the lifetime of the worker.
++        devnull_fd = os.open(os.devnull, os.O_RDWR)
++        os.dup2(devnull_fd, 0)
++        os.dup2(devnull_fd, 1)
++        os.dup2(devnull_fd, 2)
++
++        # capture any python level writes to stdout/stderr
++        sys.stdout = io.StringIO()
++        sys.stderr = io.StringIO()
++
++        # reattach stdin to fd 0 (now the null device) without owning the fd, then
++        # close the python stream so any reads fail fast rather than hanging.
++        # fd 0 itself remains open on the null device so it cannot be reused.
++        sys.stdin = os.fdopen(0, 'r', closefd=False)
++        sys.stdin.close()
++
++    def start(self) -> None:
++        """
++        Start the worker process while holding the display lock, so the child
++        does not inherit the lock in an acquired state.
+         """
+-
+-        self._save_stdin()
+         # FUTURE: this lock can be removed once a more generalized pre-fork thread pause is in place
+         with display._lock:
+-            try:
+-                return super(WorkerProcess, self).start()
+-            finally:
+-                self._new_stdin.close()
++            super(WorkerProcess, self).start()
+ 
+     def _hard_exit(self, e):
+         """
+@@ -136,23 +169,13 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+         to suddenly assume the role and prior state of its parent.
+         """
+         try:
++            # Proxy Display output over the final queue instead of writing to stdio
++            display.set_queue(self._final_q)
++            # Isolate the worker from the inherited stdio/terminal
++            self._detach()
+             return self._run()
+         except BaseException as e:
+             self._hard_exit(e)
+-        finally:
+-            # This is a hack, pure and simple, to work around a potential deadlock
+-            # in ``multiprocessing.Process`` when flushing stdout/stderr during process
+-            # shutdown.
+-            #
+-            # We should no longer have a problem with ``Display``, as it now proxies over
+-            # the queue from a fork. However, to avoid any issues with plugins that may
+-            # be doing their own printing, this has been kept.
+-            #
+-            # This happens at the very end to avoid that deadlock, by simply side
+-            # stepping it. This should not be treated as a long term fix.
+-            #
+-            # TODO: Evaluate migrating away from the ``fork`` multiprocessing start method.
+-            sys.stdout = sys.stderr = open(os.devnull, 'w')
+ 
+     def _run(self):
+         """
+@@ -165,8 +188,17 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+         # pr = cProfile.Profile()
+         # pr.enable()
+ 
+-        # Set the queue on Display so calls to Display.display are proxied over the queue
+-        display.set_queue(self._final_q)
++        if multiprocessing_context.get_start_method() != 'fork':
++            # Under non-fork start methods the child does not inherit the parent's
++            # in-memory state, so restore the CLI args and initialize the plugin loader
++            context.CLIARGS = self._cliargs
++            cli_collections_path = self._cliargs.get('collections_path') if self._cliargs else None
++            if not cli_collections_path:
++                cli_collections_path = []
++            elif not is_sequence(cli_collections_path):
++                # a single (scalar) path
++                cli_collections_path = [cli_collections_path]
++            init_plugin_loader(cli_collections_path)
+ 
+         global current_worker
+         current_worker = self
+@@ -179,7 +211,6 @@ class WorkerProcess(multiprocessing_context.Process):  # type: ignore[name-defin
+                 self._task,
+                 self._task_vars,
+                 self._play_context,
+-                self._new_stdin,
+                 self._loader,
+                 self._shared_loader_obj,
+                 self._final_q,
+diff --git a/lib/ansible/executor/task_executor.py b/lib/ansible/executor/task_executor.py
+index 77fae99..f8e9fa9 100644
+--- a/lib/ansible/executor/task_executor.py
++++ b/lib/ansible/executor/task_executor.py
+@@ -92,12 +92,11 @@ class TaskExecutor:
+     class.
+     """
+ 
+-    def __init__(self, host, task, job_vars, play_context, new_stdin, loader, shared_loader_obj, final_q, variable_manager):
++    def __init__(self, host, task, job_vars, play_context, loader, shared_loader_obj, final_q, variable_manager):
+         self._host = host
+         self._task = task
+         self._job_vars = job_vars
+         self._play_context = play_context
+-        self._new_stdin = new_stdin
+         self._loader = loader
+         self._shared_loader_obj = shared_loader_obj
+         self._connection = None
+@@ -992,7 +991,6 @@ class TaskExecutor:
+         connection, plugin_load_context = self._shared_loader_obj.connection_loader.get_with_context(
+             conn_type,
+             self._play_context,
+-            self._new_stdin,
+             task_uuid=self._task._uuid,
+             ansible_playbook_pid=to_text(os.getppid())
+         )
+diff --git a/lib/ansible/executor/task_queue_manager.py b/lib/ansible/executor/task_queue_manager.py
+index d28f963..0d05e3b 100644
+--- a/lib/ansible/executor/task_queue_manager.py
++++ b/lib/ansible/executor/task_queue_manager.py
+@@ -168,6 +168,15 @@ class TaskQueueManager:
+         # plugins for inter-process locking.
+         self._connection_lockfile = tempfile.TemporaryFile()
+ 
++        # Prevent worker processes from inheriting the controller's stdio fds
++        # (stdin=0, stdout=1, stderr=2); workers communicate via Display/queues only.
++        for stdio_fd in (0, 1, 2):
++            try:
++                os.set_inheritable(stdio_fd, False)
++            except OSError:
++                # the descriptor may be closed/invalid, nothing to do
++                pass
++
+     def _initialize_processes(self, num):
+         self._workers = []
+ 
+diff --git a/lib/ansible/plugins/strategy/__init__.py b/lib/ansible/plugins/strategy/__init__.py
+index 54721ad..eff599c 100644
+--- a/lib/ansible/plugins/strategy/__init__.py
++++ b/lib/ansible/plugins/strategy/__init__.py
+@@ -409,7 +409,16 @@ class StrategyBase:
+ 
+                     # Pass WorkerProcess its strategy worker number so it can send an identifier along with intra-task requests
+                     worker_prc = WorkerProcess(
+-                        self._final_q, task_vars, host, task, play_context, self._loader, self._variable_manager, plugin_loader, self._cur_worker,
++                        final_q=self._final_q,
++                        task_vars=task_vars,
++                        host=host,
++                        task=task,
++                        play_context=play_context,
++                        loader=self._loader,
++                        variable_manager=self._variable_manager,
++                        shared_loader_obj=plugin_loader,
++                        worker_id=self._cur_worker,
++                        cliargs=context.CLIARGS,
+                     )
+                     self._workers[self._cur_worker] = worker_prc
+                     self._tqm.send_callback('v2_runner_on_start', host, task)

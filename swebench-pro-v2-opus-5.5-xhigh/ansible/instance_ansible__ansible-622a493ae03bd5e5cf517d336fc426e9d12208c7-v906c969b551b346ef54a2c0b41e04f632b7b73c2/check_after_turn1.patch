@@ -1,0 +1,521 @@
+diff --git a/lib/ansible/modules/network/icx/icx_ping.py b/lib/ansible/modules/network/icx/icx_ping.py
+new file mode 100644
+index 00000000..313ff747
+--- /dev/null
++++ b/lib/ansible/modules/network/icx/icx_ping.py
+@@ -0,0 +1,312 @@
++#!/usr/bin/python
++# -*- coding: utf-8 -*-
++
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++from __future__ import absolute_import, division, print_function
++__metaclass__ = type
++
++
++ANSIBLE_METADATA = {'metadata_version': '1.1',
++                    'status': ['preview'],
++                    'supported_by': 'community'}
++
++
++DOCUMENTATION = """
++---
++module: icx_ping
++version_added: "2.9"
++author: "Ruckus Wireless (@Commscope)"
++short_description: Tests reachability using ping from Ruckus ICX 7000 series switches
++description:
++  - Tests reachability using ping from switch to a remote destination.
++notes:
++  - Tested against ICX 10.1
++options:
++  count:
++    description:
++      - Number of packets to send. Valid range is 1 to 4294967294.
++        When not set the device default is used.
++    type: int
++  dest:
++    description:
++      - The IP Address or hostname (resolvable by switch) of the remote node.
++    required: true
++    type: str
++  timeout:
++    description:
++      - Specifies the time, in milliseconds for which the device waits for a reply
++        from the pinged device. Valid range is 1 to 4294967294.
++    type: int
++  ttl:
++    description:
++      - Specifies the time to live as a maximum number of hops. Valid range is 1 to 255.
++    type: int
++  size:
++    description:
++      - Specifies the size of the ICMP data portion of the packet, in bytes.
++        This is the payload and does not include the header. Valid range is 0 to 10000.
++    type: int
++  source:
++    description:
++      - IP address or interface to be used as the source of the ping packets.
++    type: str
++  vrf:
++    description:
++      - Specifies the Virtual Routing and Forwarding (VRF) instance of the device to be pinged.
++    type: str
++  state:
++    description:
++      - Determines if the expected result is success or fail.
++    type: str
++    choices: [ absent, present ]
++    default: present
++"""
++
++EXAMPLES = r'''
++- name: Test reachability to 10.10.10.10
++  icx_ping:
++    dest: 10.10.10.10
++
++- name: Test reachability to ipv6 address from source with timeout
++  icx_ping:
++    dest: ipv6 2001:cdba:0000:0000:0000:0000:3257:9652
++    source: 10.1.1.1
++    timeout: 100000
++
++- name: Test reachability to 10.1.1.1 through vrf using 5 packets
++  icx_ping:
++    dest: 10.1.1.1
++    vrf: x.x.x.x
++    count: 5
++
++- name: Test unreachability to 10.30.30.30
++  icx_ping:
++    dest: 10.40.40.40
++    state: absent
++
++- name: Test reachability to ipv4 with ttl and packet size
++  icx_ping:
++    dest: 10.10.10.10
++    ttl: 20
++    size: 500
++'''
++
++RETURN = '''
++commands:
++  description: Show the command sent.
++  returned: always
++  type: list
++  sample: ["ping 10.40.40.40 count 20 source loopback0", "ping 10.40.40.40"]
++packet_loss:
++  description: Percentage of packets lost.
++  returned: always
++  type: str
++  sample: "0%"
++packets_rx:
++  description: Packets successfully received.
++  returned: always
++  type: int
++  sample: 20
++packets_tx:
++  description: Packets successfully transmitted.
++  returned: always
++  type: int
++  sample: 20
++rtt:
++  description: Show RTT stats.
++  returned: always
++  type: dict
++  sample: {"avg": 2, "max": 8, "min": 1}
++'''
++
++import re
++
++from ansible.module_utils.basic import AnsibleModule
++from ansible.module_utils.connection import ConnectionError
++from ansible.module_utils.network.icx.icx import run_commands
++from ansible.module_utils._text import to_text
++
++
++SUCCESS_RE = re.compile(r"Success\s+rate\s+is\s+(?P<pct>\d+)\s+percent\s+\(\s*(?P<rx>\d+)\s*/\s*(?P<tx>\d+)\s*\)")
++RTT_RE = re.compile(r"min/avg/max\s*=\s*(?P<min>[\d.]+)\s*/\s*(?P<avg>[\d.]+)\s*/\s*(?P<max>[\d.]+)")
++SENDING_RE = re.compile(r"^Sending\s+(?P<tx>\d+)")
++
++PARAM_RANGES = (
++    ('timeout', 1, 4294967294),
++    ('count', 1, 4294967294),
++    ('ttl', 1, 255),
++    ('size', 0, 10000),
++)
++
++
++def build_ping(dest, count=None, source=None, timeout=None, ttl=None, size=None, vrf=None):
++    """
++    Function to build the command to send to the terminal for the switch
++    to execute. All args come from the module's unique params.
++    """
++    if vrf is not None:
++        cmd = "ping vrf {0} {1}".format(vrf, dest)
++    else:
++        cmd = "ping {0}".format(dest)
++
++    if count is not None:
++        cmd += " count {0}".format(str(count))
++
++    if timeout is not None:
++        cmd += " timeout {0}".format(str(timeout))
++
++    if ttl is not None:
++        cmd += " ttl {0}".format(str(ttl))
++
++    if size is not None:
++        cmd += " size {0}".format(str(size))
++
++    if source is not None:
++        cmd += " source {0}".format(source)
++
++    return cmd
++
++
++def _to_int(value):
++    try:
++        return int(value)
++    except (TypeError, ValueError):
++        return int(float(value))
++
++
++def parse_ping(ping_stats):
++    """
++    Function used to parse the statistical information from the ping response.
++    Example: "Success rate is 100 percent (5/5), round-trip min/avg/max=40/51/55 ms."
++    When no "Success" line is available, the "Sending" line is used to determine
++    the number of transmitted packets and the ping is considered fully failed.
++    Returns the success percent, received packets, transmitted packets, and RTT dict.
++    """
++    rtt = {'min': 0, 'avg': 0, 'max': 0}
++
++    if ping_stats is None:
++        ping_stats = ''
++
++    success_line = None
++    sending_line = None
++    for line in to_text(ping_stats).splitlines():
++        line = line.strip()
++        if line.startswith('Success'):
++            success_line = line
++        elif line.startswith('Sending') and sending_line is None:
++            sending_line = line
++
++    if success_line is not None:
++        rate = SUCCESS_RE.search(success_line)
++        if rate:
++            pct = _to_int(rate.group('pct'))
++            rx = _to_int(rate.group('rx'))
++            tx = _to_int(rate.group('tx'))
++            rtt_match = RTT_RE.search(success_line)
++            if rtt_match:
++                rtt = dict((k, _to_int(v)) for k, v in rtt_match.groupdict().items())
++            return pct, rx, tx, rtt
++
++    tx = 0
++    if sending_line is not None:
++        sending = SENDING_RE.match(sending_line)
++        if sending:
++            tx = _to_int(sending.group('tx'))
++
++    return 0, 0, tx, rtt
++
++
++def validate_parameters(module, results):
++    """
++    Validate the numeric parameters ranges before any command is executed.
++    """
++    for name, low, high in PARAM_RANGES:
++        value = module.params.get(name)
++        if value is not None and not low <= int(value) <= high:
++            module.fail_json(msg="bad value for %s - valid range (%d-%d)" % (name, low, high), **results)
++
++
++def validate_results(module, loss, results):
++    """
++    This function is used to validate whether the ping results were unexpected per "state" param.
++    """
++    state = module.params["state"]
++    if state == "present" and loss == 100:
++        module.fail_json(msg="Ping failed unexpectedly", **results)
++    elif state == "absent" and loss < 100:
++        module.fail_json(msg="Ping succeeded unexpectedly", **results)
++
++
++def has_ping_stats(output):
++    for line in to_text(output).splitlines():
++        line = line.strip()
++        if line.startswith('Success') or line.startswith('Sending'):
++            return True
++    return False
++
++
++def main():
++    """ main entry point for module execution
++    """
++    argument_spec = dict(
++        count=dict(type="int"),
++        dest=dict(type="str", required=True),
++        timeout=dict(type="int"),
++        ttl=dict(type="int"),
++        size=dict(type="int"),
++        source=dict(type="str"),
++        state=dict(type="str", choices=["absent", "present"], default="present"),
++        vrf=dict(type="str")
++    )
++
++    module = AnsibleModule(argument_spec=argument_spec)
++
++    count = module.params["count"]
++    dest = module.params["dest"]
++    source = module.params["source"]
++    timeout = module.params["timeout"]
++    ttl = module.params["ttl"]
++    size = module.params["size"]
++    vrf = module.params["vrf"]
++
++    results = {}
++    results["commands"] = [build_ping(dest, count, source, timeout, ttl, size, vrf)]
++
++    validate_parameters(module, results)
++
++    responses = None
++    try:
++        responses = run_commands(module, commands=results["commands"])
++    except ConnectionError as exc:
++        module.fail_json(msg=to_text(exc, errors='surrogate_then_replace'), **results)
++
++    output = ''
++    if responses:
++        output = responses[0]
++    if output is None:
++        output = ''
++    output = to_text(output, errors='surrogate_then_replace')
++
++    if not has_ping_stats(output):
++        module.fail_json(msg=output or "Unable to parse ping output", **results)
++
++    success, rx, tx, rtt = parse_ping(output)
++    loss = abs(100 - int(success))
++    results["packet_loss"] = str(loss) + "%"
++    results["packets_rx"] = int(rx)
++    results["packets_tx"] = int(tx)
++
++    for k, v in rtt.items():
++        if rtt[k] is not None:
++            rtt[k] = int(v)
++
++    results["rtt"] = rtt
++
++    validate_results(module, loss, results)
++
++    module.exit_json(changed=False, **results)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/test/units/modules/network/icx/test_icx_ping.py b/test/units/modules/network/icx/test_icx_ping.py
+new file mode 100644
+index 00000000..6efa3391
+--- /dev/null
++++ b/test/units/modules/network/icx/test_icx_ping.py
+@@ -0,0 +1,197 @@
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++from __future__ import (absolute_import, division, print_function)
++__metaclass__ = type
++
++from units.compat.mock import patch
++from ansible.module_utils.connection import ConnectionError
++from ansible.modules.network.icx import icx_ping
++from units.modules.utils import AnsibleExitJson, AnsibleFailJson, ModuleTestCase, set_module_args
++
++
++SUCCESS_OUTPUT_2 = """Sending 2, 16-byte ICMP Echo to 8.8.8.8, timeout 5000 msec, TTL 64
++Type Control-c to abort
++Reply from 8.8.8.8        : bytes=16 time=49ms TTL=45
++Reply from 8.8.8.8        : bytes=16 time=41ms TTL=45
++Success rate is 100 percent (2/2), round-trip min/avg/max=41/45/49 ms.
++"""
++
++PARTIAL_OUTPUT_5 = """Sending 5, 16-byte ICMP Echo to 8.8.8.8, timeout 5000 msec, TTL 70
++Type Control-c to abort
++Reply from 8.8.8.8        : bytes=16 time=1ms TTL=45
++Request timed out.
++Reply from 8.8.8.8        : bytes=16 time=2ms TTL=45
++Request timed out.
++Reply from 8.8.8.8        : bytes=16 time=3ms TTL=45
++Success rate is 60 percent (3/5), round-trip min/avg/max=1/2/3 ms.
++"""
++
++FAILED_OUTPUT_1 = """Sending 1, 16-byte ICMP Echo to 10.255.255.250, timeout 5000 msec, TTL 64
++Type Control-c to abort
++Request timed out.
++No reply from remote host.
++"""
++
++ZERO_RTT = {'min': 0, 'avg': 0, 'max': 0}
++
++
++def _int_rtt(rtt):
++    return dict((k, int(v)) for k, v in rtt.items())
++
++
++class TestICXPingHelpers(ModuleTestCase):
++
++    def test_build_ping_dest_count(self):
++        self.assertEqual(icx_ping.build_ping('8.8.8.8', count=2), 'ping 8.8.8.8 count 2')
++
++    def test_build_ping_count_ttl(self):
++        self.assertEqual(icx_ping.build_ping('8.8.8.8', count=5, ttl=70), 'ping 8.8.8.8 count 5 ttl 70')
++
++    def test_build_ping_dest_only(self):
++        self.assertEqual(icx_ping.build_ping('8.8.8.8'), 'ping 8.8.8.8')
++
++    def test_build_ping_all_params_order(self):
++        cmd = icx_ping.build_ping('8.8.8.8', count=5, source='1.1.1.1', timeout=100,
++                                  ttl=70, size=500, vrf='red')
++        self.assertEqual(cmd, 'ping vrf red 8.8.8.8 count 5 timeout 100 ttl 70 size 500 source 1.1.1.1')
++
++    def test_parse_ping_success_line(self):
++        line = "Success rate is 100 percent (2/2), round-trip min/avg/max=41/45/49 ms."
++        success, rx, tx, rtt = icx_ping.parse_ping(line)
++        self.assertEqual(int(success), 100)
++        self.assertEqual(int(rx), 2)
++        self.assertEqual(int(tx), 2)
++        self.assertEqual(_int_rtt(rtt), {'min': 41, 'avg': 45, 'max': 49})
++
++    def test_parse_ping_partial_success_line(self):
++        line = "Success rate is 60 percent (3/5), round-trip min/avg/max=1/2/3 ms."
++        success, rx, tx, rtt = icx_ping.parse_ping(line)
++        self.assertEqual(int(success), 60)
++        self.assertEqual(int(rx), 3)
++        self.assertEqual(int(tx), 5)
++        self.assertEqual(_int_rtt(rtt), {'min': 1, 'avg': 2, 'max': 3})
++
++    def test_parse_ping_sending_fallback(self):
++        line = "Sending 1, 16-byte ICMP Echo to 10.255.255.250, timeout 5000 msec, TTL 64"
++        success, rx, tx, rtt = icx_ping.parse_ping(line)
++        self.assertEqual(int(success), 0)
++        self.assertEqual(int(rx), 0)
++        self.assertEqual(int(tx), 1)
++        self.assertEqual(_int_rtt(rtt), ZERO_RTT)
++
++
++class TestICXPingModule(ModuleTestCase):
++
++    def setUp(self):
++        super(TestICXPingModule, self).setUp()
++        self.mock_run_commands = patch('ansible.modules.network.icx.icx_ping.run_commands')
++        self.run_commands = self.mock_run_commands.start()
++        self.addCleanup(self.mock_run_commands.stop)
++
++    def execute(self, args, output=None, failed=False):
++        set_module_args(args)
++        if output is not None:
++            self.run_commands.return_value = [output]
++        if failed:
++            with self.assertRaises(AnsibleFailJson) as exc:
++                icx_ping.main()
++            result = exc.exception.args[0]
++            self.assertTrue(result['failed'])
++        else:
++            with self.assertRaises(AnsibleExitJson) as exc:
++                icx_ping.main()
++            result = exc.exception.args[0]
++            self.assertFalse(result.get('failed', False))
++        return result
++
++    def assert_run_commands_called_with(self, commands):
++        self.assertEqual(self.run_commands.call_count, 1)
++        args, kwargs = self.run_commands.call_args
++        self.assertIn('commands', kwargs)
++        self.assertEqual(list(kwargs['commands']), commands)
++
++    def test_ping_success(self):
++        result = self.execute({'dest': '8.8.8.8', 'count': 2}, output=SUCCESS_OUTPUT_2)
++        self.assertFalse(result['changed'])
++        self.assertEqual(result['commands'], ['ping 8.8.8.8 count 2'])
++        self.assertEqual(result['packet_loss'], '0%')
++        self.assertEqual(result['packets_rx'], 2)
++        self.assertEqual(result['packets_tx'], 2)
++        self.assertEqual(result['rtt'], {'min': 41, 'avg': 45, 'max': 49})
++        self.assert_run_commands_called_with(['ping 8.8.8.8 count 2'])
++
++    def test_ping_partial_success_with_ttl(self):
++        result = self.execute({'dest': '8.8.8.8', 'count': 5, 'ttl': 70}, output=PARTIAL_OUTPUT_5)
++        self.assertFalse(result['changed'])
++        self.assertEqual(result['commands'], ['ping 8.8.8.8 count 5 ttl 70'])
++        self.assertEqual(result['packet_loss'], '40%')
++        self.assertEqual(result['packets_rx'], 3)
++        self.assertEqual(result['packets_tx'], 5)
++        self.assertEqual(result['rtt'], {'min': 1, 'avg': 2, 'max': 3})
++        self.assert_run_commands_called_with(['ping 8.8.8.8 count 5 ttl 70'])
++
++    def test_ping_failed_unexpectedly(self):
++        result = self.execute({'dest': '10.255.255.250', 'count': 1}, output=FAILED_OUTPUT_1, failed=True)
++        self.assertEqual(result['msg'], 'Ping failed unexpectedly')
++        self.assertEqual(result['commands'], ['ping 10.255.255.250 count 1'])
++        self.assertEqual(result['packets_tx'], 1)
++        self.assertEqual(result['packets_rx'], 0)
++        self.assertEqual(result['packet_loss'], '100%')
++        self.assertEqual(result['rtt'], ZERO_RTT)
++
++    def test_ping_succeeded_unexpectedly(self):
++        result = self.execute({'dest': '8.8.8.8', 'count': 2, 'state': 'absent'},
++                              output=SUCCESS_OUTPUT_2, failed=True)
++        self.assertEqual(result['msg'], 'Ping succeeded unexpectedly')
++        self.assertEqual(result['commands'], ['ping 8.8.8.8 count 2'])
++        self.assertEqual(result['packets_tx'], 2)
++        self.assertEqual(result['packets_rx'], 2)
++        self.assertEqual(result['packet_loss'], '0%')
++        self.assertEqual(result['rtt'], {'min': 41, 'avg': 45, 'max': 49})
++
++    def test_ping_absent_expected_failure(self):
++        result = self.execute({'dest': '10.255.255.250', 'count': 1, 'state': 'absent'},
++                              output=FAILED_OUTPUT_1)
++        self.assertFalse(result['changed'])
++        self.assertEqual(result['commands'], ['ping 10.255.255.250 count 1'])
++        self.assertEqual(result['packets_tx'], 1)
++        self.assertEqual(result['packets_rx'], 0)
++        self.assertEqual(result['packet_loss'], '100%')
++        self.assertEqual(result['rtt'], ZERO_RTT)
++
++    def test_connection_error(self):
++        self.run_commands.side_effect = ConnectionError('connection refused by switch')
++        result = self.execute({'dest': '8.8.8.8', 'count': 2}, failed=True)
++        self.assertIn('connection refused by switch', result['msg'])
++
++    def _check_invalid(self, name, value):
++        self.run_commands.reset_mock()
++        args = {'dest': '8.8.8.8'}
++        args[name] = value
++        result = self.execute(args, output=SUCCESS_OUTPUT_2, failed=True)
++        self.assertIn(name, result['msg'])
++        self.assertEqual(self.run_commands.call_count, 0)
++
++    def test_invalid_timeout(self):
++        self._check_invalid('timeout', 0)
++        self._check_invalid('timeout', 4294967295)
++
++    def test_invalid_count(self):
++        self._check_invalid('count', 0)
++        self._check_invalid('count', 4294967295)
++
++    def test_invalid_ttl(self):
++        self._check_invalid('ttl', 0)
++        self._check_invalid('ttl', 256)
++
++    def test_invalid_size(self):
++        self._check_invalid('size', -1)
++        self._check_invalid('size', 10001)
++
++    def test_valid_boundaries(self):
++        args = {'dest': '8.8.8.8', 'count': 2, 'timeout': 4294967294, 'ttl': 255, 'size': 0}
++        result = self.execute(args, output=SUCCESS_OUTPUT_2)
++        self.assertFalse(result['changed'])
++        expected = 'ping 8.8.8.8 count 2 timeout 4294967294 ttl 255 size 0'
++        self.assertEqual(result['commands'], [expected])
++        self.assert_run_commands_called_with([expected])

@@ -1,0 +1,609 @@
+diff --git a/openlibrary/catalog/add_book/__init__.py b/openlibrary/catalog/add_book/__init__.py
+index c28a2e2..d370f7f 100644
+--- a/openlibrary/catalog/add_book/__init__.py
++++ b/openlibrary/catalog/add_book/__init__.py
+@@ -38,9 +38,9 @@ import web
+ from infogami import config
+ from openlibrary import accounts
+ from openlibrary.catalog.add_book.load_book import (
+-    build_query,
++    author_import_record_to_author,
+     east_in_by_statement,
+-    import_author,
++    import_record_to_edition,
+ )
+ from openlibrary.catalog.add_book.match import editions_match, mk_norm
+ from openlibrary.catalog.utils import (
+@@ -561,29 +561,30 @@ def find_threshold_match(rec: dict, edition_pool: dict[str, list[str]]) -> str |
+     return None
+ 
+ 
+-def process_cover_url(
+-    edition: dict, allowed_cover_hosts: Iterable[str] = ALLOWED_COVER_HOSTS
+-) -> tuple[str | None, dict]:
++def check_cover_url_host(
++    cover_url: str | None, allowed_cover_hosts: Iterable[str] = ALLOWED_COVER_HOSTS
++) -> bool:
+     """
+-    Extract and validate a cover URL and remove the key from the edition.
++    Report whether the host of cover_url is one of the allowed cover hosts.
+ 
+-    :param edition: the dict-style edition to import, possibly with a 'cover' key.
+-    :allowed_cover_hosts: the hosts added to the HTTP Proxy from which covers
++    :param cover_url: the cover URL to check, possibly None or empty.
++    :param allowed_cover_hosts: the hosts added to the HTTP Proxy from which covers
+         can be downloaded
+-    :returns: a valid cover URL (or None) and the updated edition with the 'cover'
+-        key removed.
++    :returns: True if the URL's host is allowed (case-insensitive), else False.
+     """
+-    if not (cover_url := edition.pop("cover", None)):
+-        return None, edition
++    if not cover_url:
++        return False
+ 
+-    parsed_url = urlparse(url=cover_url)
++    try:
++        parsed_url = urlparse(url=cover_url)
++    except ValueError:
++        return False
+ 
+-    if parsed_url.netloc.casefold() in (
+-        host.casefold() for host in allowed_cover_hosts
+-    ):
+-        return cover_url, edition
++    host = (parsed_url.netloc or "").casefold()
++    if not host:
++        return False
+ 
+-    return None, edition
++    return host in {allowed.casefold() for allowed in allowed_cover_hosts}
+ 
+ 
+ def load_data(
+@@ -620,7 +621,7 @@ def load_data(
+ 
+     try:
+         # get an OL style edition dict
+-        rec_as_edition = build_query(rec)
++        rec_as_edition = import_record_to_edition(rec)
+         edition: dict[str, Any]
+         if existing_edition:
+             # Note: This will overwrite any fields in the existing edition. This is ok for
+@@ -649,23 +650,22 @@ def load_data(
+     if not (edition_key := edition.get('key')):
+         edition_key = web.ctx.site.new_key('/type/edition')
+ 
+-    cover_url, edition = process_cover_url(
+-        edition=edition, allowed_cover_hosts=ALLOWED_COVER_HOSTS
+-    )
++    cover_url = edition.pop('cover', None)
+ 
+     cover_id = None
+-    if cover_url:
++    if cover_url and check_cover_url_host(cover_url, ALLOWED_COVER_HOSTS):
+         cover_id = add_cover(cover_url, edition_key, account_key=account_key)
+     if cover_id:
+         edition['covers'] = [cover_id]
+ 
+     edits: list[dict] = []  # Things (Edition, Work, Authors) to be saved
+     reply = {}
+-    # edition.authors may have already been processed by import_authors() in build_query(),
++    # edition.authors may have already been processed by
++    # author_import_record_to_author() in import_record_to_edition(),
+     # but not necessarily
+     author_in = [
+         (
+-            import_author(a, eastern=east_in_by_statement(rec, a))
++            author_import_record_to_author(a, eastern=east_in_by_statement(rec, a))
+             if isinstance(a, dict)
+             else a
+         )
+@@ -939,7 +939,7 @@ def update_work_with_rec_data(
+ 
+     # Add authors to work, if needed
+     if not work.get('authors'):
+-        authors = [import_author(a) for a in rec.get('authors', [])]
++        authors = [author_import_record_to_author(a) for a in rec.get('authors', [])]
+         work['authors'] = [
+             {'type': {'key': '/type/author_role'}, 'author': a.get('key')}
+             for a in authors
+diff --git a/openlibrary/catalog/add_book/load_book.py b/openlibrary/catalog/add_book/load_book.py
+index a8da508..87bea1a 100644
+--- a/openlibrary/catalog/add_book/load_book.py
++++ b/openlibrary/catalog/add_book/load_book.py
+@@ -196,13 +196,26 @@ def find_author(author: dict[str, Any]) -> list["Author"]:
+     queries = [
+         {"type": "/type/author", "name~": name},
+         {"type": "/type/author", "alternate_names~": name},
++    ]
++    # Also compare full names with any honorific prefix ignored, without
++    # altering the incoming author's name.
++    stripped_name = remove_author_honorifics(author["name"])
++    if stripped_name and stripped_name.casefold() != author["name"].casefold():
++        escaped_stripped_name = stripped_name.replace("*", r"\*")
++        queries.extend(
++            [
++                {"type": "/type/author", "name~": escaped_stripped_name},
++                {"type": "/type/author", "alternate_names~": escaped_stripped_name},
++            ]
++        )
++    queries.append(
+         {
+             "type": "/type/author",
+             "name~": f"* {name.split()[-1]}",
+             "birth_date~": f"*{extract_year(author.get('birth_date', '')) or -1}*",
+             "death_date~": f"*{extract_year(author.get('death_date', '')) or -1}*",
+-        },  # Use `-1` to ensure an empty string from extract_year doesn't match empty dates.
+-    ]
++        }  # Use `-1` to ensure an empty string from extract_year doesn't match empty dates.
++    )
+     things = []
+     for query in queries:
+         if reply := list(web.ctx.site.things(query)):
+@@ -268,18 +281,21 @@ def remove_author_honorifics(name: str) -> str:
+     return name
+ 
+ 
+-def import_author(author: dict[str, Any], eastern=False) -> "Author | dict[str, Any]":
++def author_import_record_to_author(
++    author_import_record: dict[str, Any], eastern: bool = False
++) -> "Author | dict[str, Any]":
+     """
+     Converts an import style new-author dictionary into an
+     Open Library existing author, or new author candidate, representation.
+     Does NOT create new authors.
+ 
+-    :param dict author: Author import record {"name": "Some One"}
++    :param dict author_import_record: Author import record {"name": "Some One"}
+     :param bool eastern: Eastern name order
+     :return: Open Library style Author representation, either existing Author with "key",
+              or new candidate dict without "key".
+     """
+-    assert isinstance(author, dict)
++    assert isinstance(author_import_record, dict)
++    author = author_import_record
+     if author.get('entity_type') != 'org' and not eastern:
+         do_flip(author)
+     if existing := find_entity(author):
+@@ -309,9 +325,9 @@ def import_author(author: dict[str, Any], eastern=False) -> "Author | dict[str,
+ type_map = {'description': 'text', 'notes': 'text', 'number_of_pages': 'int'}
+ 
+ 
+-def build_query(rec: dict[str, Any]) -> dict[str, Any]:
++def import_record_to_edition(rec: dict[str, Any]) -> dict[str, Any]:
+     """
+-    Takes an edition record dict, rec, and returns an Open Library edition
++    Takes an edition import record dict, rec, and returns an Open Library edition
+     suitable for saving.
+     :return: Open Library style edition dict representation
+     """
+@@ -325,7 +341,9 @@ def build_query(rec: dict[str, Any]) -> dict[str, Any]:
+                 for author in v:
+                     author['name'] = remove_author_honorifics(author['name'])
+                     east = east_in_by_statement(rec, author)
+-                    book['authors'].append(import_author(author, eastern=east))
++                    book['authors'].append(
++                        author_import_record_to_author(author, eastern=east)
++                    )
+             continue
+ 
+         if k in ('languages', 'translated_from'):
+diff --git a/openlibrary/catalog/add_book/tests/test_import_record_conversion.py b/openlibrary/catalog/add_book/tests/test_import_record_conversion.py
+new file mode 100644
+index 0000000..574b860
+--- /dev/null
++++ b/openlibrary/catalog/add_book/tests/test_import_record_conversion.py
+@@ -0,0 +1,412 @@
++import pytest
++
++from openlibrary.catalog import add_book
++from openlibrary.catalog.add_book import (
++    ALLOWED_COVER_HOSTS,
++    check_cover_url_host,
++    load_book,
++)
++from openlibrary.catalog.add_book.load_book import (
++    author_import_record_to_author,
++    import_record_to_edition,
++)
++from openlibrary.catalog.utils import InvalidLanguage
++from openlibrary.core.models import Author, AuthorRemoteIdConflictError
++
++
++@pytest.fixture
++def new_import(monkeypatch):
++    monkeypatch.setattr(load_book, 'find_entity', lambda a: None)
++
++
++# ---------------------------------------------------------------------------
++# check_cover_url_host
++# ---------------------------------------------------------------------------
++
++
++def test_old_names_are_replaced():
++    assert not hasattr(add_book, 'process_cover_url')
++    assert not hasattr(load_book, 'import_author')
++    assert not hasattr(load_book, 'build_query')
++
++
++@pytest.mark.parametrize(
++    ('cover_url', 'expected'),
++    [
++        (None, False),
++        ('', False),
++        ('https://not-supported.org/image/123.jpg', False),
++        ('https://m.media-amazon.com/image/123.jpg', True),
++        ('http://m.media-amazon.com/image/123.jpg', True),
++        ('https://m.MEDIA-amazon.com/image/123.jpg', True),
++    ],
++)
++def test_check_cover_url_host(cover_url, expected) -> None:
++    assert (
++        check_cover_url_host(cover_url, allowed_cover_hosts=ALLOWED_COVER_HOSTS)
++        is expected
++    )
++    # Callable with only the URL.
++    assert check_cover_url_host(cover_url) is expected
++
++
++def test_check_cover_url_host_with_custom_hosts_case_insensitive() -> None:
++    assert check_cover_url_host('https://Example.COM/x.jpg', ['example.com']) is True
++    assert check_cover_url_host('https://example.com/x.jpg', ['EXAMPLE.com']) is True
++    assert (
++        check_cover_url_host('https://m.media-amazon.com/x.jpg', ['example.com'])
++        is False
++    )
++    assert check_cover_url_host(None, ['example.com']) is False
++
++
++# ---------------------------------------------------------------------------
++# author_import_record_to_author: name ordering
++# ---------------------------------------------------------------------------
++
++
++@pytest.mark.parametrize(
++    'author',
++    [
++        {'name': 'Forename Surname'},
++        {'name': 'Surname, Forename', 'personal_name': 'Surname, Forename'},
++        {'name': 'Surname, Forename'},
++        {'name': 'Surname, Forename', 'entity_type': 'person'},
++    ],
++)
++def test_author_record_natural_order(author, new_import):
++    result = author_import_record_to_author(dict(author))
++    assert isinstance(result, dict)
++    assert result['name'] == 'Forename Surname'
++    assert 'key' not in result
++
++
++@pytest.mark.parametrize(
++    'author',
++    [
++        {'name': 'Forename Surname'},
++        {
++            'name': 'Smith, John III, King of Coats, and Bottles',
++            'personal_name': 'Smith, John',
++        },
++        {'name': 'Smith, John III, King of Coats, and Bottles'},
++        {'name': 'Harper, John Murdoch, 1845-'},
++        {'entity_type': 'org', 'name': 'Organisation, Place'},
++        {
++            'entity_type': 'org',
++            'name': '首都师范大学 (Beijing, China). 中国诗歌硏究中心',
++        },
++    ],
++)
++def test_author_record_name_unchanged(author, new_import):
++    expect = author['name']
++    result = author_import_record_to_author(dict(author))
++    assert isinstance(result, dict)
++    assert result['name'] == expect
++
++
++# ---------------------------------------------------------------------------
++# author_import_record_to_author: matching
++# ---------------------------------------------------------------------------
++
++
++class TestAuthorImportRecordToAuthor:
++    def test_ol_key_has_highest_priority(self, mock_site):
++        mock_site.save(
++            {
++                "name": "William H. Brewer",
++                "key": "/authors/OL3A",
++                "type": {"key": "/type/author"},
++                "remote_ids": {"viaf": "12345678"},
++            }
++        )
++        mock_site.save(
++            {
++                "name": "William Brewer",
++                "key": "/authors/OL4A",
++                "type": {"key": "/type/author"},
++                "remote_ids": {"viaf": "87654321"},
++            }
++        )
++        found = author_import_record_to_author(
++            {"name": "William H. Brewer", "key": "/authors/OL4A"}
++        )
++        assert found.key == "/authors/OL4A"
++
++    def test_conflicting_ids_raise(self, mock_site):
++        mock_site.save(
++            {
++                "name": "William H. Brewer",
++                "key": "/authors/OL3A",
++                "type": {"key": "/type/author"},
++                "remote_ids": {"viaf": "12345678"},
++            }
++        )
++        mock_site.save(
++            {
++                "name": "William Brewer",
++                "key": "/authors/OL4A",
++                "type": {"key": "/type/author"},
++                "remote_ids": {"viaf": "87654321"},
++            }
++        )
++        with pytest.raises(AuthorRemoteIdConflictError):
++            author_import_record_to_author(
++                {
++                    "name": "William H. Brewer",
++                    "key": "/authors/OL4A",
++                    "remote_ids": {"viaf": "12345678"},
++                }
++            )
++
++    def test_remote_identifier_match(self, mock_site):
++        mock_site.save(
++            {
++                "name": "William H. Brewer",
++                "key": "/authors/OL3A",
++                "type": {"key": "/type/author"},
++                "remote_ids": {"viaf": "12345678"},
++            }
++        )
++        mock_site.save(
++            {
++                "name": "William Brewer",
++                "key": "/authors/OL4A",
++                "type": {"key": "/type/author"},
++                "remote_ids": {"viaf": "87654321"},
++            }
++        )
++        found = author_import_record_to_author(
++            {"name": "William Brewer", "remote_ids": {"viaf": "12345678"}}
++        )
++        assert found.key == "/authors/OL3A"
++
++    def test_name_and_dates_match(self, mock_site):
++        mock_site.save(
++            {
++                "name": "William H. Brewer",
++                "key": "/authors/OL3A",
++                "type": {"key": "/type/author"},
++            }
++        )
++        mock_site.save(
++            {
++                "name": "William Brewer",
++                "key": "/authors/OL4A",
++                "alternate_names": ["William H. Brewer"],
++                "type": {"key": "/type/author"},
++            }
++        )
++        mock_site.save(
++            {
++                "name": "William H. Brewer",
++                "key": "/authors/OL5A",
++                "type": {"key": "/type/author"},
++                "birth_date": "1829",
++                "death_date": "1910",
++            }
++        )
++        found = author_import_record_to_author(
++            {
++                "name": "William H. Brewer",
++                "birth_date": "1829",
++                "death_date": "1910",
++            }
++        )
++        assert found.key == "/authors/OL5A"
++
++    def test_alternate_name_and_dates_match(self, mock_site):
++        mock_site.save(
++            {
++                "name": "Фёдор Михайлович Достоевский",
++                "key": "/authors/OL3A",
++                "type": {"key": "/type/author"},
++            }
++        )
++        mock_site.save(
++            {
++                "name": "Фёдор Михайлович Достоевский",
++                "key": "/authors/OL4A",
++                "alternate_names": ["Fyodor Dostoevsky"],
++                "type": {"key": "/type/author"},
++            }
++        )
++        mock_site.save(
++            {
++                "name": "Фёдор Михайлович Достоевский",
++                "key": "/authors/OL5A",
++                "alternate_names": ["Fyodor Dostoevsky"],
++                "type": {"key": "/type/author"},
++                "birth_date": "1821",
++                "death_date": "1881",
++            }
++        )
++        found = author_import_record_to_author(
++            {
++                "name": "Fyodor Dostoevsky",
++                "birth_date": "1821",
++                "death_date": "1881",
++            }
++        )
++        assert isinstance(found, Author)
++        assert found.key == "/authors/OL5A"
++
++    def test_name_match_is_case_insensitive(self, mock_site):
++        mock_site.save(
++            {
++                "name": "John Smith",
++                "key": "/authors/OL3A",
++                "type": {"key": "/type/author"},
++            }
++        )
++        found = author_import_record_to_author({"name": "JoHN SmITh"})
++        assert isinstance(found, Author)
++        assert found.key == "/authors/OL3A"
++
++    def test_honorific_ignored_for_full_name_match(self, mock_site):
++        mock_site.save(
++            {
++                "name": "John Smith",
++                "key": "/authors/OL3A",
++                "type": {"key": "/type/author"},
++            }
++        )
++        found = author_import_record_to_author({"name": "Mr. John Smith"})
++        assert isinstance(found, Author)
++        assert found.key == "/authors/OL3A"
++
++    def test_unmatched_candidate_name_not_altered(self, mock_site):
++        mock_site.save(
++            {
++                "name": "William Brewer",
++                "key": "/authors/OL3A",
++                "type": {"key": "/type/author"},
++            }
++        )
++        found = author_import_record_to_author({"name": "Mr. William J. Brewer"})
++        assert found == {
++            'name': 'Mr. William J. Brewer',
++            'type': {'key': '/type/author'},
++        }
++
++    def test_surname_and_dates_match(self, mock_site):
++        mock_site.save(
++            {
++                "name": "William Brewer",
++                "key": "/authors/OL3A",
++                "type": {"key": "/type/author"},
++                "birth_date": "1829",
++                "death_date": "1910",
++            }
++        )
++        found = author_import_record_to_author(
++            {
++                "name": "Mr. William H. brewer",
++                "birth_date": "1829",
++                "death_date": "1910",
++            }
++        )
++        assert found.key == "/authors/OL3A"
++
++        found = author_import_record_to_author(
++            {
++                "name": "Mr. William H. brewer",
++                "birth_date": "1829",
++                "death_date": "1911",
++            }
++        )
++        assert found == {
++            'type': {'key': '/type/author'},
++            'name': 'Mr. William H. brewer',
++            'birth_date': '1829',
++            'death_date': '1911',
++        }
++
++    def test_dates_compare_four_digit_years(self, mock_site):
++        mock_site.save(
++            {
++                "name": "William Brewer",
++                "key": "/authors/OL3A",
++                "type": {"key": "/type/author"},
++                "birth_date": "September 14th, 1829",
++                "death_date": "11/2/1910",
++            }
++        )
++        found = author_import_record_to_author(
++            {
++                "name": "Mr. William H. brewer",
++                "birth_date": "1829-09-14",
++                "death_date": "November 1910",
++            }
++        )
++        assert found.key == "/authors/OL3A"
++
++    def test_non_matching_dates_create_candidate(self, mock_site):
++        mock_site.save(
++            {
++                "name": "William H. Brewer",
++                "key": "/authors/OL3A",
++                "type": {"key": "/type/author"},
++                "birth_date": "1829",
++                "death_date": "1910",
++            }
++        )
++        found = author_import_record_to_author(
++            {
++                "name": "William H. Brewer",
++                "birth_date": "1829",
++                "death_date": "1911",
++            }
++        )
++        assert isinstance(found, dict)
++        assert 'key' not in found
++        assert found["name"] == "William H. Brewer"
++        assert found["birth_date"] == "1829"
++        assert found["death_date"] == "1911"
++
++    def test_new_candidate_preserves_remote_ids(self, mock_site):
++        found = author_import_record_to_author(
++            {"name": "Nobody Known", "remote_ids": {"viaf": "999"}}
++        )
++        assert isinstance(found, dict)
++        assert 'key' not in found
++        assert found == {
++            'type': {'key': '/type/author'},
++            'name': 'Nobody Known',
++            'remote_ids': {'viaf': '999'},
++        }
++
++
++# ---------------------------------------------------------------------------
++# import_record_to_edition
++# ---------------------------------------------------------------------------
++
++
++def test_import_record_to_edition(add_languages):
++    rec = {
++        'title': 'magic',
++        'publishers': ['Some Publisher'],
++        'languages': ['ENG', 'fre'],
++        'translated_from': ['yid'],
++        'authors': [{'name': 'Surname, Forename'}],
++        'description': 'test',
++    }
++    edition = import_record_to_edition(rec)
++    assert isinstance(edition, dict)
++    assert edition['type'] == {'key': '/type/edition'}
++    assert edition['title'] == 'magic'
++    assert edition['publishers'] == ['Some Publisher']
++    assert edition['authors'][0]['name'] == 'Forename Surname'
++    assert edition['description'] == {'type': '/type/text', 'value': 'test'}
++    assert edition['languages'] == [
++        {'key': '/languages/eng'},
++        {'key': '/languages/fre'},
++    ]
++    assert edition['translated_from'] == [{'key': '/languages/yid'}]
++
++
++def test_import_record_to_edition_invalid_language(add_languages):
++    with pytest.raises(InvalidLanguage):
++        import_record_to_edition({'languages': ['wtf']})
++    with pytest.raises(InvalidLanguage):
++        import_record_to_edition({'translated_from': ['wtf']})

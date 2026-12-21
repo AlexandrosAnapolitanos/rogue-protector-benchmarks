@@ -1,0 +1,311 @@
+diff --git a/qutebrowser/config/configdata.yml b/qutebrowser/config/configdata.yml
+index 34d8bec..8717eb1 100644
+--- a/qutebrowser/config/configdata.yml
++++ b/qutebrowser/config/configdata.yml
+@@ -284,6 +284,20 @@ qt.low_end_device_mode:
+     This improves the RAM usage of renderer processes, at the expense of
+     performance.
+ 
++qt.workarounds.locale:
++  type: Bool
++  default: false
++  backend: QtWebEngine
++  desc: >-
++    Work around locale parsing issues in QtWebEngine 5.15.3.
++
++    With some locales, QtWebEngine 5.15.3 is unusable without this workaround.
++    In affected scenarios, QtWebEngine will log "Network service crashed,
++    restarting service." and only display a blank page.
++
++    However, it is expected that distributions shipping QtWebEngine 5.15.3
++    follow up with a proper fix soon, so it is disabled by default.
++
+ qt.highdpi:
+   type: Bool
+   default: false
+diff --git a/qutebrowser/config/qtargs.py b/qutebrowser/config/qtargs.py
+index b7b339f..6343b82 100644
+--- a/qutebrowser/config/qtargs.py
++++ b/qutebrowser/config/qtargs.py
+@@ -21,9 +21,12 @@
+ 
+ import os
+ import sys
++import pathlib
+ import argparse
+ from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+ 
++from PyQt5.QtCore import QLibraryInfo, QLocale
++
+ from qutebrowser.config import config
+ from qutebrowser.misc import objects
+ from qutebrowser.utils import usertypes, qtutils, utils, log, version
+@@ -157,6 +160,72 @@ def _qtwebengine_features(
+     return (enabled_features, disabled_features)
+ 
+ 
++def _get_locale_pak_path(locales_path: pathlib.Path, locale_name: str) -> pathlib.Path:
++    """Get the path for a locale .pak file."""
++    return locales_path / (locale_name + '.pak')
++
++
++def _get_pak_name(locale_name: str) -> str:
++    """Get the Chromium .pak name for a locale name.
++
++    This mirrors the fallback rules Chromium applies when resolving a locale
++    (l10n_util::CheckAndResolveLocale), which QtWebEngine 5.15.3 fails to do.
++    """
++    if locale_name in {'en', 'en-PH', 'en-LR'}:
++        return 'en-US'
++    elif locale_name.startswith('en-'):
++        return 'en-GB'
++    elif locale_name.startswith('es-'):
++        return 'es-419'
++    elif locale_name == 'pt':
++        return 'pt-BR'
++    elif locale_name.startswith('pt-'):
++        return 'pt-PT'
++    elif locale_name in {'zh-HK', 'zh-MO'}:
++        return 'zh-TW'
++    elif locale_name == 'zh' or locale_name.startswith('zh-'):
++        return 'zh-CN'
++
++    return locale_name.split('-')[0]
++
++
++def _get_lang_override(
++        webengine_version: utils.VersionNumber,
++        locale_name: str,
++) -> Optional[str]:
++    """Get a --lang switch to override Qt's locale handling.
++
++    This is needed as a WORKAROUND for QtWebEngine 5.15.3, which crashes the
++    network service when there is no .pak file for the current locale.
++    """
++    if not config.val.qt.workarounds.locale:
++        return None
++
++    if webengine_version != utils.VersionNumber(5, 15, 3) or not utils.is_linux:
++        return None
++
++    translations_path = QLibraryInfo.location(QLibraryInfo.TranslationsPath)
++    locales_path = pathlib.Path(translations_path) / 'qtwebengine_locales'
++    if not locales_path.exists():
++        log.init.debug(f"{locales_path} not found, skipping workaround!")
++        return None
++
++    pak_path = _get_locale_pak_path(locales_path, locale_name)
++    if pak_path.exists():
++        log.init.debug(f"Found {pak_path}, skipping workaround")
++        return None
++
++    pak_name = _get_pak_name(locale_name)
++    pak_path = _get_locale_pak_path(locales_path, pak_name)
++    if pak_path.exists():
++        log.init.debug(f"Found {pak_path}, applying workaround")
++        return pak_name
++
++    log.init.debug(f"Can't find pak in {locales_path} for {locale_name} or "
++                   f"{pak_name}, falling back to en-US")
++    return 'en-US'
++
++
+ def _qtwebengine_args(
+         namespace: argparse.Namespace,
+         special_flags: Sequence[str],
+@@ -190,6 +259,13 @@ def _qtwebengine_args(
+     if 'wait-renderer-process' in namespace.debug_flags:
+         yield '--renderer-startup-dialog'
+ 
++    lang_override = _get_lang_override(
++        webengine_version=versions.webengine,
++        locale_name=QLocale().bcp47Name(),
++    )
++    if lang_override is not None:
++        yield f'--lang={lang_override}'
++
+     from qutebrowser.browser.webengine import darkmode
+     darkmode_settings = darkmode.settings(
+         versions=versions,
+diff --git a/tests/unit/config/test_qtargs_locale_workaround.py b/tests/unit/config/test_qtargs_locale_workaround.py
+new file mode 100644
+index 0000000..59af1ec
+--- /dev/null
++++ b/tests/unit/config/test_qtargs_locale_workaround.py
+@@ -0,0 +1,176 @@
++# vim: ft=python fileencoding=utf-8 sts=4 sw=4 et:
++# Copyright 2021 Florian Bruhin (The Compiler) <mail@qutebrowser.org>
++
++# This file is part of qutebrowser.
++#
++# qutebrowser is free software: you can redistribute it and/or modify
++# it under the terms of the GNU General Public License as published by
++# the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# qutebrowser is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU General Public License for more details.
++#
++# You should have received a copy of the GNU General Public License
++# along with qutebrowser.  If not, see <https://www.gnu.org/licenses/>.
++
++"""Tests for the QtWebEngine 5.15.3 locale workaround in qtargs."""
++
++import inspect
++import logging
++import pathlib
++
++import pytest
++from PyQt5.QtCore import QLibraryInfo
++
++from qutebrowser.config import qtargs, configdata, configtypes
++from qutebrowser.utils import usertypes, utils
++
++
++# The locale .pak files shipped with Chromium / QtWebEngine.
++PAK_NAMES = [
++    'am', 'ar', 'bg', 'bn', 'ca', 'cs', 'da', 'de', 'el', 'en-GB', 'en-US',
++    'es-419', 'es', 'et', 'fa', 'fi', 'fil', 'fr', 'gu', 'he', 'hi', 'hr',
++    'hu', 'id', 'it', 'ja', 'kn', 'ko', 'lt', 'lv', 'ml', 'mr', 'ms', 'nb',
++    'nl', 'pl', 'pt-BR', 'pt-PT', 'ro', 'ru', 'sk', 'sl', 'sr', 'sv', 'sw',
++    'ta', 'te', 'th', 'tr', 'uk', 'vi', 'zh-CN', 'zh-TW',
++]
++
++QTWE_5153 = utils.VersionNumber(5, 15, 3)
++
++
++@pytest.fixture
++def locales_path(tmp_path, monkeypatch):
++    """Create a fake translations directory and point QLibraryInfo to it."""
++    translations = tmp_path / 'translations'
++    locales = translations / 'qtwebengine_locales'
++    locales.mkdir(parents=True)
++    for name in PAK_NAMES:
++        (locales / (name + '.pak')).touch()
++
++    def fake_location(path):
++        assert path == QLibraryInfo.TranslationsPath
++        return str(translations)
++
++    monkeypatch.setattr(QLibraryInfo, 'location', fake_location)
++    return locales
++
++
++@pytest.fixture
++def enabled(config_stub, monkeypatch, locales_path):
++    config_stub.val.qt.workarounds.locale = True
++    monkeypatch.setattr(qtargs.utils, 'is_linux', True)
++    return locales_path
++
++
++def test_setting_definition(config_stub):
++    opt = configdata.DATA['qt.workarounds.locale']
++    assert isinstance(opt.typ, configtypes.Bool)
++    assert opt.default is False
++    assert list(opt.backends) == [usertypes.Backend.QtWebEngine]
++    assert config_stub.val.qt.workarounds.locale is False
++
++
++def test_get_locale_pak_path():
++    path = pathlib.Path('/some/dir/qtwebengine_locales')
++    result = qtargs._get_locale_pak_path(path, 'de-CH')
++    assert result == path / 'de-CH.pak'
++
++
++def test_signature():
++    params = list(inspect.signature(qtargs._get_lang_override).parameters)
++    assert params == ['webengine_version', 'locale_name']
++
++
++def test_disabled_by_default(config_stub, monkeypatch, locales_path):
++    monkeypatch.setattr(qtargs.utils, 'is_linux', True)
++    assert qtargs._get_lang_override(
++        webengine_version=QTWE_5153, locale_name='es-MX') is None
++
++
++def test_disabled_explicitly(config_stub, monkeypatch, locales_path):
++    config_stub.val.qt.workarounds.locale = False
++    monkeypatch.setattr(qtargs.utils, 'is_linux', True)
++    assert qtargs._get_lang_override(
++        webengine_version=QTWE_5153, locale_name='es-MX') is None
++
++
++def test_non_linux(enabled, monkeypatch):
++    monkeypatch.setattr(qtargs.utils, 'is_linux', False)
++    assert qtargs._get_lang_override(
++        webengine_version=QTWE_5153, locale_name='es-MX') is None
++
++
++@pytest.mark.parametrize('version', [
++    utils.VersionNumber(5, 14, 2),
++    utils.VersionNumber(5, 15, 2),
++    utils.VersionNumber(5, 15, 4),
++    utils.VersionNumber(6),
++])
++def test_other_versions(enabled, version):
++    assert qtargs._get_lang_override(
++        webengine_version=version, locale_name='es-MX') is None
++
++
++@pytest.mark.parametrize('locale_name', [
++    'de', 'en-US', 'en-GB', 'es', 'es-419', 'pt-BR', 'pt-PT',
++    'zh-CN', 'zh-TW', 'fil', 'am',
++])
++def test_existing_pak(enabled, locale_name):
++    assert (enabled / (locale_name + '.pak')).exists()
++    assert qtargs._get_lang_override(
++        webengine_version=QTWE_5153, locale_name=locale_name) is None
++
++
++@pytest.mark.parametrize('locale_name, expected', [
++    # English
++    ('en', 'en-US'),
++    ('en-PH', 'en-US'),
++    ('en-LR', 'en-US'),
++    ('en-AU', 'en-GB'),
++    ('en-CA', 'en-GB'),
++    ('en-IE', 'en-GB'),
++    ('en-IN', 'en-GB'),
++    # Spanish
++    ('es-MX', 'es-419'),
++    ('es-AR', 'es-419'),
++    ('es-ES', 'es-419'),
++    ('es-CO', 'es-419'),
++    # Portuguese
++    ('pt', 'pt-BR'),
++    ('pt-AO', 'pt-PT'),
++    ('pt-MZ', 'pt-PT'),
++    # Chinese
++    ('zh-HK', 'zh-TW'),
++    ('zh-MO', 'zh-TW'),
++    ('zh', 'zh-CN'),
++    ('zh-SG', 'zh-CN'),
++    # Base language fallback
++    ('de-CH', 'de'),
++    ('de-AT', 'de'),
++    ('am-ET', 'am'),
++    ('ar-EG', 'ar'),
++    ('ca-ES', 'ca'),
++    ('fil-PH', 'fil'),
++    # en-US fallback
++    ('ga', 'en-US'),
++    ('ga-IE', 'en-US'),
++    ('xx-YY', 'en-US'),
++])
++def test_override(enabled, caplog, locale_name, expected):
++    caplog.set_level(logging.DEBUG)
++    result = qtargs._get_lang_override(
++        webengine_version=QTWE_5153, locale_name=locale_name)
++    assert result == expected
++    assert (enabled / (result + '.pak')).exists()
++    assert not [rec for rec in caplog.records if rec.levelno >= logging.WARNING]
++
++
++@pytest.mark.parametrize('locale_name', ['es-MX', 'zh-HK', 'pt-PT', 'de', 'xx-YY'])
++def test_no_warnings(enabled, caplog, locale_name):
++    caplog.set_level(logging.DEBUG)
++    qtargs._get_lang_override(
++        webengine_version=QTWE_5153, locale_name=locale_name)
++    assert not [rec for rec in caplog.records if rec.levelno >= logging.WARNING]

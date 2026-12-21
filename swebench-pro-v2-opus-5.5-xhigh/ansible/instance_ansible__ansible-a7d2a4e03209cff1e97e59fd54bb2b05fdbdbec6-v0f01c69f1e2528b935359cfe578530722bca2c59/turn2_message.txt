@@ -1,0 +1,1878 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+## Title
+
+Display methods in forked worker processes are not deduplicated globally
+
+## Summary
+
+When warnings or deprecation messages are triggered inside worker processes, they are displayed directly by the fork rather than routed through the main process. This bypasses the global deduplication mechanism and causes duplicate or inconsistent output when multiple forks emit the same warnings.
+
+## Current behavior
+
+- display and warning messages called from a fork are written directly.
+
+- Each forked process can emit its own copy of the same message.
+
+- Deduplication only happens per-process, so duplicates appear when multiple workers are active.
+
+## Expected behavior
+
+- Display-related calls (display, warning) in worker processes should be proxied to the main process via `_final_q`, preserving the method name and the caller-supplied arguments.
+
+- The proxying must forward exactly the caller-supplied arguments without synthesizing any default keyword arguments.
+
+## Requirements
+- The `Display` class should ensure that calls to the `display` and `warning` methods from a forked worker process are routed to the main process via `_final_q`, preserving the specific method name and the caller-supplied arguments.
+
+- In a child process (i.e., when `self._final_q` is set), proxying must be performed by the `@proxy_display` decorator, which must forward exactly the caller-supplied `*args` and `**kwargs` (no synthesized/default kwargs). If the caller passed no kwargs, the proxied call must contain none.
+
+- A call to `Display.display(msg, …)` inside a child process with `_final_q` defined must result in exactly one invocation of `_final_q.send_display('display', msg, *args, **kwargs)`, using the literal `'display'` as the first argument.
+
+- A call to `Display.warning(msg, …)` inside a child process with `_final_q` defined must result in exactly one invocation of `_final_q.send_display('warning', msg, *args, **kwargs)`, using the literal `'warning'` as the first argument.
+
+## New Interfaces
+- Path: `lib/ansible/utils/display.py`
+- Name: `proxy_display`
+- Type: function
+- Input: method (callable)
+- Output: callable
+- Description: Decorator that intercepts calls to Display methods and proxies them through the queue when running in a forked worker process.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/utils/display.py — display (starts at line 340)
+```
+def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+        """ Display a message to the user
+
+        Note: msg *must* be a unicode string to prevent UnicodeError tracebacks.
+        """
+
+        if not isinstance(msg, str):
+            raise TypeError(f'Display message must be str, not: {msg.__class__.__name__}')
+
+        if self._final_q:
+            # If _final_q is set, that means we are in a WorkerProcess
+            # and instead of displaying messages directly from the fork
+            # we will proxy them through the queue
+            return self._final_q.send_display(msg, color=color, stderr=stderr,
+                                              screen_only=screen_only, log_only=log_only, newline=newline)
+
+        nocolor = msg
+
+        if not log_only:
+
+            has_newline = msg.endswith(u'\n')
+            if has_newline:
+                msg2 = msg[:-1]
+            else:
+                msg2 = msg
+
+            if color:
+                msg2 = stringc(msg2, color)
+
+            if has_newline or newline:
+                msg2 = msg2 + u'\n'
+
+            # Note: After Display() class is refactored need to update the log capture
+            # code in 'bin/ansible-connection' (and other relevant places).
+            if not stderr:
+                fileobj = sys.stdout
+            else:
+                fileobj = sys.stderr
+
+            with self._lock:
+                fileobj.write(msg2)
+
+            # With locks, and the fact that we aren't printing from forks
+            # just write, and let the system flush. Everything should come out peachy
+            # I've left this code for historical purposes, or in case we need to add this
+            # back at a later date. For now ``TaskQueueManager.cleanup`` will perform a
+            # final flush at shutdown.
+            # try:
+            #     fileobj.flush()
+            # except IOError as e:
+            #     # Ignore EPIPE in case fileobj has been prematurely closed, eg.
+            #     # when piping to "head -n1"
+            #     if e.errno != errno.EPIPE:
+            #         raise
+
+        if logger and not screen_only:
+            msg2 = nocolor.lstrip('\n')
+
+            lvl = logging.INFO
+            if color:
+                # set logger level based on color (not great)
+                try:
+                    lvl = color_to_log_level[color]
+                except KeyError:
+                    # this should not happen, but JIC
+                    raise AnsibleAssertionError('Invalid color supplied to display: %s' % color)
+            # actually log
+            logger.log(lvl, msg2)
+```
+
+### lib/ansible/executor/task_queue_manager.py — FinalQueue (starts at line 79)
+```
+class FinalQueue(multiprocessing.queues.SimpleQueue):
+    def __init__(self, *args, **kwargs):
+        kwargs['ctx'] = multiprocessing_context
+        super().__init__(*args, **kwargs)
+
+    def send_callback(self, method_name, *args, **kwargs):
+        self.put(
+            CallbackSend(method_name, *args, **kwargs),
+        )
+
+    def send_task_result(self, *args, **kwargs):
+        if isinstance(args[0], TaskResult):
+            tr = args[0]
+        else:
+            tr = TaskResult(*args, **kwargs)
+        self.put(
+            tr,
+        )
+
+    def send_display(self, *args, **kwargs):
+        self.put(
+            DisplaySend(*args, **kwargs),
+        )
+
+    def send_prompt(self, **kwargs):
+        self.put(
+            PromptSend(**kwargs),
+        )
+```
+
+### test/units/utils/test_display.py — test_Display_display_fork (starts at line 105)
+```
+def test_Display_display_fork():
+    def test():
+        queue = MagicMock()
+        display = Display()
+        display.set_queue(queue)
+        display.display('foo')
+        queue.send_display.assert_called_once_with(
+            'foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True
+        )
+
+    p = multiprocessing_context.Process(target=test)
+    p.start()
+    p.join()
+    assert p.exitcode == 0
+```
+
+### lib/ansible/plugins/strategy/__init__.py — results_thread_main (starts at line 113)
+```
+def results_thread_main(strategy):
+    while True:
+        try:
+            result = strategy._final_q.get()
+            if isinstance(result, StrategySentinel):
+                break
+            elif isinstance(result, DisplaySend):
+                display.display(*result.args, **result.kwargs)
+            elif isinstance(result, CallbackSend):
+                for arg in result.args:
+                    if isinstance(arg, TaskResult):
+                        strategy.normalize_task_result(arg)
+                        break
+                strategy._tqm.send_callback(result.method_name, *result.args, **result.kwargs)
+            elif isinstance(result, TaskResult):
+                strategy.normalize_task_result(result)
+                with strategy._results_lock:
+                    strategy._results.append(result)
+            elif isinstance(result, PromptSend):
+                try:
+                    value = display.prompt_until(
+                        result.prompt,
+                        private=result.private,
+                        seconds=result.seconds,
+                        complete_input=result.complete_input,
+                        interrupt_input=result.interrupt_input,
+                    )
+                except AnsibleError as e:
+                    value = e
+                except BaseException as e:
+                    # relay unexpected errors so bugs in display are reported and don't cause workers to hang
+                    try:
+                        raise AnsibleError(f"{e}") from e
+                    except AnsibleError as e:
+                        value = e
+                strategy._workers[result.worker_id].worker_queue.put(value)
+            else:
+                display.warning('Received an invalid object (%s) in the result queue: %r' % (type(result), result))
+        except (IOError, EOFError):
+            break
+        except queue.Empty:
+            pass
+```
+
+### lib/ansible/executor/process/worker.py — _run (starts at line 159)
+```
+def _run(self):
+        '''
+        Called when the process is started.  Pushes the result onto the
+        results queue. We also remove the host from the blocked hosts list, to
+        signify that they are ready for their next task.
+        '''
+
+        # import cProfile, pstats, StringIO
+        # pr = cProfile.Profile()
+        # pr.enable()
+
+        # Set the queue on Display so calls to Display.display are proxied over the queue
+        display.set_queue(self._final_q)
+
+        global current_worker
+        current_worker = self
+
+        try:
+            # execute the task and build a TaskResult from the result
+            display.debug("running TaskExecutor() for %s/%s" % (self._host, self._task))
+            executor_result = TaskExecutor(
+                self._host,
+                self._task,
+                self._task_vars,
+                self._play_context,
+                self._new_stdin,
+                self._loader,
+                self._shared_loader_obj,
+                self._final_q,
+                self._variable_manager,
+            ).run()
+
+            display.debug("done running TaskExecutor() for %s/%s [%s]" % (self._host, self._task, self._task._uuid))
+            self._host.vars = dict()
+            self._host.groups = []
+
+            # put the result on the result queue
+            display.debug("sending task result for task %s" % self._task._uuid)
+            try:
+                self._final_q.send_task_result(
+                    self._host.name,
+                    self._task._uuid,
+                    executor_result,
+                    task_fields=self._task.dump_attrs(),
+                )
+            except Exception as e:
+                display.debug(f'failed to send task result ({e}), sending surrogate result')
+                self._final_q.send_task_result(
+                    self._host.name,
+                    self._task._uuid,
+                    # Overriding the task result, to represent the failure
+                    {
+                        'failed': True,
+                        'msg': f'{e}',
+                        'exception': traceback.format_exc(),
+                    },
+                    # The failure pickling may have been caused by the task attrs, omit for safety
+                    {},
+                )
+            display.debug("done sending task result for task %s" % self._task._uuid)
+
+        except AnsibleConnectionFailure:
+            self._host.vars = dict()
+            self._host.groups = []
+            self._final_q.send_task_result(
+                self._host.name,
+                self._task._uuid,
+                dict(unreachable=True),
+                task_fields=self._task.dump_attrs(),
+            )
+
+        except Exception as e:
+            if not isinstance(e, (IOError, EOFError, KeyboardInterrupt, SystemExit)) or isinstance(e, TemplateNotFound):
+                try:
+                    self._host.vars = dict()
+                    self._host.groups = []
+                    self._final_q.send_task_result(
+                        self._host.name,
+                        self._task._uuid,
+                        dict(failed=True, exception=to_text(traceback.format_exc()), stdout=''),
+                        task_fields=self._task.dump_attrs(),
+                    )
+                except Exception:
+                    display.debug(u"WORKER EXCEPTION: %s" % to_text(e))
+                    display.debug(u"WORKER TRACEBACK: %s" % to_text(traceback.format_exc()))
+                finally:
+                    self._clean_up()
+
+        display.debug("WORKER PROCESS EXITING")
+
+        # pr.disable()
+        # s = StringIO.StringIO()
+        # sortby = 'time'
+        # ps = pstats.Stats(pr, stream=s).sort_stats(sortby)
+        # ps.print_stats()
+        # with open('worker_%06d.stats' % os.getpid(), 'w') as f:
+        #     f.write(s.getvalue())
+```
+
+### test/units/utils/test_display.py — test_Display_display_lock_fork (starts at line 129)
+```
+def test_Display_display_lock_fork(monkeypatch):
+    lock = MagicMock()
+    display = Display()
+    monkeypatch.setattr(display, '_lock', lock)
+    monkeypatch.setattr(display, '_final_q', MagicMock())
+    display.display('foo')
+    lock.__enter__.assert_not_called()
+```
+
+### lib/ansible/executor/task_queue_manager.py — send_display (starts at line 98)
+```
+def send_display(self, *args, **kwargs):
+        self.put(
+            DisplaySend(*args, **kwargs),
+        )
+```
+
+### lib/ansible/utils/display.py — Display (starts at line 256)
+```
+class Display(metaclass=Singleton):
+    def __init__(self, verbosity=0):
+
+        self._final_q = None
+
+        # NB: this lock is used to both prevent intermingled output between threads and to block writes during forks.
+        # Do not change the type of this lock or upgrade to a shared lock (eg multiprocessing.RLock).
+        self._lock = threading.RLock()
+
+        self.columns = None
+        self.verbosity = verbosity
+
+        # list of all deprecation messages to prevent duplicate display
+        self._deprecations = {}
+        self._warns = {}
+        self._errors = {}
+
+        self.b_cowsay = None
+        self.noncow = C.ANSIBLE_COW_SELECTION
+
+        self.set_cowsay_info()
+
+        if self.b_cowsay:
+            try:
+                cmd = subprocess.Popen([self.b_cowsay, "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                (out, err) = cmd.communicate()
+                if cmd.returncode:
+                    raise Exception
+                self.cows_available = {to_text(c) for c in out.split()}  # set comprehension
+                if C.ANSIBLE_COW_ACCEPTLIST and any(C.ANSIBLE_COW_ACCEPTLIST):
+                    self.cows_available = set(C.ANSIBLE_COW_ACCEPTLIST).intersection(self.cows_available)
+            except Exception:
+                # could not execute cowsay for some reason
+                self.b_cowsay = False
+
+        self._set_column_width()
+
+        try:
+            # NB: we're relying on the display singleton behavior to ensure this only runs once
+            _synchronize_textiowrapper(sys.stdout, self._lock)
+            _synchronize_textiowrapper(sys.stderr, self._lock)
+        except Exception as ex:
+            self.warning(f"failed to patch stdout/stderr for fork-safety: {ex}")
+
+        codecs.register_error('_replacing_warning_handler', self._replacing_warning_handler)
+        try:
+            sys.stdout.reconfigure(errors='_replacing_warning_handler')
+            sys.stderr.reconfigure(errors='_replacing_warning_handler')
+        except Exception as ex:
+            self.warning(f"failed to reconfigure stdout/stderr with custom encoding error handler: {ex}")
+
+        self.setup_curses = False
+    def _replacing_warning_handler(self, exception):
+        ...
+    def set_queue(self, queue):
+        ...
+    def set_cowsay_info(self):
+        ...
+    def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+        ...
+    def v(self, msg, host=None):
+        ...
+    def vv(self, msg, host=None):
+        ...
+    def vvv(self, msg, host=None):
+        ...
+    def vvvv(self, msg, host=None):
+        ...
+    def vvvvv(self, msg, host=None):
+        ...
+    def vvvvvv(self, msg, host=None):
+        ...
+    def debug(self, msg, host=None):
+        ...
+    def verbose(self, msg, host=None, caplevel=2):
+        ...
+    def get_deprecation_message(self, msg, version=None, removed=False, date=None, collection_name=None):
+        ...
+    def deprecated(self, msg, version=None, removed=False, date=None, collection_name=None):
+        ...
+    def warning(self, msg, formatted=False):
+        ...
+    def system_warning(self, msg):
+        ...
+    def banner(self, msg, color=None, cows=True):
+        ...
+    def banner_cowsay(self, msg, color=None):
+        ...
+    def error(self, msg, wrap_text=True):
+        ...
+    @staticmethod
+    def prompt(msg, private=False):
+        ...
+    def do_var_prompt(self, varname, private=True, prompt=None, encrypt=None, confirm=False, salt_size=None, salt=None, default=None, unsafe=None):
+        ...
+    def _set_column_width(self):
+        ...
+    def prompt_until(self, msg, private=False, seconds=None, interrupt_input=None, complete_input=None):
+        ...
+    def _read_non_blocking_stdin(
+        ...
+    @property
+    def _stdin(self):
+        ...
+    @property
+    def _stdin_fd(self):
+        ...
+    @property
+    def _stdout(self):
+        ...
+    @property
+    def _stdout_fd(self):
+        ...
+```
+
+### lib/ansible/utils/display.py — deprecated
+```
+def deprecated(self, msg, version=None, removed=False, date=None, collection_name=None):
+        if not removed and not C.DEPRECATION_WARNINGS:
+            return
+
+        message_text = self.get_deprecation_message(msg, version=version, removed=removed, date=date, collection_name=collection_name)
+
+        if removed:
+            raise AnsibleError(message_text)
+
+        wrapped = textwrap.wrap(message_text, self.columns, drop_whitespace=False)
+        message_text = "\n".join(wrapped) + "\n"
+
+        if message_text not in self._deprecations:
+            self.display(message_text.strip(), color=C.COLOR_DEPRECATE, stderr=True)
+            self._deprecations[message_text] = 1
+```
+
+### lib/ansible/utils/display.py — debug
+```
+def debug(self, msg, host=None):
+        if C.DEFAULT_DEBUG:
+            if host is None:
+                self.display("%6d %0.5f: %s" % (os.getpid(), time.time(), msg), color=C.COLOR_DEBUG)
+            else:
+                self.display("%6d %0.5f [%s]: %s" % (os.getpid(), time.time(), host, msg), color=C.COLOR_DEBUG)
+```
+
+### lib/ansible/utils/display.py — set_queue
+```
+def set_queue(self, queue):
+        """Set the _final_q on Display, so that we know to proxy display over the queue
+        instead of directly writing to stdout/stderr from forks
+
+        This is only needed in ansible.executor.process.worker:WorkerProcess._run
+        """
+        if multiprocessing_context.parent_process() is None:
+            raise RuntimeError('queue cannot be set in parent process')
+        self._final_q = queue
+```
+
+### lib/ansible/executor/task_queue_manager.py — <module>
+```
+# (c) 2012-2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 20-21 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @20) …
+import os
+import sys
+import tempfile
+import threading
+import time
+import typing as t
+import multiprocessing.queues
+
+from ansible import constants as C
+from ansible import context
+from ansible.errors import AnsibleError
+from ansible.executor.play_iterator import PlayIterator
+from ansible.executor.stats import AggregateStats
+from ansible.executor.task_result import TaskResult
+from ansible.module_utils.six import string_types
+from ansible.module_utils.common.text.converters import to_text, to_native
+from ansible.playbook.play_context import PlayContext
+from ansible.playbook.task import Task
+from ansible.plugins.loader import callback_loader, strategy_loader, module_loader
+from ansible.plugins.callback import CallbackBase
+from ansible.template import Templar
+from ansible.vars.hostvars import HostVars
+from ansible.vars.reserved import warn_if_reserved
+from ansible.utils.display import Display
+from ansible.utils.lock import lock_decorator
+from ansible.utils.multiprocessing import context as multiprocessing_context
+
+from dataclasses import dataclass
+# … lines 50-68 elided by DevLoops (extracted as separate symbols: __all__ [variable] @51, display [variable] @53, CallbackSend [ClassDef] @56, __init__ [FunctionDef] @57, DisplaySend [ClassDef] @63, __init__ [FunctionDef] @64) …
+@dataclass
+# … lines 70-470 elided by DevLoops (extracted as separate symbols: PromptSend [ClassDef] @70, private [variable] @73, seconds [variable] @74, interrupt_input [variable] @75, complete_input [variable] @76, FinalQueue [ClassDef] @79, __init__ [FunctionDef] @80, send_callback [FunctionDef] @84, +26 more) …
+```
+
+### lib/ansible/executor/task_queue_manager.py — CallbackSend
+```
+class CallbackSend:
+    def __init__(self, method_name, *args, **kwargs):
+        self.method_name = method_name
+        self.args = args
+        self.kwargs = kwargs
+```
+
+### lib/ansible/utils/display.py — <module>
+```
+# (c) 2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 19-20 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @19) …
+try:
+    import curses
+except ImportError:
+    HAS_CURSES = False
+else:
+    # this will be set to False if curses.setupterm() fails
+    HAS_CURSES = True
+
+import codecs
+import ctypes.util
+import fcntl
+import getpass
+import io
+import logging
+import os
+import random
+import subprocess
+import sys
+import termios
+import textwrap
+import threading
+import time
+import tty
+import typing as t
+
+from functools import wraps
+from struct import unpack, pack
+
+from ansible import constants as C
+from ansible.errors import AnsibleError, AnsibleAssertionError, AnsiblePromptInterrupt, AnsiblePromptNoninteractive
+from ansible.module_utils.common.text.converters import to_bytes, to_text
+from ansible.module_utils.six import text_type
+from ansible.utils.color import stringc
+from ansible.utils.multiprocessing import context as multiprocessing_context
+from ansible.utils.singleton import Singleton
+from ansible.utils.unsafe_proxy import wrap_var
+# … lines 57-146 elided by DevLoops (extracted as separate symbols: _LIBC [constant] @58, _LIBC.wcwidth.argtypes [variable] @59, _LIBC.wcswidth.argtypes [variable] @62, _MAX_INT [constant] @63, MOVE_TO_BOL [constant] @66, CLEAR_TO_EOL [constant] @67, get_text_width [FunctionDef] @70, FilterBlackList [ClassDef] @121, +5 more) …
+# TODO: make this a callback event instead
+if getattr(C, 'DEFAULT_LOG_PATH'):
+    path = C.DEFAULT_LOG_PATH
+    if path and (os.path.exists(path) and os.access(path, os.W_OK)) or os.access(os.path.dirname(path), os.W_OK):
+        # NOTE: level is kept at INFO to avoid security disclosures caused by certain libraries when using DEBUG
+        logging.basicConfig(filename=path, level=logging.INFO,  # DO NOT set to logging.DEBUG
+                            format='%(asctime)s p=%(process)d u=%(user)s n=%(name)s | %(message)s')
+
+        logger = logging.getLogger('ansible')
+        for handler in logging.root.handlers:
+            handler.addFilter(FilterBlackList(getattr(C, 'DEFAULT_LOG_FILTER', [])))
+            handler.addFilter(FilterUserInjector())
+    else:
+        print("[WARNING]: log file at %s is not writeable and we cannot create it, aborting\n" % path, file=sys.stderr)
+# … lines 161-749 elided by DevLoops (extracted as separate symbols: color_to_log_level [variable] @162, b_COW_PATHS [variable] @173, _synchronize_textiowrapper [FunctionDef] @181, setraw [FunctionDef] @200, clear_line [FunctionDef] @221, setup_prompt [FunctionDef] @226, setupterm [FunctionDef] @241, Display [ClassDef] @256, +29 more) …
+```
+
+### lib/ansible/utils/display.py — warning
+```
+def warning(self, msg, formatted=False):
+
+        if not formatted:
+            new_msg = "[WARNING]: %s" % msg
+            wrapped = textwrap.wrap(new_msg, self.columns)
+            new_msg = "\n".join(wrapped) + "\n"
+        else:
+            new_msg = "\n[WARNING]: \n%s" % msg
+
+        if new_msg not in self._warns:
+            self.display(new_msg, color=C.COLOR_WARN, stderr=True)
+            self._warns[new_msg] = 1
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- lib/ansible/utils/display.py `verbose`
+- lib/ansible/utils/display.py `do_var_prompt`
+- lib/ansible/utils/display.py `system_warning`
+- lib/ansible/utils/display.py `_stdout`
+- lib/ansible/executor/playbook_executor.py `run`
+
+## More code from the repository
+
+### lib/ansible/utils/display.py (the whole file, as it is now)
+An edit block of your previous turn named this file and could not be applied to it. Copy the SEARCH text of a new block from these lines.
+```
+# (c) 2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+from __future__ import (absolute_import, division, print_function)
+__metaclass__ = type
+
+try:
+    import curses
+except ImportError:
+    HAS_CURSES = False
+else:
+    # this will be set to False if curses.setupterm() fails
+    HAS_CURSES = True
+
+import codecs
+import ctypes.util
+import fcntl
+import getpass
+import io
+import logging
+import os
+import random
+import subprocess
+import sys
+import termios
+import textwrap
+import threading
+import time
+import tty
+import typing as t
+
+from functools import wraps
+from struct import unpack, pack
+
+from ansible import constants as C
+from ansible.errors import AnsibleError, AnsibleAssertionError, AnsiblePromptInterrupt, AnsiblePromptNoninteractive
+from ansible.module_utils.common.text.converters import to_bytes, to_text
+from ansible.module_utils.six import text_type
+from ansible.utils.color import stringc
+from ansible.utils.multiprocessing import context as multiprocessing_context
+from ansible.utils.singleton import Singleton
+from ansible.utils.unsafe_proxy import wrap_var
+
+_LIBC = ctypes.cdll.LoadLibrary(ctypes.util.find_library('c'))
+# Set argtypes, to avoid segfault if the wrong type is provided,
+# restype is assumed to be c_int
+_LIBC.wcwidth.argtypes = (ctypes.c_wchar,)
+_LIBC.wcswidth.argtypes = (ctypes.c_wchar_p, ctypes.c_int)
+# Max for c_int
+_MAX_INT = 2 ** (ctypes.sizeof(ctypes.c_int) * 8 - 1) - 1
+
+MOVE_TO_BOL = b'\r'
+CLEAR_TO_EOL = b'\x1b[K'
+
+
+def get_text_width(text):
+    """Function that utilizes ``wcswidth`` or ``wcwidth`` to determine the
+    number of columns used to display a text string.
+
+    We try first with ``wcswidth``, and fallback to iterating each
+    character and using wcwidth individually, falling back to a value of 0
+    for non-printable wide characters.
+    """
+    if not isinstance(text, text_type):
+        raise TypeError('get_text_width requires text, not %s' % type(text))
+
+    try:
+        width = _LIBC.wcswidth(text, _MAX_INT)
+    except ctypes.ArgumentError:
+        width = -1
+    if width != -1:
+        return width
+
+    width = 0
+    counter = 0
+    for c in text:
+        counter += 1
+        if c in (u'\x08', u'\x7f', u'\x94', u'\x1b'):
+            # A few characters result in a subtraction of length:
+            # BS, DEL, CCH, ESC
+            # ESC is slightly different in that it's part of an escape sequence, and
+            # while ESC is non printable, it's part of an escape sequence, which results
+            # in a single non printable length
+            width -= 1
+            counter -= 1
+            continue
+
+        try:
+            w = _LIBC.wcwidth(c)
+        except ctypes.ArgumentError:
+            w = -1
+        if w == -1:
+            # -1 signifies a non-printable character
+            # use 0 here as a best effort
+            w = 0
+        width += w
+
+    if width == 0 and counter:
+        raise EnvironmentError(
+            'get_text_width could not calculate text width of %r' % text
+        )
+
+    # It doesn't make sense to have a negative printable width
+    return width if width >= 0 else 0
+
+
+class FilterBlackList(logging.Filter):
+    def __init__(self, blacklist):
+        self.blacklist = [logging.Filter(name) for name in blacklist]
+
+    def filter(self, record):
+        return not any(f.filter(record) for f in self.blacklist)
+
+
+class FilterUserInjector(logging.Filter):
+    """
+    This is a filter which injects the current user as the 'user' attribute on each record. We need to add this filter
+    to all logger handlers so that 3rd party libraries won't print an exception due to user not being defined.
+    """
+
+    try:
+        username = getpass.getuser()
+    except KeyError:
+        # people like to make containers w/o actual valid passwd/shadow and use host uids
+        username = 'uid=%s' % os.getuid()
+
+    def filter(self, record):
+        record.user = FilterUserInjector.username
+        return True
+
+
+logger = None
+# TODO: make this a callback event instead
+if getattr(C, 'DEFAULT_LOG_PATH'):
+    path = C.DEFAULT_LOG_PATH
+    if path and (os.path.exists(path) and os.access(path, os.W_OK)) or os.access(os.path.dirname(path), os.W_OK):
+        # NOTE: level is kept at INFO to avoid security disclosures caused by certain libraries when using DEBUG
+        logging.basicConfig(filename=path, level=logging.INFO,  # DO NOT set to logging.DEBUG
+                            format='%(asctime)s p=%(process)d u=%(user)s n=%(name)s | %(message)s')
+
+        logger = logging.getLogger('ansible')
+        for handler in logging.root.handlers:
+            handler.addFilter(FilterBlackList(getattr(C, 'DEFAULT_LOG_FILTER', [])))
+            handler.addFilter(FilterUserInjector())
+    else:
+        print("[WARNING]: log file at %s is not writeable and we cannot create it, aborting\n" % path, file=sys.stderr)
+
+# map color to log levels
+color_to_log_level = {C.COLOR_ERROR: logging.ERROR,
+                      C.COLOR_WARN: logging.WARNING,
+                      C.COLOR_OK: logging.INFO,
+                      C.COLOR_SKIP: logging.WARNING,
+                      C.COLOR_UNREACHABLE: logging.ERROR,
+                      C.COLOR_DEBUG: logging.DEBUG,
+                      C.COLOR_CHANGED: logging.INFO,
+                      C.COLOR_DEPRECATE: logging.WARNING,
+                      C.COLOR_VERBOSE: logging.INFO}
+
+b_COW_PATHS = (
+    b"/usr/bin/cowsay",
+    b"/usr/games/cowsay",
+    b"/usr/local/bin/cowsay",  # BSD path for cowsay
+    b"/opt/local/bin/cowsay",  # MacPorts path for cowsay
+)
+
+
+def _synchronize_textiowrapper(tio, lock):
+    # Ensure that a background thread can't hold the internal buffer lock on a file object
+    # during a fork, which causes forked children to hang. We're using display's existing lock for
+    # convenience (and entering the lock before a fork).
+    def _wrap_with_lock(f, lock):
+        @wraps(f)
+        def locking_wrapper(*args, **kwargs):
+            with lock:
+                return f(*args, **kwargs)
+
+        return locking_wrapper
+
+    buffer = tio.buffer
+
+    # monkeypatching the underlying file-like object isn't great, but likely safer than subclassing
+    buffer.write = _wrap_with_lock(buffer.write, lock)
+    buffer.flush = _wrap_with_lock(buffer.flush, lock)
+
+
+def setraw(fd, when=termios.TCSAFLUSH):
+    """Put terminal into a raw mode.
+
+    Copied from ``tty`` from CPython 3.11.0, and modified to not remove OPOST from OFLAG
+
+    OPOST is kept to prevent an issue with multi line prompts from being corrupted now that display
+    is proxied via the queue from forks. The problem is a race condition, in that we proxy the display
+    over the fork, but before it can be displayed, this plugin will have continued executing, potentially
+    setting stdout and stdin to raw which remove output post processing that commonly converts NL to CRLF
+    """
+    mode = termios.tcgetattr(fd)
+    mode[tty.IFLAG] = mode[tty.IFLAG] & ~(termios.BRKINT | termios.ICRNL | termios.INPCK | termios.ISTRIP | termios.IXON)
+    mode[tty.OFLAG] = mode[tty.OFLAG] & ~(termios.OPOST)
+    mode[tty.CFLAG] = mode[tty.CFLAG] & ~(termios.CSIZE | termios.PARENB)
+    mode[tty.CFLAG] = mode[tty.CFLAG] | termios.CS8
+    mode[tty.LFLAG] = mode[tty.LFLAG] & ~(termios.ECHO | termios.ICANON | termios.IEXTEN | termios.ISIG)
+    mode[tty.CC][termios.VMIN] = 1
+    mode[tty.CC][termios.VTIME] = 0
+    termios.tcsetattr(fd, when, mode)
+
+
+def clear_line(stdout):
+    stdout.write(b'\x1b[%s' % MOVE_TO_BOL)
+    stdout.write(b'\x1b[%s' % CLEAR_TO_EOL)
+
+
+def setup_prompt(stdin_fd, stdout_fd, seconds, echo):
+    # type: (int, int, int, bool) -> None
+    setraw(stdin_fd)
+
+    # Only set stdout to raw mode if it is a TTY. This is needed when redirecting
+    # stdout to a file since a file cannot be set to raw mode.
+    if os.isatty(stdout_fd):
+        setraw(stdout_fd)
+
+    if echo:
+        new_settings = termios.tcgetattr(stdin_fd)
+        new_settings[3] = new_settings[3] | termios.ECHO
+        termios.tcsetattr(stdin_fd, termios.TCSANOW, new_settings)
+
+
+def setupterm():
+    # Nest the try except since curses.error is not available if curses did not import
+    try:
+        curses.setupterm()
+    except (curses.error, TypeError, io.UnsupportedOperation):
+        global HAS_CURSES
+        HAS_CURSES = False
+    else:
+        global MOVE_TO_BOL
+        global CLEAR_TO_EOL
+        # curses.tigetstr() returns None in some circumstances
+        MOVE_TO_BOL = curses.tigetstr('cr') or MOVE_TO_BOL
+        CLEAR_TO_EOL = curses.tigetstr('el') or CLEAR_TO_EOL
+
+
+class Display(metaclass=Singleton):
+
+    def __init__(self, verbosity=0):
+
+        self._final_q = None
+
+        # NB: this lock is used to both prevent intermingled output between threads and to block writes during forks.
+        # Do not change the type of this lock or upgrade to a shared lock (eg multiprocessing.RLock).
+        self._lock = threading.RLock()
+
+        self.columns = None
+        self.verbosity = verbosity
+
+        # list of all deprecation messages to prevent duplicate display
+        self._deprecations = {}
+        self._warns = {}
+        self._errors = {}
+
+        self.b_cowsay = None
+        self.noncow = C.ANSIBLE_COW_SELECTION
+
+        self.set_cowsay_info()
+
+        if self.b_cowsay:
+            try:
+                cmd = subprocess.Popen([self.b_cowsay, "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                (out, err) = cmd.communicate()
+                if cmd.returncode:
+                    raise Exception
+                self.cows_available = {to_text(c) for c in out.split()}  # set comprehension
+                if C.ANSIBLE_COW_ACCEPTLIST and any(C.ANSIBLE_COW_ACCEPTLIST):
+                    self.cows_available = set(C.ANSIBLE_COW_ACCEPTLIST).intersection(self.cows_available)
+            except Exception:
+                # could not execute cowsay for some reason
+                self.b_cowsay = False
+
+        self._set_column_width()
+
+        try:
+            # NB: we're relying on the display singleton behavior to ensure this only runs once
+            _synchronize_textiowrapper(sys.stdout, self._lock)
+            _synchronize_textiowrapper(sys.stderr, self._lock)
+        except Exception as ex:
+            self.warning(f"failed to patch stdout/stderr for fork-safety: {ex}")
+
+        codecs.register_error('_replacing_warning_handler', self._replacing_warning_handler)
+        try:
+            sys.stdout.reconfigure(errors='_replacing_warning_handler')
+            sys.stderr.reconfigure(errors='_replacing_warning_handler')
+        except Exception as ex:
+            self.warning(f"failed to reconfigure stdout/stderr with custom encoding error handler: {ex}")
+
+        self.setup_curses = False
+
+    def _replacing_warning_handler(self, exception):
+        # TODO: This should probably be deferred until after the current display is completed
+        #       this will require some amount of new functionality
+        self.deprecated(
+            'Non UTF-8 encoded data replaced with "?" while displaying text to stdout/stderr, this is temporary and will become an error',
+            version='2.18',
+        )
+        return '?', exception.end
+
+    def set_queue(self, queue):
+        """Set the _final_q on Display, so that we know to proxy display over the queue
+        instead of directly writing to stdout/stderr from forks
+
+        This is only needed in ansible.executor.process.worker:WorkerProcess._run
+        """
+        if multiprocessing_context.parent_process() is None:
+            raise RuntimeError('queue cannot be set in parent process')
+        self._final_q = queue
+
+    def set_cowsay_info(self):
+        if C.ANSIBLE_NOCOWS:
+            return
+
+        if C.ANSIBLE_COW_PATH:
+            self.b_cowsay = C.ANSIBLE_COW_PATH
+        else:
+            for b_cow_path in b_COW_PATHS:
+                if os.path.exists(b_cow_path):
+                    self.b_cowsay = b_cow_path
+
+    @proxy_display
+    def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+        """ Display a message to the user
+
+        Note: msg *must* be a unicode string to prevent UnicodeError tracebacks.
+        """
+
+        if not isinstance(msg, str):
+            raise TypeError(f'Display message must be str, not: {msg.__class__.__name__}')
+
+        nocolor = msg
+
+        if not log_only:
+
+            has_newline = msg.endswith(u'\n')
+            if has_newline:
+                msg2 = msg[:-1]
+            else:
+                msg2 = msg
+
+            if color:
+                msg2 = stringc(msg2, color)
+
+            if has_newline or newline:
+                msg2 = msg2 + u'\n'
+
+            # Note: After Display() class is refactored need to update the log capture
+            # code in 'bin/ansible-connection' (and other relevant places).
+            if not stderr:
+                fileobj = sys.stdout
+            else:
+                fileobj = sys.stderr
+
+            with self._lock:
+                fileobj.write(msg2)
+
+            # With locks, and the fact that we aren't printing from forks
+            # just write, and let the system flush. Everything should come out peachy
+            # I've left this code for historical purposes, or in case we need to add this
+            # back at a later date. For now ``TaskQueueManager.cleanup`` will perform a
+            # final flush at shutdown.
+            # try:
+            #     fileobj.flush()
+            # except IOError as e:
+            #     # Ignore EPIPE in case fileobj has been prematurely closed, eg.
+            #     # when piping to "head -n1"
+            #     if e.errno != errno.EPIPE:
+            #         raise
+
+        if logger and not screen_only:
+            msg2 = nocolor.lstrip('\n')
+
+            lvl = logging.INFO
+            if color:
+                # set logger level based on color (not great)
+                try:
+                    lvl = color_to_log_level[color]
+                except KeyError:
+                    # this should not happen, but JIC
+                    raise AnsibleAssertionError('Invalid color supplied to display: %s' % color)
+            # actually log
+            logger.log(lvl, msg2)
+
+    def v(self, msg, host=None):
+        return self.verbose(msg, host=host, caplevel=0)
+
+    def vv(self, msg, host=None):
+        return self.verbose(msg, host=host, caplevel=1)
+
+    def vvv(self, msg, host=None):
+        return self.verbose(msg, host=host, caplevel=2)
+
+    def vvvv(self, msg, host=None):
+        return self.verbose(msg, host=host, caplevel=3)
+
+    def vvvvv(self, msg, host=None):
+        return self.verbose(msg, host=host, caplevel=4)
+
+    def vvvvvv(self, msg, host=None):
+        return self.verbose(msg, host=host, caplevel=5)
+
+    def debug(self, msg, host=None):
+        if C.DEFAULT_DEBUG:
+            if host is None:
+                self.display("%6d %0.5f: %s" % (os.getpid(), time.time(), msg), color=C.COLOR_DEBUG)
+            else:
+                self.display("%6d %0.5f [%s]: %s" % (os.getpid(), time.time(), host, msg), color=C.COLOR_DEBUG)
+
+    def verbose(self, msg, host=None, caplevel=2):
+
+        to_stderr = C.VERBOSE_TO_STDERR
+        if self.verbosity > caplevel:
+            if host is None:
+                self.display(msg, color=C.COLOR_VERBOSE, stderr=to_stderr)
+            else:
+                self.display("<%s> %s" % (host, msg), color=C.COLOR_VERBOSE, stderr=to_stderr)
+
+    def get_deprecation_message(self, msg, version=None, removed=False, date=None, collection_name=None):
+        ''' used to print out a deprecation message.'''
+        msg = msg.strip()
+        if msg and msg[-1] not in ['!', '?', '.']:
+            msg += '.'
+
+        if collection_name == 'ansible.builtin':
+            collection_name = 'ansible-core'
+
+        if removed:
+            header = '[DEPRECATED]: {0}'.format(msg)
+            removal_fragment = 'This feature was removed'
+            help_text = 'Please update your playbooks.'
+        else:
+            header = '[DEPRECATION WARNING]: {0}'.format(msg)
+            removal_fragment = 'This feature will be removed'
+            # FUTURE: make this a standalone warning so it only shows up once?
+            help_text = 'Deprecation warnings can be disabled by setting deprecation_warnings=False in ansible.cfg.'
+
+        if collection_name:
+            from_fragment = 'from {0}'.format(collection_name)
+        else:
+            from_fragment = ''
+
+        if date:
+            when = 'in a release after {0}.'.format(date)
+        elif version:
+            when = 'in version {0}.'.format(version)
+        else:
+            when = 'in a future release.'
+
+        message_text = ' '.join(f for f in [header, removal_fragment, from_fragment, when, help_text] if f)
+
+        return message_text
+
+    def deprecated(self, msg, version=None, removed=False, date=None, collection_name=None):
+        if not removed and not C.DEPRECATION_WARNINGS:
+            return
+
+        message_text = self.get_deprecation_message(msg, version=version, removed=removed, date=date, collection_name=collection_name)
+
+        if removed:
+            raise AnsibleError(message_text)
+
+        wrapped = textwrap.wrap(message_text, self.columns, drop_whitespace=False)
+        message_text = "\n".join(wrapped) + "\n"
+
+        if message_text not in self._deprecations:
+            self.display(message_text.strip(), color=C.COLOR_DEPRECATE, stderr=True)
+            self._deprecations[message_text] = 1
+
+    @proxy_display
+    def warning(self, msg, formatted=False):
+
+        if not formatted:
+            new_msg = "[WARNING]: %s" % msg
+            wrapped = textwrap.wrap(new_msg, self.columns)
+            new_msg = "\n".join(wrapped) + "\n"
+        else:
+            new_msg = "\n[WARNING]: \n%s" % msg
+
+        if new_msg not in self._warns:
+            self.display(new_msg, color=C.COLOR_WARN, stderr=True)
+            self._warns[new_msg] = 1
+
+    def system_warning(self, msg):
+        if C.SYSTEM_WARNINGS:
+            self.warning(msg)
+
+    def banner(self, msg, color=None, cows=True):
+        '''
+        Prints a header-looking line with cowsay or stars with length depending on terminal width (3 minimum)
+        '''
+        msg = to_text(msg)
+
+        if self.b_cowsay and cows:
+            try:
+                self.banner_cowsay(msg)
+                return
+            except OSError:
+                self.warning("somebody cleverly deleted cowsay or something during the PB run.  heh.")
+
+        msg = msg.strip()
+        try:
+            star_len = self.columns - get_text_width(msg)
+        except EnvironmentError:
+            star_len = self.columns - len(msg)
+        if star_len <= 3:
+            star_len = 3
+        stars = u"*" * star_len
+        self.display(u"\n%s %s" % (msg, stars), color=color)
+
+    def banner_cowsay(self, msg, color=None):
+        if u": [" in msg:
+            msg = msg.replace(u"[", u"")
+            if msg.endswith(u"]"):
+                msg = msg[:-1]
+        runcmd = [self.b_cowsay, b"-W", b"60"]
+        if self.noncow:
+            thecow = self.noncow
+            if thecow == 'random':
+                thecow = random.choice(list(self.cows_available))
+            runcmd.append(b'-f')
+            runcmd.append(to_bytes(thecow))
+        runcmd.append(to_bytes(msg))
+        cmd = subprocess.Popen(runcmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        (out, err) = cmd.communicate()
+        self.display(u"%s\n" % to_text(out), color=color)
+
+    def error(self, msg, wrap_text=True):
+        if wrap_text:
+            new_msg = u"\n[ERROR]: %s" % msg
+            wrapped = textwrap.wrap(new_msg, self.columns)
+            new_msg = u"\n".join(wrapped) + u"\n"
+        else:
+            new_msg = u"ERROR! %s" % msg
+        if new_msg not in self._errors:
+            self.display(new_msg, color=C.COLOR_ERROR, stderr=True)
+            self._errors[new_msg] = 1
+
+    @staticmethod
+    def prompt(msg, private=False):
+        if private:
+            return getpass.getpass(msg)
+        else:
+            return input(msg)
+
+    def do_var_prompt(self, varname, private=True, prompt=None, encrypt=None, confirm=False, salt_size=None, salt=None, default=None, unsafe=None):
+
+        result = None
+        if sys.__stdin__.isatty():
+
+            do_prompt = self.prompt
+
+            if prompt and default is not None:
+                msg = "%s [%s]: " % (prompt, default)
+            elif prompt:
+                msg = "%s: " % prompt
+            else:
+                msg = 'input for %s: ' % varname
+
+            if confirm:
+                while True:
+                    result = do_prompt(msg, private)
+                    second = do_prompt("confirm " + msg, private)
+                    if result == second:
+                        break
+                    self.display("***** VALUES ENTERED DO NOT MATCH ****")
+            else:
+                result = do_prompt(msg, private)
+        else:
+            result = None
+            self.warning("Not prompting as we are not in interactive mode")
+
+        # if result is false and default is not None
+        if not result and default is not None:
+            result = default
+
+        if encrypt:
+            # Circular import because encrypt needs a display class
+            from ansible.utils.encrypt import do_encrypt
+            result = do_encrypt(result, encrypt, salt_size, salt)
+
+        # handle utf-8 chars
+        result = to_text(result, errors='surrogate_or_strict')
+
+        if unsafe:
+            result = wrap_var(result)
+        return result
+
+    def _set_column_width(self):
+        if os.isatty(1):
+            tty_size = unpack('HHHH', fcntl.ioctl(1, termios.TIOCGWINSZ, pack('HHHH', 0, 0, 0, 0)))[1]
+        else:
+            tty_size = 0
+        self.columns = max(79, tty_size - 1)
+
+    def prompt_until(self, msg, private=False, seconds=None, interrupt_input=None, complete_input=None):
+        if self._final_q:
+            from ansible.executor.process.worker import current_worker
+            self._final_q.send_prompt(
+                worker_id=current_worker.worker_id, prompt=msg, private=private, seconds=seconds,
+                interrupt_input=interrupt_input, complete_input=complete_input
+            )
+            return current_worker.worker_queue.get()
+
+        if HAS_CURSES and not self.setup_curses:
+            setupterm()
+            self.setup_curses = True
+
+        if (
+            self._stdin_fd is None
+            or not os.isatty(self._stdin_fd)
+            # Compare the current process group to the process group associated
+            # with terminal of the given file descriptor to determine if the process
+            # is running in the background.
+            or os.getpgrp() != os.tcgetpgrp(self._stdin_fd)
+        ):
+            raise AnsiblePromptNoninteractive('stdin is not interactive')
+
+        # When seconds/interrupt_input/complete_input are all None, this does mostly the same thing as input/getpass,
+        # but self.prompt may raise a KeyboardInterrupt, which must be caught in the main thread.
+        # If the main thread handled this, it would also need to send a newline to the tty of any hanging pids.
+        # if seconds is None and interrupt_input is None and complete_input is None:
+        #     try:
+        #         return self.prompt(msg, private=private)
+        #     except KeyboardInterrupt:
+        #         # can't catch in the results_thread_main daemon thread
+        #         raise AnsiblePromptInterrupt('user interrupt')
+
+        self.display(msg)
+        result = b''
+        with self._lock:
+            original_stdin_settings = termios.tcgetattr(self._stdin_fd)
+            try:
+                setup_prompt(self._stdin_fd, self._stdout_fd, seconds, not private)
+
+                # flush the buffer to make sure no previous key presses
+                # are read in below
+                termios.tcflush(self._stdin, termios.TCIFLUSH)
+
+                # read input 1 char at a time until the optional timeout or complete/interrupt condition is met
+                return self._read_non_blocking_stdin(echo=not private, seconds=seconds, interrupt_input=interrupt_input, complete_input=complete_input)
+            finally:
+                # restore the old settings for the duped stdin stdin_fd
+                termios.tcsetattr(self._stdin_fd, termios.TCSADRAIN, original_stdin_settings)
+
+    def _read_non_blocking_stdin(
+        self,
+        echo=False,  # type: bool
+        seconds=None,  # type: int
+        interrupt_input=None,  # type: t.Iterable[bytes]
+        complete_input=None,  # type: t.Iterable[bytes]
+    ):  # type: (...) -> bytes
+
+        if self._final_q:
+            raise NotImplementedError
+
+        if seconds is not None:
+            start = time.time()
+        if interrupt_input is None:
+            try:
+                interrupt = termios.tcgetattr(sys.stdin.buffer.fileno())[6][termios.VINTR]
+            except Exception:
+                interrupt = b'\x03'  # value for Ctrl+C
+
+        try:
+            backspace_sequences = [termios.tcgetattr(self._stdin_fd)[6][termios.VERASE]]
+        except Exception:
+            # unsupported/not present, use default
+            backspace_sequences = [b'\x7f', b'\x08']
+
+        result_string = b''
+        while seconds is None or (time.time() - start < seconds):
+            key_pressed = None
+            try:
+                os.set_blocking(self._stdin_fd, False)
+                while key_pressed is None and (seconds is None or (time.time() - start < seconds)):
+                    key_pressed = self._stdin.read(1)
+            finally:
+                os.set_blocking(self._stdin_fd, True)
+                if key_pressed is None:
+                    key_pressed = b''
+
+            if (interrupt_input is None and key_pressed == interrupt) or (interrupt_input is not None and key_pressed.lower() in interrupt_input):
+                clear_line(self._stdout)
+                raise AnsiblePromptInterrupt('user interrupt')
+            if (complete_input is None and key_pressed in (b'\r', b'\n')) or (complete_input is not None and key_pressed.lower() in complete_input):
+                clear_line(self._stdout)
+                break
+            elif key_pressed in backspace_sequences:
+                clear_line(self._stdout)
+                result_string = result_string[:-1]
+                if echo:
+                    self._stdout.write(result_string)
+                self._stdout.flush()
+            else:
+                result_string += key_pressed
+        return result_string
+
+    @property
+    def _stdin(self):
+        if self._final_q:
+            raise NotImplementedError
+        try:
+            return sys.stdin.buffer
+        except AttributeError:
+            return None
+
+    @property
+    def _stdin_fd(self):
+        try:
+            return self._stdin.fileno()
+        except (ValueError, AttributeError):
+            return None
+
+    @property
+    def _stdout(self):
+        if self._final_q:
+            raise NotImplementedError
+        return sys.stdout.buffer
+
+    @property
+    def _stdout_fd(self):
+        try:
+            return self._stdout.fileno()
+        except (ValueError, AttributeError):
+            return None
+
+```
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/lib/ansible/executor/task_queue_manager.py b/lib/ansible/executor/task_queue_manager.py
+index 670a14b..3bbf3d5 100644
+--- a/lib/ansible/executor/task_queue_manager.py
++++ b/lib/ansible/executor/task_queue_manager.py
+@@ -61,7 +61,8 @@ class CallbackSend:
+ 
+ 
+ class DisplaySend:
+-    def __init__(self, *args, **kwargs):
++    def __init__(self, method, *args, **kwargs):
++        self.method = method
+         self.args = args
+         self.kwargs = kwargs
+ 
+@@ -95,9 +96,9 @@ class FinalQueue(multiprocessing.queues.SimpleQueue):
+             tr,
+         )
+ 
+-    def send_display(self, *args, **kwargs):
++    def send_display(self, method, *args, **kwargs):
+         self.put(
+-            DisplaySend(*args, **kwargs),
++            DisplaySend(method, *args, **kwargs),
+         )
+ 
+     def send_prompt(self, **kwargs):
+diff --git a/lib/ansible/plugins/strategy/__init__.py b/lib/ansible/plugins/strategy/__init__.py
+index dde7f9f..b86d5aa 100644
+--- a/lib/ansible/plugins/strategy/__init__.py
++++ b/lib/ansible/plugins/strategy/__init__.py
+@@ -117,7 +117,8 @@ def results_thread_main(strategy):
+             if isinstance(result, StrategySentinel):
+                 break
+             elif isinstance(result, DisplaySend):
+-                display.display(*result.args, **result.kwargs)
++                dmethod = getattr(display, result.method)
++                dmethod(*result.args, **result.kwargs)
+             elif isinstance(result, CallbackSend):
+                 for arg in result.args:
+                     if isinstance(arg, TaskResult):
+diff --git a/lib/ansible/utils/display.py b/lib/ansible/utils/display.py
+index 2311120..a28de84 100644
+--- a/lib/ansible/utils/display.py
++++ b/lib/ansible/utils/display.py
+@@ -337,6 +337,7 @@ class Display(metaclass=Singleton):
+                 if os.path.exists(b_cow_path):
+                     self.b_cowsay = b_cow_path
+ 
++    @proxy_display
+     def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+         """ Display a message to the user
+ 
+@@ -346,13 +347,6 @@ class Display(metaclass=Singleton):
+         if not isinstance(msg, str):
+             raise TypeError(f'Display message must be str, not: {msg.__class__.__name__}')
+ 
+-        if self._final_q:
+-            # If _final_q is set, that means we are in a WorkerProcess
+-            # and instead of displaying messages directly from the fork
+-            # we will proxy them through the queue
+-            return self._final_q.send_display(msg, color=color, stderr=stderr,
+-                                              screen_only=screen_only, log_only=log_only, newline=newline)
+-
+         nocolor = msg
+ 
+         if not log_only:
+@@ -491,6 +485,7 @@ class Display(metaclass=Singleton):
+             self.display(message_text.strip(), color=C.COLOR_DEPRECATE, stderr=True)
+             self._deprecations[message_text] = 1
+ 
++    @proxy_display
+     def warning(self, msg, formatted=False):
+ 
+         if not formatted:
+
+
+## What a check of these changes found
+
+These edit blocks of your previous turn could not be applied, so their change is not in the diff above:
+- lib/ansible/utils/display.py: The SEARCH text was not found in the file. The SEARCH text began: class Display(metaclass=Singleton):
+
+Tests that were already in the repository and touch the files you changed were run on the original code and on the code as it is now. These tests passed on the original code and do not pass now:
+- test/units/cli/test_console.py::TestConsoleCLI::test_helpdefault
+- test/units/cli/test_console.py::TestConsoleCLI::test_module_args
+- test/units/cli/test_console.py::TestConsoleCLI::test_parse
+- test/units/cli/test_galaxy.py::test_collection_build[collection_skeleton0]
+- test/units/cli/test_galaxy.py::test_collection_default[collection_skeleton0]
+- test/units/cli/test_galaxy.py::test_collection_install_custom_server
+- test/units/cli/test_galaxy.py::test_collection_install_force
+- test/units/cli/test_galaxy.py::test_collection_install_force_deps
+- test/units/cli/test_galaxy.py::test_collection_install_ignore
+- test/units/cli/test_galaxy.py::test_collection_install_ignore_certs
+- test/units/cli/test_galaxy.py::test_collection_install_name_and_requirements_fail
+- test/units/cli/test_galaxy.py::test_collection_install_no_deps
+- test/units/cli/test_galaxy.py::test_collection_install_no_name_and_requirements_fail
+- test/units/cli/test_galaxy.py::test_collection_install_with_relative_path
+- test/units/cli/test_galaxy.py::test_collection_install_with_unexpanded_path
+- test/units/cli/test_galaxy.py::test_collection_install_with_url
+- test/units/cli/test_galaxy.py::test_collection_skeleton[collection_skeleton0]
+- test/units/cli/test_galaxy.py::test_install_collection_with_roles[\ncollections:\n- namespace.name\nroles:\n- namespace.name\n]
+- test/units/cli/test_galaxy.py::test_install_explicit_role_with_collections[\ncollections:\n- namespace.name\nroles:\n- namespace.name\n]
+- test/units/cli/test_galaxy.py::test_install_implicit_role_with_collections[\ncollections:\n- namespace.name\nroles:\n- namespace.name\n]
+- test/units/cli/test_galaxy.py::test_install_role_with_collections_and_path[\ncollections:\n- namespace.name\nroles:\n- namespace.name\n]
+- test/units/cli/test_galaxy.py::test_invalid_collection_name_init[]
+- test/units/cli/test_galaxy.py::test_invalid_collection_name_init[hypen-ns.collection]
+- test/units/cli/test_galaxy.py::test_invalid_collection_name_init[invalid]
+- test/units/cli/test_galaxy.py::test_invalid_collection_name_init[ns.collection.weird]
+- test/units/cli/test_galaxy.py::test_invalid_collection_name_init[ns.hyphen-collection]
+- test/units/cli/test_galaxy.py::test_invalid_collection_name_install[-]
+- test/units/cli/test_galaxy.py::test_invalid_collection_name_install[hypen-ns.collection-hypen-ns.collection]
+- test/units/cli/test_galaxy.py::test_invalid_collection_name_install[invalid-invalid]
+- test/units/cli/test_galaxy.py::test_invalid_collection_name_install[invalid:1.0.0-invalid]
+- test/units/cli/test_galaxy.py::test_invalid_collection_name_install[ns.collection.weird-ns.collection.weird]
+- test/units/cli/test_galaxy.py::test_invalid_collection_name_install[ns.hyphen-collection-ns.hyphen-collection]
+- test/units/cli/test_galaxy.py::test_invalid_skeleton_path
+- test/units/cli/test_galaxy.py::test_parse_requirements[\ncollections:\n- name: namespace.collection1\n- name: namespace.collection2\n]
+- test/units/cli/test_galaxy.py::test_parse_requirements[\ncollections:\n- namespace.collection1\n- namespace.collection2\n]
+- test/units/cli/test_galaxy.py::test_parse_requirements_file_that_doesnt_exist[None]
+- test/units/cli/test_galaxy.py::test_parse_requirements_file_that_isnt_yaml[not a valid yml file: hi: world]
+- test/units/cli/test_galaxy.py::test_parse_requirements_in_older_format_illega[\n# Older role based requirements.yml\n- galaxy.role\n- anotherrole\n]
+- test/units/cli/test_galaxy.py::test_parse_requirements_roles_with_include[\n- username.included_role\n- src: https://github.com/user/repo\n]
+- test/units/cli/test_galaxy.py::test_parse_requirements_roles_with_include_missing[\n- username.role\n- include: missing.yml\n]
+- test/units/cli/test_galaxy.py::test_parse_requirements_with_collection_source[\ncollections:\n- name: namespace.collection\n- name: namespace2.collection2\n  source: https://galaxy-dev.ansible.com/\n- name: namespace3.collection3\n  source: server\n]
+- test/units/cli/test_galaxy.py::test_parse_requirements_with_extra_info[\ncollections:\n- name: namespace.collection1\n  version: ">=1.0.0,<=2.0.0"\n  source: https://galaxy-dev.ansible.com\n- namespace.collection2]
+- test/units/cli/test_galaxy.py::test_parse_requirements_with_roles_and_collections[\nroles:\n- username.role_name\n- src: username2.role_name2\n- src: ssh://github.com/user/repo\n  scm: git\n\ncollections:\n- namespace.collection2\n]
+- test/units/cli/test_galaxy.py::test_parse_requirements_without_mandatory_name_key[\ncollections:\n- version: 1.0.0\n]
+- test/units/cli/test_galaxy.py::test_verbosity_arguments[cli_args0-0]
+- test/units/cli/test_galaxy.py::test_verbosity_arguments[cli_args1-3]
+- test/units/cli/test_galaxy.py::test_verbosity_arguments[cli_args2-2]
+- test/units/executor/test_task_queue_manager_callbacks.py::TestTaskQueueManagerCallbacks::test_task_queue_manager_callbacks_v2_playbook_on_start
+- test/units/executor/test_task_queue_manager_callbacks.py::TestTaskQueueManagerCallbacks::test_task_queue_manager_callbacks_v2_playbook_on_start_wrapped
+- test/units/galaxy/test_api.py::test_api_basic_auth_no_password
+- test/units/galaxy/test_api.py::test_api_basic_auth_password
+- test/units/galaxy/test_api.py::test_api_dont_override_auth_header
+- test/units/galaxy/test_api.py::test_api_no_auth
+- test/units/galaxy/test_api.py::test_api_no_auth_but_required
+- test/units/galaxy/test_api.py::test_api_token_auth
+- test/units/galaxy/test_api.py::test_api_token_auth_with_token_type
+- test/units/galaxy/test_api.py::test_api_token_auth_with_v2_url
+- test/units/galaxy/test_api.py::test_api_token_auth_with_v3_url
+- test/units/galaxy/test_api.py::test_cache_complete_pagination
+- test/units/galaxy/test_api.py::test_cache_complete_pagination_v3
+- test/units/galaxy/test_api.py::test_cache_flaky_pagination
+- test/units/galaxy/test_api.py::test_cache_id[http://hostname/path-hostname:]
+- test/units/galaxy/test_api.py::test_cache_id[http://hostname:80/path-hostname:80]
+- test/units/galaxy/test_api.py::test_cache_id[https://testing.com:1234-testing.com:1234]
+- test/units/galaxy/test_api.py::test_cache_id[https://testing.com:invalid-testing.com:]
+- test/units/galaxy/test_api.py::test_cache_id[https://username:password@testing.com/path-testing.com:]
+- test/units/galaxy/test_api.py::test_cache_id[https://username:password@testing.com:443/path-testing.com:443]
+- test/units/galaxy/test_api.py::test_cache_invalid_cache_content[[]]
+- test/units/galaxy/test_api.py::test_cache_invalid_cache_content[]
+- test/units/galaxy/test_api.py::test_cache_invalid_cache_content[value]
+- test/units/galaxy/test_api.py::test_cache_invalid_cache_content[{"de" "finit" "ely" ['invalid"]}]
+- test/units/galaxy/test_api.py::test_cache_invalid_cache_content[{"version": 2, "key": "\xc5\xd1\u015a\xcc\u03b2\u0141\xc8"}]
+- test/units/galaxy/test_api.py::test_cache_invalid_cache_content[{"version": 2, "test": "json"}]
+- test/units/galaxy/test_api.py::test_clear_cache
+- test/units/galaxy/test_api.py::test_clear_cache_with_no_cache
+- test/units/galaxy/test_api.py::test_existing_cache
+- test/units/galaxy/test_api.py::test_get_available_api_versions
+- test/units/galaxy/test_api.py::test_get_collection_signatures[v2-None-None-2.1.13]
+- test/units/galaxy/test_api.py::test_get_collection_signatures[v3-Bearer-token_ins1-1.0.0]
+- test/units/galaxy/test_api.py::test_get_collection_signatures_backwards_compat[v2-None-None-2.1.13]
+- test/units/galaxy/test_api.py::test_get_collection_signatures_backwards_compat[v3-Bearer-token_ins1-1.0.0]
+- test/units/galaxy/test_api.py::test_get_collection_version_metadata_no_version[v2-None-v2.1.13-None]
+- test/units/galaxy/test_api.py::test_get_collection_version_metadata_no_version[v3-Bearer-v1.0.0-token_ins1]
+- test/units/galaxy/test_api.py::test_get_collection_versions[v2-None-None-response0]
+- test/units/galaxy/test_api.py::test_get_collection_versions[v3-Bearer-token_ins1-response1]
+- test/units/galaxy/test_api.py::test_get_collection_versions_pagination[v2-None-None-responses0]
+- test/units/galaxy/test_api.py::test_get_collection_versions_pagination[v3-Bearer-token_ins1-responses1]
+- test/units/galaxy/test_api.py::test_get_role_versions_pagination[responses0]
+- test/units/galaxy/test_api.py::test_get_role_versions_pagination[responses1]
+- test/units/galaxy/test_api.py::test_initialise_automation_hub
+- test/units/galaxy/test_api.py::test_initialise_galaxy
+- test/units/galaxy/test_api.py::test_initialise_galaxy_with_auth
+- test/units/galaxy/test_api.py::test_initialise_unknown
+- test/units/galaxy/test_api.py::test_missing_cache_dir
+- test/units/galaxy/test_api.py::test_no_cache
+- test/units/galaxy/test_api.py::test_publish_collection[v2-collections]
+- test/units/galaxy/test_api.py::test_publish_collection[v3-artifacts/collections]
+- test/units/galaxy/test_api.py::test_publish_collection_missing_file
+- test/units/galaxy/test_api.py::test_publish_collection_not_a_tarball
+- test/units/galaxy/test_api.py::test_publish_collection_unsupported_version
+- test/units/galaxy/test_api.py::test_publish_failure[v2-collections-response0-Error when publishing collection to test (%s) (HTTP Code: 500, Message: msg Code: Unknown)]
+- test/units/galaxy/test_api.py::test_publish_failure[v2-collections-response1-Error when publishing collection to test (%s) (HTTP Code: 500, Message: Galaxy error mess\xe4ge Code: GWE002)]
+- test/units/galaxy/test_api.py::test_publish_failure[v3-artifact/collections-response2-Error when publishing collection to test (%s) (HTTP Code: 500, Message: msg Code: Unknown)]
+- test/units/galaxy/test_api.py::test_publish_failure[v3-artifact/collections-response3-Error when publishing collection to test (%s) (HTTP Code: 500, Message: Collection "mynamespace-mycollection-4.1.1" already exists. Code: conflict.collection_exists), (HTTP Code: 500, Message: R\xe4ndom(?) quantum improbability. Code: quantum_improbability)]
+- test/units/galaxy/test_api.py::test_wait_import_task[https://galaxy.server.com/api-v2-Token-token_ins0-1234-https://galaxy.server.com/api/v2/collection-imports/1234/]
+- test/units/galaxy/test_api.py::test_wait_import_task[https://galaxy.server.com/api/automation-hub/-v3-Bearer-token_ins1-1234-https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/]
+- test/units/galaxy/test_api.py::test_wait_import_task_multiple_requests[https://galaxy.server.com/api/-v2-Token-token_ins0-1234-https://galaxy.server.com/api/v2/collection-imports/1234/]
+- test/units/galaxy/test_api.py::test_wait_import_task_multiple_requests[https://galaxy.server.com/api/automation-hub-v3-Bearer-token_ins1-1234-https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/]
+- test/units/galaxy/test_api.py::test_wait_import_task_timeout[https://galaxy.server.com/api-v2-Token-token_ins0-1234-https://galaxy.server.com/api/v2/collection-imports/1234/]
+- test/units/galaxy/test_api.py::test_wait_import_task_timeout[https://galaxy.server.com/api/automation-hub-v3-Bearer-token_ins1-1234-https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/]
+- test/units/galaxy/test_api.py::test_wait_import_task_with_failure[https://galaxy.server.com/api/-v2-Token-token_ins0-1234-https://galaxy.server.com/api/v2/collection-imports/1234/]
+- test/units/galaxy/test_api.py::test_wait_import_task_with_failure[https://galaxy.server.com/api/automation-hub/-v3-Bearer-token_ins1-1234-https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/]
+- test/units/galaxy/test_api.py::test_wait_import_task_with_failure_no_error[https://galaxy.server.com/api/-v2-Token-token_ins0-1234-https://galaxy.server.com/api/v2/collection-imports/1234/]
+- test/units/galaxy/test_api.py::test_wait_import_task_with_failure_no_error[https://galaxy.server.com/api/automation-hub/-v3-Bearer-token_ins1-1234-https://galaxy.server.com/api/automation-hub/v3/imports/collections/1234/]
+- test/units/galaxy/test_api.py::test_world_writable_cache
+- test/units/galaxy/test_collection.py::test_bool_type_server_config_options[config0-server0]
+- test/units/galaxy/test_collection.py::test_bool_type_server_config_options[config1-server1]
+- test/units/galaxy/test_collection.py::test_build_collection_no_galaxy_yaml
+- test/units/galaxy/test_collection.py::test_build_copy_symlink_target_inside_collection
+- test/units/galaxy/test_collection.py::test_build_existing_output_file
+- test/units/galaxy/test_collection.py::test_build_existing_output_with_force
+- test/units/galaxy/test_collection.py::test_build_existing_output_without_force
+- test/units/galaxy/test_collection.py::test_build_ignore_files_and_folders
+- test/units/galaxy/test_collection.py::test_build_ignore_older_release_in_root
+- test/units/galaxy/test_collection.py::test_build_ignore_patterns
+- test/units/galaxy/test_collection.py::test_build_ignore_symlink_target_outside_collection
+- test/units/galaxy/test_collection.py::test_build_with_existing_files_and_manifest
+- test/units/galaxy/test_collection.py::test_build_with_symlink_inside_collection
+- test/units/galaxy/test_collection.py::test_call_GalaxyCLI
+- test/units/galaxy/test_collection.py::test_call_GalaxyCLI_with_implicit_role
+- test/units/galaxy/test_collection.py::test_call_GalaxyCLI_with_role
+- test/units/galaxy/test_collection.py::test_cli_options[+-False]
+- test/units/galaxy/test_collection.py::test_cli_options[+1-True]
+- test/units/galaxy/test_collection.py::test_cli_options[+all-True]
+- test/units/galaxy/test_collection.py::test_cli_options[-1-False]
+- test/units/galaxy/test_collection.py::test_cli_options[1-True]
+- test/units/galaxy/test_collection.py::test_cli_options[1.5-False]
+- test/units/galaxy/test_collection.py::test_cli_options[all-True]
+- test/units/galaxy/test_collection.py::test_cli_options[invalid-False]
+- test/units/galaxy/test_collection.py::test_consume_file
+- test/units/galaxy/test_collection.py::test_consume_file_and_write_contents
+- test/units/galaxy/test_collection.py::test_defaults_galaxy_yml[\nnamespace: namespace\nname: collection\nauthors: Jordan\nversion: 0.1.0\nreadme: README.md]
+- test/units/galaxy/test_collection.py::test_download_file
+- test/units/galaxy/test_collection.py::test_download_file_hash_mismatch
+- test/units/galaxy/test_collection.py::test_execute_verify
+- test/units/galaxy/test_collection.py::test_execute_verify_with_defaults
+- test/units/galaxy/test_collection.py::test_extract_tar_file_invalid_hash
+- test/units/galaxy/test_collection.py::test_extract_tar_file_missing_member
+- test/units/galaxy/test_collection.py::test_extract_tar_file_missing_parent_dir
+- test/units/galaxy/test_collection.py::test_extract_tar_file_outside_dir
+- test/units/galaxy/test_collection.py::test_galaxy_yaml_no_mandatory_keys[namespace: test_namespace]
+- test/units/galaxy/test_collection.py::test_galaxy_yaml_no_mandatory_keys_bad_yaml[My life story is so very interesting]
+- test/units/galaxy/test_collection.py::test_galaxy_yml_list_value[\nnamespace: namespace\nname: collection\nauthors: Jordan\nversion: 0.1.0\nreadme: README.md\nlicense: MIT]
+- test/units/galaxy/test_collection.py::test_galaxy_yml_list_value[\nnamespace: namespace\nname: collection\nauthors: Jordan\nversion: 0.1.0\nreadme: README.md\nlicense:\n- MIT]
+- test/units/galaxy/test_collection.py::test_get_json_from_tar_file
+- test/units/galaxy/test_collection.py::test_get_nonexistent_tar_file_member
+- test/units/galaxy/test_collection.py::test_get_tar_file_hash
+- test/units/galaxy/test_collection.py::test_get_tar_file_member
+- test/units/galaxy/test_collection.py::test_invalid_yaml_galaxy_file[namespace: value: broken]
+- test/units/galaxy/test_collection.py::test_missing_required_galaxy_key[namespace: test_namespace]
+- test/units/galaxy/test_collection.py::test_publish_no_wait
+- test/units/galaxy/test_collection.py::test_publish_with_wait
+- test/units/galaxy/test_collection.py::test_require_one_of_collections_requirements_with_both
+- test/units/galaxy/test_collection.py::test_require_one_of_collections_requirements_with_collections
+- test/units/galaxy/test_collection.py::test_require_one_of_collections_requirements_with_neither
+- test/units/galaxy/test_collection.py::test_require_one_of_collections_requirements_with_requirements
+- test/units/galaxy/test_collection.py::test_validate_certs[False]
+- test/units/galaxy/test_collection.py::test_validate_certs[True]
+- test/units/galaxy/test_collection.py::test_validate_certs_server_config[None-False-True-True]
+- test/units/galaxy/test_collection.py::test_validate_certs_server_config[None-None-True-True]
+- test/units/galaxy/test_collection.py::test_validate_certs_server_config[None-True-True-False]
+- test/units/galaxy/test_collection.py::test_validate_certs_server_config[True-False-False-False]
+- test/units/galaxy/test_collection.py::test_validate_certs_server_config[True-None-False-False]
+- test/units/galaxy/test_collection.py::test_validate_certs_server_config[True-True-False-False]
+- test/units/galaxy/test_collection.py::test_validate_certs_with_server_url[None-False-True]
+- test/units/galaxy/test_collection.py::test_validate_certs_with_server_url[None-None-True]
+- test/units/galaxy/test_collection.py::test_validate_certs_with_server_url[None-True-False]
+- test/units/galaxy/test_collection.py::test_validate_certs_with_server_url[True-False-False]
+- test/units/galaxy/test_collection.py::test_validate_certs_with_server_url[True-None-False]
+- test/units/galaxy/test_collection.py::test_validate_certs_with_server_url[True-True-False]
+- test/units/galaxy/test_collection.py::test_verify_file_hash_deleted_file
+- test/units/galaxy/test_collection.py::test_verify_file_hash_matching_hash
+- test/units/galaxy/test_collection.py::test_verify_file_hash_mismatching_hash
+- test/units/galaxy/test_collection.py::test_warning_extra_keys[\nnamespace: namespace\nname: collection\nauthors: Jordan\nversion: 0.1.0\nreadme: README.md\ninvalid: value]
+- test/units/galaxy/test_collection_install.py::test_build_artifact_from_path_no_version
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_401_unauthorized
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_missing
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_multiple_version_results
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_multiple_versions_one_match
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_second_server
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_single_version
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_name_with_prerelease
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_path
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_path_invalid_manifest
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_path_no_version
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_path_with_manifest[1.0.0]
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_path_with_manifest[1.1.0]
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_path_with_manifest[1.1.1]
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_tar
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_tar_fail_not_tar
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_tar_invalid_manifest
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_tar_no_files
+- test/units/galaxy/test_collection_install.py::test_build_requirement_from_tar_no_manifest
+- test/units/galaxy/test_collection_install.py::test_build_requirment_from_name_with_prerelease_explicit
+- test/units/galaxy/test_collection_install.py::test_candidate_with_conflict
+- test/units/galaxy/test_collection_install.py::test_concrete_artifact_manager_scm_cmd[https://github.com/org/repo#,commitish-None-False]
+- test/units/galaxy/test_collection_install.py::test_concrete_artifact_manager_scm_cmd[https://github.com/org/repo,commitish-None-False]
+- test/units/galaxy/test_collection_install.py::test_concrete_artifact_manager_scm_cmd[https://github.com/org/repo-commitish-False]
+- test/units/galaxy/test_collection_install.py::test_concrete_artifact_manager_scm_cmd[https://github.com/org/repo/,commitish-None-True]
+- test/units/galaxy/test_collection_install.py::test_concrete_artifact_manager_scm_cmd_shallow[https://github.com/org/repo#,HEAD-None-False]
+- test/units/galaxy/test_collection_install.py::test_concrete_artifact_manager_scm_cmd_shallow[https://github.com/org/repo,HEAD-None-False]
+- test/units/galaxy/test_collection_install.py::test_concrete_artifact_manager_scm_cmd_shallow[https://github.com/org/repo-HEAD-False]
+- test/units/galaxy/test_collection_install.py::test_concrete_artifact_manager_scm_cmd_shallow[https://github.com/org/repo-None-False]
+- test/units/galaxy/test_collection_install.py::test_concrete_artifact_manager_scm_cmd_shallow[https://github.com/org/repo/,HEAD-None-True]
+- test/units/galaxy/test_collection_install.py::test_concrete_artifact_manager_scm_no_executable
+- test/units/galaxy/test_collection_install.py::test_dep_candidate_with_conflict
+- test/units/galaxy/test_collection_install.py::test_install_collection
+- test/units/galaxy/test_collection_install.py::test_install_collection_with_circular_dependency[collection_artifact0]
+- test/units/galaxy/test_collection_install.py::test_install_collection_with_download
+- test/units/galaxy/test_collection_install.py::test_install_collection_with_no_dependency[None]
+- test/units/galaxy/test_collection_install.py::test_install_collection_with_no_dependency[collection_artifact1]
+- test/units/galaxy/test_collection_install.py::test_install_collections_from_tar
+- test/units/galaxy/test_collection_install.py::test_install_installed_collection
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures0-all-ignore_errors0-True]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures1-all-ignore_errors1-True]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures10-2-ignore_errors10-False]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures11-2-ignore_errors11-False]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures12-2-ignore_errors12-False]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures13-2-ignore_errors13-True]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures2-all-ignore_errors2-False]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures3-all-ignore_errors3-False]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures4-all-ignore_errors4-True]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures5-all-ignore_errors5-True]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures6-+all-ignore_errors6-False]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures7-+all-ignore_errors7-False]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures8-1-ignore_errors8-True]
+- test/units/galaxy/test_collection_install.py::test_verify_file_signatures[signatures9-+1-ignore_errors9-False]
+- test/units/parsing/yaml/test_constructor.py::test_duplicate_yaml_dict_key_error
+- test/units/parsing/yaml/test_constructor.py::test_duplicate_yaml_dict_key_ignore
+- test/units/parsing/yaml/test_constructor.py::test_duplicate_yaml_dict_key_warn
+- test/units/plugins/connection/test_psrp.py::TestConnectionPSRP::test_set_options[options0-expected0]
+- test/units/plugins/connection/test_psrp.py::TestConnectionPSRP::test_set_options[options1-expected1]
+- test/units/plugins/connection/test_psrp.py::TestConnectionPSRP::test_set_options[options2-expected2]
+- test/units/plugins/connection/test_psrp.py::TestConnectionPSRP::test_set_options[options3-expected3]
+- test/units/plugins/connection/test_psrp.py::TestConnectionPSRP::test_set_options[options4-expected4]
+- test/units/plugins/connection/test_psrp.py::TestConnectionPSRP::test_set_options[options5-expected5]
+- test/units/plugins/connection/test_psrp.py::TestConnectionPSRP::test_set_options[options6-expected6]
+- test/units/plugins/connection/test_psrp.py::TestConnectionPSRP::test_set_options[options7-expected7]
+- test/units/plugins/strategy/test_linear.py::TestStrategyLinear::test_noop
+- test/units/plugins/strategy/test_linear.py::TestStrategyLinear::test_noop_64999
+- test/units/utils/display/test_broken_cowsay.py::test_display_with_fake_cowsay_binary
+- test/units/utils/display/test_curses.py::test_pause_curses_setupterm_error[TypeError]
+- test/units/utils/display/test_curses.py::test_pause_curses_setupterm_error[UnsupportedOperation]
+- test/units/utils/display/test_curses.py::test_pause_curses_setupterm_error[error]
+- test/units/utils/display/test_curses.py::test_pause_curses_tigetstr_none
+- test/units/utils/display/test_curses.py::test_pause_missing_curses
+- test/units/utils/display/test_display.py::test_display_basic_message
+- test/units/utils/test_display.py::test_Display_banner_get_text_width
+- test/units/utils/test_display.py::test_Display_banner_get_text_width_fallback
+- test/units/utils/test_display.py::test_Display_display_fork
+- test/units/utils/test_display.py::test_Display_display_lock
+- test/units/utils/test_display.py::test_Display_display_lock_fork
+- test/units/utils/test_display.py::test_Display_set_queue_fork
+- test/units/utils/test_display.py::test_Display_set_queue_parent
+- test/units/utils/test_display.py::test_get_text_width
+
+What the test run printed about them:
+
+_______________ ERROR collecting test/units/cli/test_console.py ________________
+lib/ansible/cli/__init__.py:89: in <module>
+    from ansible.utils.display import Display
+lib/ansible/utils/display.py:256: in <module>
+    class Display(metaclass=Singleton):
+lib/ansible/utils/display.py:340: in Display
+    @proxy_display
+E   NameError: name 'proxy_display' is not defined
+
+During handling of the above exception, another exception occurred:
+test/units/cli/test_console.py:25: in <module>
+    from ansible.cli.console import ConsoleCLI
+lib/ansible/cli/__init__.py:93: in <module>
+    sys.exit(5)
+E   SystemExit: 5
+------------------------------- Captured stderr --------------------------------
+ERROR: name 'proxy_display' is not defined
+
+The same failure (the same line of code and the same kind of error) in 2 more test(s). Each with the first line of its error:
+- ERROR collecting test/units/galaxy/test_collection.py: NameError: name 'proxy_display' is not defined
+- ERROR collecting test/units/galaxy/test_collection_install.py: NameError: name 'proxy_display' is not defined
+
+________________ ERROR collecting test/units/cli/test_galaxy.py ________________
+lib/ansible/cli/__init__.py:89: in <module>
+    from ansible.utils.display import Display
+lib/ansible/utils/display.py:256: in <module>
+    class Display(metaclass=Singleton):
+lib/ansible/utils/display.py:340: in Display
+    @proxy_display
+E   NameError: name 'proxy_display' is not defined
+
+During handling of the above exception, another exception occurred:
+test/units/cli/test_galaxy.py:38: in <module>
+    from ansible.cli.galaxy import GalaxyCLI
+lib/ansible/cli/__init__.py:93: in <module>
+    sys.exit(5)
+E   SystemExit: 5
+------------------------------- Captured stderr --------------------------------
+ERROR: name 'proxy_display' is not defined
+__ ERROR collecting test/units/executor/test_task_queue_manager_callbacks.py ___
+test/units/executor/test_task_queue_manager_callbacks.py:24: in <module>
+    from ansible.executor.task_queue_manager import TaskQueueManager
+lib/ansible/executor/task_queue_manager.py:33: in <module>
+    from ansible.executor.play_iterator import PlayIterator
+lib/ansible/executor/play_iterator.py:29: in <module>
+    from ansible.playbook.block import Block
+lib/ansible/playbook/__init__.py:27: in <module>
+    from ansible.playbook.play import Play
+lib/ansible/playbook/play.py:29: in <module>
+    from ansible.playbook.base import Base
+lib/ansible/playbook/base.py:23: in <module>
+    from ansible.parsing.dataloader import DataLoader
+lib/ansible/parsing/dataloader.py:21: in <module>
+    from ansible.parsing.utils.yaml import from_yaml
+lib/ansible/parsing/utils/yaml.py:17: in <module>
+    from ansible.parsing.yaml.loader import AnsibleLoader
+lib/ansible/parsing/yaml/loader.py:24: in <module>
+    from ansible.parsing.yaml.constructor import AnsibleConstructor
+lib/ansible/parsing/yaml/constructor.py:28: in <module>
+    from ansible.parsing.vault import VaultLib
+lib/ansible/parsing/vault/__init__.py:59: in <module>
+    from ansible.utils.display import Display
+lib/ansible/utils/display.py:256: in <module>
+    class Display(metaclass=Singleton):
+lib/ansible/utils/display.py:340: in Display
+    @proxy_display
+E   NameError: name 'proxy_display' is not defined
+
+The same failure (the same line of code and the same kind of error) in 8 more test(s). Each with the first line of its error:
+- ERROR collecting test/units/galaxy/test_api.py: NameError: name 'proxy_display' is not defined
+- ERROR collecting test/units/parsing/yaml/test_constructor.py: NameError: name 'proxy_display' is not defined
+- ERROR collecting test/units/plugins/connection/test_psrp.py: NameError: name 'proxy_display' is not defined
+- ERROR collecting test/units/plugins/strategy/test_linear.py: NameError: name 'proxy_display' is not defined
+- ERROR collecting test/units/utils/display/test_broken_cowsay.py: NameError: name 'proxy_display' is not defined
+- ERROR collecting test/units/utils/display/test_curses.py: NameError: name 'proxy_display' is not defined
+- ERROR collecting test/units/utils/display/test_display.py: NameError: name 'proxy_display' is not defined
+- ERROR collecting test/units/utils/test_display.py: NameError: name 'proxy_display' is not defined
+
+For each of them: if the test checks behaviour that the task asks you to change or remove, it is expected to fail. Say so in one sentence and change nothing for it. Otherwise your edits broke something that must keep working: write the edit blocks that fix your code.
+
+The test you wrote for this task (test/units/utils/test_display_proxy.py) could not be loaded, so it checked nothing. What the test run printed:
+
+___________ ERROR collecting test/units/utils/test_display_proxy.py ____________
+test/units/utils/test_display_proxy.py:9: in <module>
+    from ansible.utils.display import Display, proxy_display
+lib/ansible/utils/display.py:256: in <module>
+    class Display(metaclass=Singleton):
+lib/ansible/utils/display.py:340: in Display
+    @proxy_display
+E   NameError: name 'proxy_display' is not defined
+
+Write the test file again so that it loads: one edit block with the FILE line test/units/utils/test_display_proxy.py, an empty SEARCH part, and the whole new file as the new text. Import only names that you can see in the code shown to you, from the files where they are defined. It will be run after this turn. This is the one case in which you write to the test file.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

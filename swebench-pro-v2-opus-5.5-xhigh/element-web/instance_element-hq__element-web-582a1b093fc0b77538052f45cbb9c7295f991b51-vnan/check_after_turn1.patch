@@ -1,0 +1,442 @@
+diff --git a/src/DecryptionFailureTracker.ts b/src/DecryptionFailureTracker.ts
+index 5db75fe..02067e7 100644
+--- a/src/DecryptionFailureTracker.ts
++++ b/src/DecryptionFailureTracker.ts
+@@ -32,21 +32,26 @@ type TrackingFn = (count: number, trackedErrCode: ErrorCode) => void;
+ export type ErrCodeMapFn = (errcode: string) => ErrorCode;
+ 
+ export class DecryptionFailureTracker {
+-    // Array of items of type DecryptionFailure. Every `CHECK_INTERVAL_MS`, this list
+-    // is checked for failures that happened > `GRACE_PERIOD_MS` ago. Those that did
+-    // are accumulated in `failureCounts`.
+-    public failures: DecryptionFailure[] = [];
++    // Map of event IDs to DecryptionFailure items. At most one failure is retained
++    // per event ID.
++    public failures: Map<string, DecryptionFailure> = new Map();
++
++    // Set of event IDs that have been marked visible to the user.
++    public visibleEvents: Set<string> = new Set();
++
++    // Map of visible event IDs to `DecryptionFailure`s. Every `CHECK_INTERVAL_MS`,
++    // this map is checked for failures that happened > `GRACE_PERIOD_MS` ago. Those
++    // that did are accumulated in `failureCounts`.
++    public visibleFailures: Map<string, DecryptionFailure> = new Map();
+ 
+     // A histogram of the number of failures that will be tracked at the next tracking
+-    // interval, split by failure error code.
++    // interval, split by (mapped) failure error code.
+     public failureCounts: Record<string, number> = {
+         // [errorCode]: 42
+     };
+ 
+     // Event IDs of failures that were tracked previously
+-    public trackedEventHashMap: Record<string, boolean> = {
+-        // [eventId]: true
+-    };
++    public trackedEvents: Set<string> = new Set();
+ 
+     // Set to an interval ID when `start` is called
+     public checkInterval: number = null;
+@@ -103,12 +108,36 @@ export class DecryptionFailureTracker {
+         }
+     }
+ 
++    public addVisibleEvent(e: MatrixEvent): void {
++        const eventId = e.getId();
++
++        if (this.trackedEvents.has(eventId)) {
++            return;
++        }
++
++        this.visibleEvents.add(eventId);
++        if (this.failures.has(eventId) && !this.visibleFailures.has(eventId)) {
++            this.visibleFailures.set(eventId, this.failures.get(eventId));
++        }
++    }
++
+     public addDecryptionFailure(failure: DecryptionFailure): void {
+-        this.failures.push(failure);
++        const eventId = failure.failedEventId;
++
++        if (this.trackedEvents.has(eventId)) {
++            return;
++        }
++
++        this.failures.set(eventId, failure);
++        if (this.visibleEvents.has(eventId) && !this.visibleFailures.has(eventId)) {
++            this.visibleFailures.set(eventId, failure);
++        }
+     }
+ 
+     public removeDecryptionFailuresForEvent(e: MatrixEvent): void {
+-        this.failures = this.failures.filter((f) => f.failedEventId !== e.getId());
++        const eventId = e.getId();
++        this.failures.delete(eventId);
++        this.visibleFailures.delete(eventId);
+     }
+ 
+     /**
+@@ -133,7 +162,9 @@ export class DecryptionFailureTracker {
+         clearInterval(this.checkInterval);
+         clearInterval(this.trackInterval);
+ 
+-        this.failures = [];
++        this.failures = new Map();
++        this.visibleEvents = new Set();
++        this.visibleFailures = new Map();
+         this.failureCounts = {};
+     }
+ 
+@@ -143,50 +174,31 @@ export class DecryptionFailureTracker {
+      * @param {number} nowTs the timestamp that represents the time now.
+      */
+     public checkFailures(nowTs: number): void {
+-        const failuresGivenGrace = [];
+-        const failuresNotReady = [];
+-        while (this.failures.length > 0) {
+-            const f = this.failures.shift();
+-            if (nowTs > f.ts + DecryptionFailureTracker.GRACE_PERIOD_MS) {
+-                failuresGivenGrace.push(f);
++        const failuresGivenGrace: DecryptionFailure[] = [];
++        const failuresNotReady: Map<string, DecryptionFailure> = new Map();
++
++        const entries = Array.from(this.visibleFailures.entries());
++        for (const [eventId, failure] of entries) {
++            if (this.trackedEvents.has(eventId)) {
++                // Already reported, never report again
++                continue;
++            }
++            if (nowTs > failure.ts + DecryptionFailureTracker.GRACE_PERIOD_MS) {
++                failuresGivenGrace.push(failure);
++                this.trackedEvents.add(eventId);
++                this.failures.delete(eventId);
+             } else {
+-                failuresNotReady.push(f);
++                failuresNotReady.set(eventId, failure);
+             }
+         }
+-        this.failures = failuresNotReady;
+-
+-        // Only track one failure per event
+-        const dedupedFailuresMap = failuresGivenGrace.reduce(
+-            (map, failure) => {
+-                if (!this.trackedEventHashMap[failure.failedEventId]) {
+-                    return map.set(failure.failedEventId, failure);
+-                } else {
+-                    return map;
+-                }
+-            },
+-            // Use a map to preseve key ordering
+-            new Map(),
+-        );
+-
+-        const trackedEventIds = [...dedupedFailuresMap.keys()];
+-
+-        this.trackedEventHashMap = trackedEventIds.reduce(
+-            (result, eventId) => ({ ...result, [eventId]: true }),
+-            this.trackedEventHashMap,
+-        );
+-
+-        // Commented out for now for expediency, we need to consider unbound nature of storing
+-        // this in localStorage
+-        // this.saveTrackedEventHashMap();
+-
+-        const dedupedFailures = dedupedFailuresMap.values();
++        this.visibleFailures = failuresNotReady;
+ 
+-        this.aggregateFailures(dedupedFailures);
++        this.aggregateFailures(failuresGivenGrace);
+     }
+ 
+     private aggregateFailures(failures: DecryptionFailure[]): void {
+         for (const failure of failures) {
+-            const errorCode = failure.errorCode;
++            const errorCode: string = this.errorCodeMapFn(failure.errorCode);
+             this.failureCounts[errorCode] = (this.failureCounts[errorCode] || 0) + 1;
+         }
+     }
+@@ -198,7 +210,7 @@ export class DecryptionFailureTracker {
+     public trackFailures(): void {
+         for (const errorCode of Object.keys(this.failureCounts)) {
+             if (this.failureCounts[errorCode] > 0) {
+-                const trackedErrorCode = this.errorCodeMapFn(errorCode);
++                const trackedErrorCode = errorCode as ErrorCode;
+ 
+                 this.fn(this.failureCounts[errorCode], trackedErrorCode);
+                 this.failureCounts[errorCode] = 0;
+diff --git a/test/DecryptionFailureTracker-visible-test.js b/test/DecryptionFailureTracker-visible-test.js
+new file mode 100644
+index 0000000..919db2b
+--- /dev/null
++++ b/test/DecryptionFailureTracker-visible-test.js
+@@ -0,0 +1,270 @@
++/*
++Copyright 2021 The Matrix.org Foundation C.I.C.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++import { MatrixEvent } from 'matrix-js-sdk';
++
++import { DecryptionFailure, DecryptionFailureTracker } from '../src/DecryptionFailureTracker';
++
++class MockDecryptionError extends Error {
++    constructor(errcode) {
++        super();
++
++        this.errcode = errcode || 'MOCK_DECRYPTION_ERROR';
++    }
++}
++
++function createFailedDecryptionEvent() {
++    const event = new MatrixEvent({
++        event_id: "event-id-" + Math.random().toString(16).slice(2),
++    });
++    event.setClearData(event.badEncryptedMessage(":("));
++    return event;
++}
++
++function eventWithId(id) {
++    return new MatrixEvent({ event_id: id });
++}
++
++describe('DecryptionFailureTracker visible events', function() {
++    it('throws when constructed without valid functions', () => {
++        expect(() => new DecryptionFailureTracker()).toThrow();
++        expect(() => new DecryptionFailureTracker(() => {})).toThrow();
++        expect(() => new DecryptionFailureTracker('nope', () => "UnknownError")).toThrow();
++        expect(() => new DecryptionFailureTracker(() => {}, 'nope')).toThrow();
++        expect(() => new DecryptionFailureTracker(() => {}, () => "UnknownError")).not.toThrow();
++    });
++
++    it('does not track a failure for an event that was never marked visible', () => {
++        let count = 0;
++        const tracker = new DecryptionFailureTracker((total) => count += total, () => "UnknownError");
++
++        const event = createFailedDecryptionEvent();
++        tracker.eventDecrypted(event, new MockDecryptionError());
++
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++
++        expect(count).toBe(0);
++    });
++
++    it('tracks a failure for an event marked visible before the failure', () => {
++        let count = 0;
++        const tracker = new DecryptionFailureTracker((total) => count += total, () => "UnknownError");
++
++        const event = createFailedDecryptionEvent();
++        tracker.addVisibleEvent(event);
++        tracker.eventDecrypted(event, new MockDecryptionError());
++
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++
++        expect(count).toBe(1);
++    });
++
++    it('tracks a failure for an event marked visible after the failure', () => {
++        let count = 0;
++        const tracker = new DecryptionFailureTracker((total) => count += total, () => "UnknownError");
++
++        const event = createFailedDecryptionEvent();
++        tracker.eventDecrypted(event, new MockDecryptionError());
++
++        // not visible yet, nothing reported
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++        expect(count).toBe(0);
++
++        tracker.addVisibleEvent(event);
++
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++        expect(count).toBe(1);
++    });
++
++    it('does not track a visible failure that is subsequently decrypted successfully', () => {
++        let count = 0;
++        const tracker = new DecryptionFailureTracker((total) => count += total, () => "UnknownError");
++
++        const event = createFailedDecryptionEvent();
++        tracker.addVisibleEvent(event);
++        tracker.eventDecrypted(event, new MockDecryptionError());
++
++        event.setClearData({});
++        tracker.eventDecrypted(event, null);
++
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++
++        expect(count).toBe(0);
++    });
++
++    it('does not track a failure decrypted before being made visible', () => {
++        let count = 0;
++        const tracker = new DecryptionFailureTracker((total) => count += total, () => "UnknownError");
++
++        const event = createFailedDecryptionEvent();
++        tracker.eventDecrypted(event, new MockDecryptionError());
++
++        event.setClearData({});
++        tracker.eventDecrypted(event, null);
++
++        tracker.addVisibleEvent(event);
++
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++
++        expect(count).toBe(0);
++    });
++
++    it('keeps visible failures within the grace period pending', () => {
++        let count = 0;
++        const tracker = new DecryptionFailureTracker((total) => count += total, () => "UnknownError");
++
++        const event = createFailedDecryptionEvent();
++        tracker.addVisibleEvent(event);
++        tracker.eventDecrypted(event, new MockDecryptionError());
++
++        // "now" is within the grace period
++        tracker.checkFailures(Date.now());
++        tracker.trackFailures();
++        expect(count).toBe(0);
++
++        // later, the grace period has elapsed
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++        expect(count).toBe(1);
++    });
++
++    it('reports each visible event at most once', () => {
++        let count = 0;
++        const tracker = new DecryptionFailureTracker((total) => count += total, () => "UnknownError");
++
++        const event1 = createFailedDecryptionEvent();
++        const event2 = createFailedDecryptionEvent();
++        tracker.addVisibleEvent(event1);
++        tracker.addVisibleEvent(event2);
++
++        const err = new MockDecryptionError();
++        tracker.eventDecrypted(event1, err);
++        tracker.eventDecrypted(event1, err);
++        tracker.eventDecrypted(event1, err);
++        tracker.eventDecrypted(event2, err);
++        tracker.eventDecrypted(event2, err);
++
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++        tracker.trackFailures();
++
++        expect(count).toBe(2);
++
++        // further failures and visibility after being reported must not be reported again
++        tracker.eventDecrypted(event1, err);
++        tracker.addVisibleEvent(event1);
++        tracker.eventDecrypted(event2, err);
++        tracker.addVisibleEvent(event2);
++
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++
++        expect(count).toBe(2);
++    });
++
++    it('counts failures per aggregated error code', () => {
++        const counts = {};
++        const tracker = new DecryptionFailureTracker(
++            (total, errorCode) => counts[errorCode] = (counts[errorCode] || 0) + total,
++            (error) => error === "UnknownError" ? "UnknownError" : "OlmKeysNotSentError",
++        );
++
++        tracker.addVisibleEvent(eventWithId('$event_id1'));
++        tracker.addVisibleEvent(eventWithId('$event_id2'));
++        tracker.addVisibleEvent(eventWithId('$event_id3'));
++
++        tracker.addDecryptionFailure(new DecryptionFailure('$event_id1', 'UnknownError'));
++        tracker.addDecryptionFailure(new DecryptionFailure('$event_id2', 'OlmKeysNotSentError'));
++        tracker.addDecryptionFailure(new DecryptionFailure('$event_id2', 'OlmKeysNotSentError'));
++        tracker.addDecryptionFailure(new DecryptionFailure('$event_id3', 'OlmKeysNotSentError'));
++        // not visible: must not be counted
++        tracker.addDecryptionFailure(new DecryptionFailure('$event_id4', 'OlmKeysNotSentError'));
++
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++
++        expect(counts['UnknownError']).toBe(1);
++        expect(counts['OlmKeysNotSentError']).toBe(2);
++    });
++
++    it('combines raw error codes that map to the same aggregated code', () => {
++        const calls = [];
++        const tracker = new DecryptionFailureTracker(
++            (total, errorCode) => calls.push([total, errorCode]),
++            () => 'OlmUnspecifiedError',
++        );
++
++        tracker.addVisibleEvent(eventWithId('$event_id1'));
++        tracker.addVisibleEvent(eventWithId('$event_id2'));
++        tracker.addVisibleEvent(eventWithId('$event_id3'));
++
++        tracker.addDecryptionFailure(new DecryptionFailure('$event_id1', 'ERROR_CODE_1'));
++        tracker.addDecryptionFailure(new DecryptionFailure('$event_id2', 'ERROR_CODE_2'));
++        tracker.addDecryptionFailure(new DecryptionFailure('$event_id3', 'ERROR_CODE_3'));
++
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++
++        expect(calls).toEqual([[3, 'OlmUnspecifiedError']]);
++    });
++
++    it('uses the errcode property of the error when recording failures', () => {
++        const seenCodes = [];
++        const counts = {};
++        const tracker = new DecryptionFailureTracker(
++            (total, errorCode) => counts[errorCode] = (counts[errorCode] || 0) + total,
++            (errcode) => {
++                seenCodes.push(errcode);
++                return errcode === 'RAW_KEYS_MISSING' ? 'OlmKeysNotSentError' : 'UnknownError';
++            },
++        );
++
++        const event = createFailedDecryptionEvent();
++        tracker.addVisibleEvent(event);
++        tracker.eventDecrypted(event, new MockDecryptionError('RAW_KEYS_MISSING'));
++
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++
++        expect(seenCodes).toContain('RAW_KEYS_MISSING');
++        expect(counts['OlmKeysNotSentError']).toBe(1);
++        expect(counts['UnknownError']).toBeUndefined();
++    });
++
++    it('removeDecryptionFailuresForEvent prevents a visible failure from being reported', () => {
++        let count = 0;
++        const tracker = new DecryptionFailureTracker((total) => count += total, () => "UnknownError");
++
++        const event = eventWithId('$event_removed');
++        tracker.addVisibleEvent(event);
++        tracker.addDecryptionFailure(new DecryptionFailure('$event_removed', 'UnknownError'));
++
++        tracker.removeDecryptionFailuresForEvent(event);
++
++        tracker.checkFailures(Infinity);
++        tracker.trackFailures();
++
++        expect(count).toBe(0);
++    });
++});

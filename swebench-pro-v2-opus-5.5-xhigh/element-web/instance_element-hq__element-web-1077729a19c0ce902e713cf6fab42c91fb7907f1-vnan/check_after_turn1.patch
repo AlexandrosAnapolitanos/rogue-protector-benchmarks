@@ -1,0 +1,309 @@
+diff --git a/src/components/viewmodels/roomlist/useStickyRoomList.tsx b/src/components/viewmodels/roomlist/useStickyRoomList.tsx
+index e8234d1..5a96351 100644
+--- a/src/components/viewmodels/roomlist/useStickyRoomList.tsx
++++ b/src/components/viewmodels/roomlist/useStickyRoomList.tsx
+@@ -5,9 +5,10 @@
+  * Please see LICENSE files in the repository root for full details.
+  */
+ 
+-import { useCallback, useEffect, useState } from "react";
++import { useCallback, useEffect, useRef, useState } from "react";
+ 
+ import { SdkContextClass } from "../../../contexts/SDKContext";
++import SpaceStore from "../../../stores/spaces/SpaceStore";
+ import { useDispatcher } from "../../../hooks/useDispatcher";
+ import dispatcher from "../../../dispatcher/dispatcher";
+ import { Action } from "../../../dispatcher/actions";
+@@ -90,8 +91,11 @@ export function useStickyRoomList(rooms: Room[]): StickyRoomListResult {
+         roomsWithStickyRoom: rooms,
+     });
+ 
++    // The space for which the previous list was built
++    const currentSpaceRef = useRef(SpaceStore.instance.activeSpace);
++
+     const updateRoomsAndIndex = useCallback(
+-        (newRoomId?: string, isRoomChange: boolean = false) => {
++        (newRoomId?: string | null, isRoomChange: boolean = false) => {
+             setListState((current) => {
+                 const activeRoomId = newRoomId ?? SdkContextClass.instance.roomViewStore.getRoomId();
+                 const newActiveIndex = getIndexByRoomId(rooms, activeRoomId);
+@@ -110,7 +114,21 @@ export function useStickyRoomList(rooms: Room[]): StickyRoomListResult {
+ 
+     // Re-calculate the index when the list of rooms has changed.
+     useEffect(() => {
+-        updateRoomsAndIndex();
++        let newRoomId: string | null | undefined = undefined;
++        let isRoomChange = false;
++        const newSpace = SpaceStore.instance.activeSpace;
++        if (currentSpaceRef.current !== newSpace) {
++            /*
++             * The space has changed: immediately compute the active index using
++             * the last opened room in the new space (if any) rather than waiting
++             * for the active room change dispatch, which would otherwise cause the
++             * previous space's selection to briefly be shown.
++             */
++            currentSpaceRef.current = newSpace;
++            newRoomId = SpaceStore.instance.getLastSelectedRoomIdForSpace(newSpace);
++            isRoomChange = true;
++        }
++        updateRoomsAndIndex(newRoomId, isRoomChange);
+     }, [rooms, updateRoomsAndIndex]);
+ 
+     return { activeIndex: listState.index, rooms: listState.roomsWithStickyRoom };
+diff --git a/src/stores/spaces/SpaceStore.ts b/src/stores/spaces/SpaceStore.ts
+index 690beaa..ca2d780 100644
+--- a/src/stores/spaces/SpaceStore.ts
++++ b/src/stores/spaces/SpaceStore.ts
+@@ -270,7 +270,7 @@ export class SpaceStoreClass extends AsyncStoreWithClient<EmptyObject> {
+ 
+         if (contextSwitch) {
+             // view last selected room from space
+-            const roomId = window.localStorage.getItem(getSpaceContextKey(space));
++            const roomId = this.getLastSelectedRoomIdForSpace(space);
+ 
+             // if the space being selected is an invite then always view that invite
+             // else if the last viewed room in this space is joined then view that
+@@ -320,6 +320,17 @@ export class SpaceStoreClass extends AsyncStoreWithClient<EmptyObject> {
+         }
+     }
+ 
++    /**
++     * Returns the room-id of the last active room in a given space.
++     * This is the room that would be opened when switching to the given space.
++     * @param space The space to look up.
++     * @returns the room-id of the room, or null if no room has been recorded for that space.
++     */
++    public getLastSelectedRoomIdForSpace(space: SpaceKey): string | null {
++        const roomId = window.localStorage.getItem(getSpaceContextKey(space));
++        return roomId ?? null;
++    }
++
+     private async loadSuggestedRooms(space: Room): Promise<void> {
+         const suggestedRooms = await this.fetchSuggestedRooms(space);
+         if (this._activeSpace === space.roomId) {
+diff --git a/test/unit-tests/components/viewmodels/roomlist/useStickyRoomListSpaceSwitch-test.tsx b/test/unit-tests/components/viewmodels/roomlist/useStickyRoomListSpaceSwitch-test.tsx
+new file mode 100644
+index 0000000..1537cb1
+--- /dev/null
++++ b/test/unit-tests/components/viewmodels/roomlist/useStickyRoomListSpaceSwitch-test.tsx
+@@ -0,0 +1,220 @@
++/*
++Copyright 2025 New Vector Ltd.
++
++SPDX-License-Identifier: AGPL-3.0-only OR GPL-3.0-only OR LicenseRef-Element-Commercial
++Please see LICENSE files in the repository root for full details.
++*/
++
++import { range } from "lodash";
++import { renderHook } from "jest-matrix-react";
++import { mocked } from "jest-mock";
++
++import type { MatrixClient, Room } from "matrix-js-sdk/src/matrix";
++import {
++    mkRoom,
++    mkSpace,
++    mkStubRoom,
++    resetAsyncStoreWithClient,
++    setupAsyncStoreWithClient,
++    stubClient,
++} from "../../../../test-utils";
++import { useStickyRoomList } from "../../../../../src/components/viewmodels/roomlist/useStickyRoomList";
++import { SdkContextClass } from "../../../../../src/contexts/SDKContext";
++import SpaceStore from "../../../../../src/stores/spaces/SpaceStore";
++import { type SpaceKey } from "../../../../../src/stores/spaces";
++import DMRoomMap from "../../../../../src/utils/DMRoomMap";
++import defaultDispatcher from "../../../../../src/dispatcher/dispatcher";
++import { Action } from "../../../../../src/dispatcher/actions";
++
++describe("useStickyRoomList on space switch", () => {
++    const space1 = "!space1:server";
++    const space2 = "!space2:server";
++
++    let activeSpace: SpaceKey;
++    let viewedRoomId: string | undefined;
++    let lastSelectedRooms: Map<SpaceKey, string>;
++
++    const makeRooms = (prefix: string, count: number): Room[] =>
++        range(count).map((i) => mkStubRoom(`!${prefix}${i}:matrix.org`, `${prefix} ${i}`, undefined));
++
++    const ids = (rooms: Room[]): string[] => rooms.map((r) => r.roomId);
++
++    const renderSticky = (initialRooms: Room[]) =>
++        renderHook(({ rooms }: { rooms: Room[] }) => useStickyRoomList(rooms), {
++            initialProps: { rooms: initialRooms },
++        });
++
++    /**
++     * space1 contains a shared room at index 5, space2 contains the same shared room at index 7.
++     * The user is viewing the shared room while in space1.
++     */
++    function setupSharedRoom() {
++        const shared = mkStubRoom("!shared:matrix.org", "Shared", undefined);
++        const space1Rooms = makeRooms("a", 9);
++        space1Rooms.splice(5, 0, shared);
++        const space2Rooms = makeRooms("b", 9);
++        space2Rooms.splice(7, 0, shared);
++        viewedRoomId = shared.roomId;
++
++        const hook = renderSticky(space1Rooms);
++        expect(hook.result.current.activeIndex).toEqual(5);
++        expect(hook.result.current.rooms[5].roomId).toEqual(shared.roomId);
++        return { shared, space1Rooms, space2Rooms, hook };
++    }
++
++    beforeEach(() => {
++        activeSpace = space1;
++        viewedRoomId = undefined;
++        lastSelectedRooms = new Map();
++        jest.spyOn(SpaceStore.instance, "activeSpace", "get").mockImplementation(() => activeSpace);
++        jest.spyOn(SpaceStore.instance, "getLastSelectedRoomIdForSpace").mockImplementation(
++            (space: SpaceKey) => lastSelectedRooms.get(space) ?? null,
++        );
++        jest.spyOn(SdkContextClass.instance.roomViewStore, "getRoomId").mockImplementation(() => viewedRoomId);
++    });
++
++    afterEach(() => {
++        jest.restoreAllMocks();
++    });
++
++    it("uses the last active room of the entered space, not the viewed shared room", () => {
++        const { space2Rooms, hook } = setupSharedRoom();
++        const target = space2Rooms[2];
++        lastSelectedRooms.set(space2, target.roomId);
++
++        // Space switch, rebuild triggered only by a new list (no space event)
++        activeSpace = space2;
++        hook.rerender({ rooms: [...space2Rooms] });
++
++        expect(hook.result.current.activeIndex).toEqual(2);
++        expect(hook.result.current.rooms[2].roomId).toEqual(target.roomId);
++        // list presented in its own order
++        expect(ids(hook.result.current.rooms)).toEqual(ids(space2Rooms));
++        expect(SpaceStore.instance.getLastSelectedRoomIdForSpace).toHaveBeenCalledWith(space2);
++    });
++
++    it("leaves the active index unset when the last active room is not in the new list", () => {
++        const { space2Rooms, hook } = setupSharedRoom();
++        lastSelectedRooms.set(space2, "!elsewhere:matrix.org");
++
++        activeSpace = space2;
++        hook.rerender({ rooms: [...space2Rooms] });
++
++        // The viewed (shared) room is present but must not be used
++        expect(hook.result.current.activeIndex).toBeUndefined();
++        expect(ids(hook.result.current.rooms)).toEqual(ids(space2Rooms));
++    });
++
++    it("falls back to the viewed room when the entered space has no last active room", () => {
++        const { shared, space2Rooms, hook } = setupSharedRoom();
++
++        activeSpace = space2;
++        hook.rerender({ rooms: [...space2Rooms] });
++
++        expect(hook.result.current.activeIndex).toEqual(7);
++        expect(hook.result.current.rooms[7].roomId).toEqual(shared.roomId);
++        // not rearranged to hold the room at its previous index (5)
++        expect(ids(hook.result.current.rooms)).toEqual(ids(space2Rooms));
++    });
++
++    it("leaves the active index unset when there is no last active room and the viewed room is absent", () => {
++        const { hook } = setupSharedRoom();
++        const otherRooms = makeRooms("c", 10);
++
++        activeSpace = space2;
++        hook.rerender({ rooms: [...otherRooms] });
++
++        expect(hook.result.current.activeIndex).toBeUndefined();
++        expect(ids(hook.result.current.rooms)).toEqual(ids(otherRooms));
++    });
++
++    it("detects a switch back to the previous space", () => {
++        const { shared, space1Rooms, space2Rooms, hook } = setupSharedRoom();
++
++        activeSpace = space2;
++        hook.rerender({ rooms: [...space2Rooms] });
++        expect(hook.result.current.activeIndex).toEqual(7);
++
++        const target = space1Rooms[3];
++        lastSelectedRooms.set(space1, target.roomId);
++        activeSpace = space1;
++        hook.rerender({ rooms: [...space1Rooms] });
++
++        expect(hook.result.current.activeIndex).toEqual(3);
++        expect(hook.result.current.rooms[3].roomId).toEqual(target.roomId);
++        expect(ids(hook.result.current.rooms)).toEqual(ids(space1Rooms));
++        expect(hook.result.current.rooms).toContain(shared);
++    });
++
++    it("keeps the sticky behaviour when the space did not change", () => {
++        const { shared, space1Rooms, hook } = setupSharedRoom();
++
++        // Move the last room to index 5, pushing the shared room to index 6
++        const reordered = [...space1Rooms];
++        const [last] = reordered.splice(9, 1);
++        reordered.splice(5, 0, last);
++        hook.rerender({ rooms: reordered });
++
++        expect(hook.result.current.activeIndex).toEqual(5);
++        expect(hook.result.current.rooms[5].roomId).toEqual(shared.roomId);
++    });
++});
++
++describe("SpaceStore.getLastSelectedRoomIdForSpace", () => {
++    const spaceId = "!lastselected-space:server";
++    const roomId = "!lastselected-room:server";
++    let client: MatrixClient;
++    let rooms: Room[];
++
++    beforeEach(async () => {
++        localStorage.clear();
++        client = stubClient();
++        DMRoomMap.makeShared(client);
++        rooms = [];
++        mkRoom(client, roomId, rooms);
++        mkSpace(client, spaceId, rooms);
++        mocked(client).getRoom.mockImplementation((id) => rooms.find((r) => r.roomId === id) ?? null);
++        jest.spyOn(SdkContextClass.instance.roomViewStore, "getRoomId").mockReturnValue(undefined);
++        await setupAsyncStoreWithClient(SpaceStore.instance, client);
++    });
++
++    afterEach(async () => {
++        jest.restoreAllMocks();
++        await resetAsyncStoreWithClient(SpaceStore.instance);
++        localStorage.clear();
++    });
++
++    it("returns null when no room is recorded for the space", () => {
++        expect(SpaceStore.instance.getLastSelectedRoomIdForSpace(spaceId)).toBeNull();
++    });
++
++    it("returns the room recorded when a room was viewed inside the space", async () => {
++        jest.spyOn(SpaceStore.instance, "isRoomInSpace").mockReturnValue(true);
++        SpaceStore.instance.setActiveSpace(spaceId, false);
++        expect(SpaceStore.instance.activeSpace).toBe(spaceId);
++
++        // @ts-ignore calling a protected function
++        await SpaceStore.instance.onAction({ action: Action.ViewRoom, room_id: roomId });
++
++        expect(SpaceStore.instance.getLastSelectedRoomIdForSpace(spaceId)).toBe(roomId);
++    });
++
++    it("context switch restores the room obtained from getLastSelectedRoomIdForSpace", () => {
++        jest.spyOn(SpaceStore.instance, "isRoomInSpace").mockReturnValue(true);
++        const getLastSpy = jest
++            .spyOn(SpaceStore.instance, "getLastSelectedRoomIdForSpace")
++            .mockReturnValue(roomId);
++        const dispatchSpy = jest.spyOn(defaultDispatcher, "dispatch").mockImplementation(() => {});
++
++        SpaceStore.instance.setActiveSpace(spaceId);
++
++        expect(getLastSpy).toHaveBeenCalledWith(spaceId);
++        expect(dispatchSpy).toHaveBeenCalledWith(
++            expect.objectContaining({
++                action: Action.ViewRoom,
++                room_id: roomId,
++                context_switch: true,
++            }),
++        );
++    });
++});

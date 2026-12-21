@@ -1,0 +1,218 @@
+diff --git a/src/database/mongo/sorted.js b/src/database/mongo/sorted.js
+index 0b5036b..8cafc6c 100644
+--- a/src/database/mongo/sorted.js
++++ b/src/database/mongo/sorted.js
+@@ -177,12 +177,24 @@ module.exports = function (module) {
+ 		return await Promise.all(promises);
+ 	};
+ 
+-	module.sortedSetsCardSum = async function (keys) {
+-		if (!keys || (Array.isArray(keys) && !keys.length)) {
++	module.sortedSetsCardSum = async function (keys, min, max) {
++		const isArray = Array.isArray(keys);
++		if (!keys || (isArray && !keys.length)) {
+ 			return 0;
+ 		}
+ 
+-		const count = await module.client.collection('objects').countDocuments({ _key: Array.isArray(keys) ? { $in: keys } : keys });
++		const query = { _key: isArray ? { $in: keys } : keys };
++		const hasMin = min !== undefined && min !== null && min !== '-inf';
++		const hasMax = max !== undefined && max !== null && max !== '+inf';
++		if (hasMin) {
++			query.score = { $gte: typeof min === 'string' ? parseFloat(min) : min };
++		}
++		if (hasMax) {
++			query.score = query.score || {};
++			query.score.$lte = typeof max === 'string' ? parseFloat(max) : max;
++		}
++
++		const count = await module.client.collection('objects').countDocuments(query);
+ 		return parseInt(count, 10) || 0;
+ 	};
+ 
+diff --git a/src/database/postgres/sorted.js b/src/database/postgres/sorted.js
+index 5e3b6a6..f1e7e12 100644
+--- a/src/database/postgres/sorted.js
++++ b/src/database/postgres/sorted.js
+@@ -221,16 +221,35 @@ SELECT o."_key" k,
+ 		return keys.map(k => parseInt((res.rows.find(r => r.k === k) || { c: 0 }).c, 10));
+ 	};
+ 
+-	module.sortedSetsCardSum = async function (keys) {
++	module.sortedSetsCardSum = async function (keys, min, max) {
+ 		if (!keys || (Array.isArray(keys) && !keys.length)) {
+ 			return 0;
+ 		}
+ 		if (!Array.isArray(keys)) {
+ 			keys = [keys];
+ 		}
+-		const counts = await module.sortedSetsCard(keys);
+-		const sum = counts.reduce((acc, val) => acc + val, 0);
+-		return sum;
++		if (min === undefined || min === '-inf') {
++			min = null;
++		}
++		if (max === undefined || max === '+inf') {
++			max = null;
++		}
++
++		const res = await module.pool.query({
++			name: 'sortedSetsCardSum',
++			text: `
++SELECT COUNT(*) c
++  FROM "legacy_object_live" o
++ INNER JOIN "legacy_zset" z
++         ON o."_key" = z."_key"
++        AND o."type" = z."type"
++ WHERE o."_key" = ANY($1::TEXT[])
++   AND (z."score" >= $2::NUMERIC OR $2::NUMERIC IS NULL)
++   AND (z."score" <= $3::NUMERIC OR $3::NUMERIC IS NULL)`,
++			values: [keys, min, max],
++		});
++
++		return parseInt(res.rows[0].c, 10) || 0;
+ 	};
+ 
+ 	module.sortedSetRank = async function (key, value) {
+diff --git a/src/database/redis/sorted.js b/src/database/redis/sorted.js
+index 07a30ba..11ca11a 100644
+--- a/src/database/redis/sorted.js
++++ b/src/database/redis/sorted.js
+@@ -116,15 +116,27 @@ module.exports = function (module) {
+ 		return await helpers.execBatch(batch);
+ 	};
+ 
+-	module.sortedSetsCardSum = async function (keys) {
++	module.sortedSetsCardSum = async function (keys, min, max) {
+ 		if (!keys || (Array.isArray(keys) && !keys.length)) {
+ 			return 0;
+ 		}
+ 		if (!Array.isArray(keys)) {
+ 			keys = [keys];
+ 		}
+-		const counts = await module.sortedSetsCard(keys);
+-		const sum = counts.reduce((acc, val) => acc + val, 0);
++		if (min === undefined || min === null) {
++			min = '-inf';
++		}
++		if (max === undefined || max === null) {
++			max = '+inf';
++		}
++		const batch = module.client.batch();
++		if (min !== '-inf' || max !== '+inf') {
++			keys.forEach(k => batch.zcount(String(k), min, max));
++		} else {
++			keys.forEach(k => batch.zcard(String(k)));
++		}
++		const counts = await helpers.execBatch(batch);
++		const sum = counts.reduce((acc, val) => acc + (parseInt(val, 10) || 0), 0);
+ 		return sum;
+ 	};
+ 
+diff --git a/types/database/zset.d.ts b/types/database/zset.d.ts
+index b3b5e71..cfdab40 100644
+--- a/types/database/zset.d.ts
++++ b/types/database/zset.d.ts
+@@ -224,7 +224,11 @@ export interface SortedSet {
+ 
+   sortedSetsCard(keys: string[]): Promise<number[]>
+ 
+-  sortedSetsCardSum(keys: string[]): Promise<number>
++  sortedSetsCardSum(
++    keys: string | string[],
++    min?: NumberTowardsMinima,
++    max?: NumberTowardsMaxima,
++  ): Promise<number>
+ 
+   sortedSetsRanks<T extends readonly [] | readonly string[]>(
+     keys: T,
+diff --git a/test/sortedSetsCardSum.js b/test/sortedSetsCardSum.js
+new file mode 100644
+index 0000000..45d13b0
+--- /dev/null
++++ b/test/sortedSetsCardSum.js
+@@ -0,0 +1,84 @@
++'use strict';
++
++const assert = require('assert');
++
++const db = require('./mocks/databasemock');
++
++describe('sortedSetsCardSum() with score ranges', () => {
++	const key1 = 'cardSumRangeTest1';
++	const key2 = 'cardSumRangeTest2';
++	const missing = 'cardSumRangeDoesNotExist';
++
++	before(async () => {
++		await db.sortedSetAdd(key1, [1, 2, 3, 4, 5], ['a', 'b', 'c', 'd', 'e']);
++		await db.sortedSetAdd(key2, [2, 4, 6], ['x', 'y', 'z']);
++	});
++
++	it('should return the total count when no min/max are given', async () => {
++		const sum = await db.sortedSetsCardSum([key1, key2, missing]);
++		assert.strictEqual(sum, 8);
++	});
++
++	it('should return the total count for a single key when no min/max are given', async () => {
++		const sum = await db.sortedSetsCardSum(key1);
++		assert.strictEqual(sum, 5);
++	});
++
++	it('should count elements with min <= score <= max across multiple sets (inclusive)', async () => {
++		const sum = await db.sortedSetsCardSum([key1, key2], 2, 4);
++		assert.strictEqual(sum, 5);
++	});
++
++	it('should ignore nonexistent keys when counting a range', async () => {
++		const sum = await db.sortedSetsCardSum([key1, missing, key2], 2, 4);
++		assert.strictEqual(sum, 5);
++	});
++
++	it('should support -inf as min', async () => {
++		const sum = await db.sortedSetsCardSum([key1, key2], '-inf', 3);
++		assert.strictEqual(sum, 4);
++	});
++
++	it('should support +inf as max', async () => {
++		const sum = await db.sortedSetsCardSum([key1, key2], 4, '+inf');
++		assert.strictEqual(sum, 4);
++	});
++
++	it('should return the total count for -inf/+inf', async () => {
++		const sum = await db.sortedSetsCardSum([key1, key2], '-inf', '+inf');
++		assert.strictEqual(sum, 8);
++	});
++
++	it('should support only a min being provided', async () => {
++		const sum = await db.sortedSetsCardSum([key1, key2], 5);
++		assert.strictEqual(sum, 2);
++	});
++
++	it('should support a range on a single string key', async () => {
++		const sum = await db.sortedSetsCardSum(key1, 2, 3);
++		assert.strictEqual(sum, 2);
++	});
++
++	it('should return 0 when no scores fall in the range', async () => {
++		const sum = await db.sortedSetsCardSum([key1, key2], 7, 10);
++		assert.strictEqual(sum, 0);
++	});
++
++	it('should count a single exact score when min equals max', async () => {
++		const sum = await db.sortedSetsCardSum([key1, key2], 4, 4);
++		assert.strictEqual(sum, 2);
++	});
++
++	it('should return 0 for empty keys even with a range', async () => {
++		assert.strictEqual(await db.sortedSetsCardSum([], 1, 5), 0);
++		assert.strictEqual(await db.sortedSetsCardSum(undefined, 1, 5), 0);
++	});
++
++	it('should work with callbacks and a range', (done) => {
++		db.sortedSetsCardSum([key1, key2], 1, 2, (err, sum) => {
++			assert.ifError(err);
++			assert.strictEqual(sum, 3);
++			done();
++		});
++	});
++});

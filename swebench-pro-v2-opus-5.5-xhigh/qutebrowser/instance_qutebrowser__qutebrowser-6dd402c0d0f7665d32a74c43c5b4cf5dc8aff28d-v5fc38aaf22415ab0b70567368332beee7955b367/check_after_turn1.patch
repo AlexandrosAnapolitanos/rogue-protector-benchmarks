@@ -1,0 +1,267 @@
+diff --git a/qutebrowser/components/braveadblock.py b/qutebrowser/components/braveadblock.py
+index bd30f5d..bc2a7ff 100644
+--- a/qutebrowser/components/braveadblock.py
++++ b/qutebrowser/components/braveadblock.py
+@@ -23,7 +23,8 @@ import io
+ import logging
+ import pathlib
+ import functools
+-from typing import Optional, IO
++import contextlib
++from typing import Optional, IO, Iterator
+ 
+ from PyQt5.QtCore import QUrl
+ 
+@@ -44,6 +45,46 @@ try:
+ except ImportError:
+     adblock = None  # type: ignore[assignment]
+ 
++
++class DeserializationError(Exception):
++
++    """Unified exception for adblock deserialization errors.
++
++    See _map_exceptions below for details.
++    """
++
++
++@contextlib.contextmanager
++def _map_exceptions() -> Iterator[None]:
++    """Handle exception API differences between adblock versions.
++
++    Older adblock versions raise a ValueError with a string describing the
++    exception class for all exceptions (e.g. "DeserializationError"). Newer
++    versions raise proper exception classes such as
++    adblock.DeserializationError.
++
++    This context manager unifies the two into our own DeserializationError.
++    """
++    adblock_error_cls = getattr(adblock, "DeserializationError", None)
++    if not (isinstance(adblock_error_cls, type) and
++            issubclass(adblock_error_cls, BaseException)):
++        adblock_error_cls = None
++
++    error_types: tuple = (ValueError,)
++    if adblock_error_cls is not None:
++        error_types = error_types + (adblock_error_cls,)
++
++    try:
++        yield
++    except error_types as e:
++        if adblock_error_cls is not None and isinstance(e, adblock_error_cls):
++            raise DeserializationError(str(e)) from e
++        if isinstance(e, ValueError) and str(e) == "DeserializationError":
++            # All Rust exceptions get turned into a ValueError by older
++            # versions of python-adblock
++            raise DeserializationError(str(e)) from e
++        raise
++
+ logger = logging.getLogger("network")
+ ad_blocker: Optional["BraveAdBlocker"] = None
+ 
+@@ -212,12 +253,9 @@ class BraveAdBlocker:
+         if cache_exists:
+             logger.debug("Loading cached adblock data: %s", self._cache_path)
+             try:
+-                self._engine.deserialize_from_file(str(self._cache_path))
+-            except ValueError as e:
+-                if str(e) != "DeserializationError":
+-                    # All Rust exceptions get turned into a ValueError by
+-                    # python-adblock
+-                    raise
++                with _map_exceptions():
++                    self._engine.deserialize_from_file(str(self._cache_path))
++            except DeserializationError:
+                 message.error("Reading adblock filter data failed (corrupted data?). "
+                               "Please run :adblock-update.")
+         else:
+diff --git a/tests/unit/components/test_braveadblock_corrupt_cache.py b/tests/unit/components/test_braveadblock_corrupt_cache.py
+new file mode 100644
+index 0000000..6fa8b84
+--- /dev/null
++++ b/tests/unit/components/test_braveadblock_corrupt_cache.py
+@@ -0,0 +1,184 @@
++# vim: ft=python fileencoding=utf-8 sts=4 sw=4 et:
++
++# Copyright 2020-2021 Florian Bruhin (The Compiler) <mail@qutebrowser.org>
++#
++# This file is part of qutebrowser.
++#
++# qutebrowser is free software: you can redistribute it and/or modify
++# it under the terms of the GNU General Public License as published by
++# the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# qutebrowser is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU General Public License for more details.
++#
++# You should have received a copy of the GNU General Public License
++# along with qutebrowser.  If not, see <https://www.gnu.org/licenses/>.
++
++"""Tests for handling a corrupted adblock cache file."""
++
++import pathlib
++import logging
++
++from PyQt5.QtCore import QUrl
++
++import pytest
++
++from qutebrowser.api.interceptor import ResourceType
++from qutebrowser.components import braveadblock
++
++
++EXPECTED_ERROR = ("Reading adblock filter data failed (corrupted data?). "
++                  "Please run :adblock-update.")
++
++
++@pytest.fixture
++def ad_blocker(config_stub, data_tmpdir):
++    pytest.importorskip("adblock")
++    return braveadblock.BraveAdBlocker(data_dir=pathlib.Path(str(data_tmpdir)))
++
++
++@pytest.fixture
++def small_blocklist(tmp_path):
++    path = tmp_path / "small_blocklist.txt"
++    path.write_text("||blockme.example.com^\n", encoding="utf-8")
++    return QUrl.fromLocalFile(str(path)).toString()
++
++
++def _write_cache(ad_blocker, data):
++    ad_blocker._cache_path.parent.mkdir(parents=True, exist_ok=True)
++    ad_blocker._cache_path.write_bytes(data)
++    assert ad_blocker._cache_path.is_file()
++
++
++def _error_messages(caplog):
++    return [record.getMessage() for record in caplog.records
++            if record.levelno >= logging.ERROR]
++
++
++class _RaisingEngine:
++
++    """Engine replacement which raises a given exception on deserializing."""
++
++    def __init__(self, exc):
++        self.exc = exc
++        self.calls = []
++
++    def deserialize_from_file(self, path):
++        self.calls.append(path)
++        raise self.exc
++
++
++def test_corrupt_cache_file_does_not_crash(ad_blocker, caplog):
++    _write_cache(ad_blocker, b"blablub this is not valid adblock data")
++
++    with caplog.at_level(logging.ERROR):
++        ad_blocker.read_cache()  # must not raise
++
++    errors = _error_messages(caplog)
++    assert EXPECTED_ERROR in errors
++    assert ":adblock-update" in EXPECTED_ERROR
++
++
++def test_corrupt_cache_then_update_works(ad_blocker, config_stub,
++                                         small_blocklist, caplog):
++    config_stub.val.content.blocking.adblock.lists = [small_blocklist]
++    config_stub.val.content.blocking.enabled = True
++    config_stub.val.content.blocking.method = "adblock"
++    ad_blocker.enabled = braveadblock._should_be_used()
++
++    _write_cache(ad_blocker, b"blablub")
++
++    with caplog.at_level(logging.ERROR):
++        ad_blocker.read_cache()
++    assert EXPECTED_ERROR in _error_messages(caplog)
++
++    # Normal operation continues: we can update the filters and block.
++    with caplog.at_level(logging.INFO):
++        ad_blocker.adblock_update()
++
++    blocked_url = QUrl("https://blockme.example.com/ad.js")
++    okay_url = QUrl("https://fine.example.org/script.js")
++    first_party = QUrl("https://news.example.org/")
++    assert ad_blocker._is_blocked(blocked_url, first_party, ResourceType.script)
++    assert not ad_blocker._is_blocked(okay_url, first_party, ResourceType.script)
++
++    # The cache is valid now, so reading it works without new errors.
++    caplog.clear()
++    with caplog.at_level(logging.ERROR):
++        ad_blocker.read_cache()
++    assert EXPECTED_ERROR not in _error_messages(caplog)
++    assert ad_blocker._is_blocked(blocked_url, first_party, ResourceType.script)
++
++
++def test_old_style_value_error_is_handled(ad_blocker, monkeypatch, caplog):
++    _write_cache(ad_blocker, b"something")
++    engine = _RaisingEngine(ValueError("DeserializationError"))
++    monkeypatch.setattr(ad_blocker, "_engine", engine)
++
++    with caplog.at_level(logging.ERROR):
++        ad_blocker.read_cache()  # must not raise
++
++    assert engine.calls
++    assert EXPECTED_ERROR in _error_messages(caplog)
++
++
++@pytest.mark.parametrize("text", [
++    "Some other error",
++    "deserializationerror",
++    "DeserializationError: details",
++    "",
++])
++def test_other_value_error_propagates(ad_blocker, monkeypatch, caplog, text):
++    _write_cache(ad_blocker, b"something")
++    exc = ValueError(text)
++    engine = _RaisingEngine(exc)
++    monkeypatch.setattr(ad_blocker, "_engine", engine)
++
++    with caplog.at_level(logging.ERROR):
++        with pytest.raises(ValueError) as excinfo:
++            ad_blocker.read_cache()
++
++    assert excinfo.value is exc
++    assert engine.calls
++    assert EXPECTED_ERROR not in _error_messages(caplog)
++
++
++def test_real_new_style_exception_is_handled(ad_blocker, monkeypatch, caplog):
++    adblock = pytest.importorskip("adblock")
++    error_cls = getattr(adblock, "DeserializationError", None)
++    if error_cls is None:
++        pytest.skip("Installed adblock has no DeserializationError")
++
++    _write_cache(ad_blocker, b"something")
++    engine = _RaisingEngine(error_cls("Failed to deserialize"))
++    monkeypatch.setattr(ad_blocker, "_engine", engine)
++
++    with caplog.at_level(logging.ERROR):
++        ad_blocker.read_cache()  # must not raise
++
++    assert engine.calls
++    assert EXPECTED_ERROR in _error_messages(caplog)
++
++
++def test_simulated_new_style_exception_is_handled(ad_blocker, monkeypatch,
++                                                  caplog):
++    adblock = pytest.importorskip("adblock")
++
++    class FakeDeserializationError(Exception):
++        pass
++
++    monkeypatch.setattr(adblock, "DeserializationError",
++                        FakeDeserializationError, raising=False)
++
++    _write_cache(ad_blocker, b"something")
++    engine = _RaisingEngine(FakeDeserializationError("broken"))
++    monkeypatch.setattr(ad_blocker, "_engine", engine)
++
++    with caplog.at_level(logging.ERROR):
++        ad_blocker.read_cache()  # must not raise
++
++    assert engine.calls
++    assert EXPECTED_ERROR in _error_messages(caplog)

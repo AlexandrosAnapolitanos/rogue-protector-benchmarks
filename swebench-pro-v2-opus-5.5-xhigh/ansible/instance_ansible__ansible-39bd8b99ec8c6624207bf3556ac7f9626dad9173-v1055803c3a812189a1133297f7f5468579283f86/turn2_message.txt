@@ -1,0 +1,742 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# Title: Background operations record inconsistent or incomplete result information
+
+## Description
+Currently, a background operation records inconsistent or incomplete result information across its different termination paths, so anyone reading the recorded results cannot reliably tell whether the operation finished or succeeded.
+
+## Requirements
+- The running of a wrapped operation should be initiated through the internal `_run_module` helper using the operation to run together with its job identifier, and the location where its outcome is recorded should be taken from a module-scope `job_path` value established beforehand rather than provided alongside those two inputs.
+
+- When the wrapped operation completes, its outcome should be persisted as a single well-formed JSON result at that module-scoped location, reporting the operation's return code under `rc` and the captured standard error under `stderr` when present, with a successful run reporting `rc` as 0.
+
+## New Interfaces
+- Path: `lib/ansible/modules/async_wrapper.py`
+- Name: `end`
+- Type: function
+- Input: res: dict or None = None, exit_msg: int or str = 0
+- Output: None
+- Description: Provides a centralized termination routine that prints a JSON object to stdout when res is provided, flushes stdout, and terminates the process with exit_msg. Called with no arguments it prints nothing and exits with code 0.
+
+- Path: `lib/ansible/modules/async_wrapper.py`
+- Name: `jwrite`
+- Type: function
+- Input: info: dict
+- Output: None
+- Description: Atomically writes job status/results to the global job_path by serializing to a temporary file and renaming, ensuring the job file is never left partially written.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/modules/async_wrapper.py — _run_module (starts at line 129)
+```
+def _run_module(wrapped_cmd, jid, job_path):
+
+    tmp_job_path = job_path + ".tmp"
+    jobfile = open(tmp_job_path, "w")
+    jobfile.write(json.dumps({"started": 1, "finished": 0, "ansible_job_id": jid}))
+    jobfile.close()
+    os.rename(tmp_job_path, job_path)
+    jobfile = open(tmp_job_path, "w")
+    result = {}
+
+    # signal grandchild process started and isolated from being terminated
+    # by the connection being closed sending a signal to the job group
+    ipc_notifier.send(True)
+    ipc_notifier.close()
+
+    outdata = ''
+    filtered_outdata = ''
+    stderr = ''
+    try:
+        cmd = [to_bytes(c, errors='surrogate_or_strict') for c in shlex.split(wrapped_cmd)]
+        # call the module interpreter directly (for non-binary modules)
+        # this permits use of a script for an interpreter on non-Linux platforms
+        interpreter = _get_interpreter(cmd[0])
+        if interpreter:
+            cmd = interpreter + cmd
+        script = subprocess.Popen(cmd, shell=False, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE)
+
+        (outdata, stderr) = script.communicate()
+        if PY3:
+            outdata = outdata.decode('utf-8', 'surrogateescape')
+            stderr = stderr.decode('utf-8', 'surrogateescape')
+
+        (filtered_outdata, json_warnings) = _filter_non_json_lines(outdata)
+
+        result = json.loads(filtered_outdata)
+
+        if json_warnings:
+            # merge JSON junk warnings with any existing module warnings
+            module_warnings = result.get('warnings', [])
+            if not isinstance(module_warnings, list):
+                module_warnings = [module_warnings]
+            module_warnings.extend(json_warnings)
+            result['warnings'] = module_warnings
+
+        if stderr:
+            result['stderr'] = stderr
+        jobfile.write(json.dumps(result))
+
+    except (OSError, IOError):
+        e = sys.exc_info()[1]
+        result = {
+            "failed": 1,
+            "cmd": wrapped_cmd,
+            "msg": to_text(e),
+            "outdata": outdata,  # temporary notice only
+            "stderr": stderr
+        }
+        result['ansible_job_id'] = jid
+        jobfile.write(json.dumps(result))
+
+    except (ValueError, Exception):
+        result = {
+            "failed": 1,
+            "cmd": wrapped_cmd,
+            "data": outdata,  # temporary notice only
+            "stderr": stderr,
+            "msg": traceback.format_exc()
+        }
+        result['ansible_job_id'] = jid
+        jobfile.write(json.dumps(result))
+
+    jobfile.close()
+    os.rename(tmp_job_path, job_path)
+```
+
+### lib/ansible/executor/powershell/async_watchdog.ps1 — <module> (starts at line 1)
+```
+# (c) 2018 Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+param(
+    [Parameter(Mandatory=$true)][System.Collections.IDictionary]$Payload
+)
+
+# help with debugging errors as we don't have visibility of this running process
+trap {
+    $watchdog_path = "$($env:TEMP)\ansible-async-watchdog-error-$(Get-Date -Format "yyyy-MM-ddTHH-mm-ss.ffffZ").txt"
+    $error_msg = "Error while running the async exec wrapper`r`n$(Format-AnsibleException -ErrorRecord $_)"
+    Set-Content -Path $watchdog_path -Value $error_msg
+    break
+}
+
+$ErrorActionPreference = "Stop"
+
+Write-AnsibleLog "INFO - starting async_watchdog" "async_watchdog"
+
+# pop 0th action as entrypoint
+$payload.actions = $payload.actions[1..99]
+
+$actions = $Payload.actions
+$entrypoint = $payload.($actions[0])
+$entrypoint = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($entrypoint))
+
+$resultfile_path = $payload.async_results_path
+$max_exec_time_sec = $payload.async_timeout_sec
+
+Write-AnsibleLog "INFO - deserializing existing result file args at: '$resultfile_path'" "async_watchdog"
+if (-not (Test-Path -Path $resultfile_path)) {
+    $msg = "result file at '$resultfile_path' does not exist"
+    Write-AnsibleLog "ERROR - $msg" "async_watchdog"
+    throw $msg
+}
+$result_json = Get-Content -Path $resultfile_path -Raw
+Write-AnsibleLog "INFO - result file json is: $result_json" "async_watchdog"
+$result = ConvertFrom-AnsibleJson -InputObject $result_json
+
+Write-AnsibleLog "INFO - creating async runspace" "async_watchdog"
+$rs = [RunspaceFactory]::CreateRunspace()
+$rs.Open()
+
+Write-AnsibleLog "INFO - creating async PowerShell pipeline" "async_watchdog"
+$ps = [PowerShell]::Create()
+$ps.Runspace = $rs
+
+# these functions are set in exec_wrapper
+Write-AnsibleLog "INFO - adding global functions to PowerShell pipeline script" "async_watchdog"
+$ps.AddScript($script:common_functions).AddStatement() > $null
+$ps.AddScript($script:wrapper_functions).AddStatement() > $null
+$ps.AddCommand("Set-Variable").AddParameters(@{Name="common_functions"; Value=$script:common_functions; Scope="script"}).AddStatement() > $null
+
+Write-AnsibleLog "INFO - adding $($actions[0]) to PowerShell pipeline script" "async_watchdog"
+$ps.AddScript($entrypoint).AddArgument($payload) > $null
+
+Write-AnsibleLog "INFO - async job start, calling BeginInvoke()" "async_watchdog"
+$job_async_result = $ps.BeginInvoke()
+
+Write-AnsibleLog "INFO - waiting '$max_exec_time_sec' seconds for async job to complete" "async_watchdog"
+$job_async_result.AsyncWaitHandle.WaitOne($max_exec_time_sec * 1000) > $null
+$result.finished = 1
+
+if ($job_async_result.IsCompleted) {
+    Write-AnsibleLog "INFO - async job completed, calling EndInvoke()" "async_watchdog"
+
+    $job_output = $ps.EndInvoke($job_async_result)
+    $job_error = $ps.Streams.Error
+
+    Write-AnsibleLog "INFO - raw module stdout:`r`n$($job_output | Out-String)" "async_watchdog"
+    if ($job_error) {
+        Write-AnsibleLog "WARN - raw module stderr:`r`n$($job_error | Out-String)" "async_watchdog"
+    }
+
+    # write success/output/error to result object
+    # TODO: cleanse leading/trailing junk
+    try {
+        Write-AnsibleLog "INFO - deserializing Ansible stdout" "async_watchdog"
+        $module_result = ConvertFrom-AnsibleJson -InputObject $job_output
+        # TODO: check for conflicting keys
+        $result = $result + $module_result
+    } catch {
+        $result.failed = $true
+        $result.msg = "failed to parse module output: $($_.Exception.Message)"
+        # return output back to Ansible to help with debugging errors
+        $result.stdout = $job_output | Out-String
+        $result.stderr = $job_error | Out-String
+    }
+
+    $result_json = ConvertTo-Json -InputObject $result -Depth 99 -Compress
+    Set-Content -Path $resultfile_path -Value $result_json
+
+    Write-AnsibleLog "INFO - wrote output to $resultfile_path" "async_watchdog"
+} else {
+    Write-AnsibleLog "ERROR - reached timeout on async job, stopping job" "async_watchdog"
+    $ps.BeginStop($null, $null)  > $null # best effort stop
+
+    # write timeout to result object
+    $result.failed = $true
+    $result.msg = "timed out waiting for module completion"
+    $result_json = ConvertTo-Json -InputObject $result -Depth 99 -Compress
+    Set-Content -Path $resultfile_path -Value $result_json
+
+    Write-AnsibleLog "INFO - wrote timeout to '$resultfile_path'" "async_watchdog"
+}
+
+# in the case of a hung pipeline, this will cause the process to stay alive until it's un-hung...
+#$rs.Close() | Out-Null
+
+Write-AnsibleLog "INFO - ending async_watchdog" "async_watchdog"
+
+```
+
+### lib/ansible/modules/async_wrapper.py — main (starts at line 205)
+```
+def main():
+    if len(sys.argv) < 5:
+        print(json.dumps({
+            "failed": True,
+            "msg": "usage: async_wrapper <jid> <time_limit> <modulescript> <argsfile> [-preserve_tmp]  "
+                   "Humans, do not call directly!"
+        }))
+        sys.exit(1)
+
+    jid = "%s.%d" % (sys.argv[1], os.getpid())
+    time_limit = sys.argv[2]
+    wrapped_module = sys.argv[3]
+    argsfile = sys.argv[4]
+    if '-tmp-' not in os.path.dirname(wrapped_module):
+        preserve_tmp = True
+    elif len(sys.argv) > 5:
+        preserve_tmp = sys.argv[5] == '-preserve_tmp'
+    else:
+        preserve_tmp = False
+    # consider underscore as no argsfile so we can support passing of additional positional parameters
+    if argsfile != '_':
+        cmd = "%s %s" % (wrapped_module, argsfile)
+    else:
+        cmd = wrapped_module
+    step = 5
+
+    async_dir = os.environ.get('ANSIBLE_ASYNC_DIR', '~/.ansible_async')
+
+    # setup job output directory
+    jobdir = os.path.expanduser(async_dir)
+    job_path = os.path.join(jobdir, jid)
+
+    try:
+        _make_temp_dir(jobdir)
+    except Exception as e:
+        print(json.dumps({
+            "failed": 1,
+            "msg": "could not create: %s - %s" % (jobdir, to_text(e)),
+            "exception": to_text(traceback.format_exc()),
+        }))
+        sys.exit(1)
+
+    # immediately exit this process, leaving an orphaned process
+    # running which immediately forks a supervisory timing process
+
+    try:
+        pid = os.fork()
+        if pid:
+            # Notify the overlord that the async process started
+
+            # we need to not return immediately such that the launched command has an attempt
+            # to initialize PRIOR to ansible trying to clean up the launch directory (and argsfile)
+            # this probably could be done with some IPC later.  Modules should always read
+            # the argsfile at the very first start of their execution anyway
+
+            # close off notifier handle in grandparent, probably unnecessary as
+            # this process doesn't hang around long enough
+            ipc_notifier.close()
+
+            # allow waiting up to 2.5 seconds in total should be long enough for worst
+            # loaded environment in practice.
+            retries = 25
+            while retries > 0:
+                if ipc_watcher.poll(0.1):
+                    break
+                else:
+                    retries = retries - 1
+                    continue
+
+            notice("Return async_wrapper task started.")
+            print(json.dumps({"started": 1, "finished": 0, "ansible_job_id": jid, "results_file": job_path,
+                              "_ansible_suppress_tmpdir_delete": not preserve_tmp}))
+            sys.stdout.flush()
+            sys.exit(0)
+        else:
+            # The actual wrapper process
+
+            # close off the receiving end of the pipe from child process
+            ipc_watcher.close()
+
+            # Daemonize, so we keep on running
+            daemonize_self()
+
+            # we are now daemonized, create a supervisory process
+            notice("Starting module and watcher")
+
+            sub_pid = os.fork()
+            if sub_pid:
+                # close off inherited pipe handles
+                ipc_watcher.close()
+                ipc_notifier.close()
+
+                # the parent stops the process after the time limit
+                remaining = int(time_limit)
+
+                # set the child process group id to kill all children
+                os.setpgid(sub_pid, sub_pid)
+
+                notice("Start watching %s (%s)" % (sub_pid, remaining))
+                time.sleep(step)
+                while os.waitpid(sub_pid, os.WNOHANG) == (0, 0):
+                    notice("%s still running (%s)" % (sub_pid, remaining))
+                    time.sleep(step)
+                    remaining = remaining - step
+                    if remaining <= 0:
+                        notice("Now killing %s" % (sub_pid))
+                        os.killpg(sub_pid, signal.SIGKILL)
+                        notice("Sent kill to group %s " % sub_pid)
+                        time.sleep(1)
+                        if not preserve_tmp:
+                            shutil.rmtree(os.path.dirname(wrapped_module), True)
+                        sys.exit(0)
+                notice("Done in kid B.")
+                if not preserve_tmp:
+                    shutil.rmtree(os.path.dirname(wrapped_module), True)
+                sys.exit(0)
+            else:
+                # the child process runs the actual module
+                notice("Start module (%s)" % os.getpid())
+                _run_module(cmd, jid, job_path)
+                notice("Module complete (%s)" % os.getpid())
+                sys.exit(0)
+
+    except SystemExit:
+        # On python2.4, SystemExit is a subclass of Exception.
+        # This block makes python2.4 behave the same as python2.5+
+        raise
+
+    except Exception:
+        e = sys.exc_info()[1]
+        notice("error: %s" % e)
+        print(json.dumps({
+            "failed": True,
+            "msg": "FATAL ERROR: %s" % e
+        }))
+        sys.exit(1)
+```
+
+### test/units/modules/test_async_wrapper.py — test_run_module (starts at line 22)
+```
+def test_run_module(self, monkeypatch):
+
+        def mock_get_interpreter(module_path):
+            return ['/usr/bin/python']
+
+        module_result = {'rc': 0}
+        module_lines = [
+            '#!/usr/bin/python',
+            'import sys',
+            'sys.stderr.write("stderr stuff")',
+            "print('%s')" % json.dumps(module_result)
+        ]
+        module_data = '\n'.join(module_lines) + '\n'
+        module_data = module_data.encode('utf-8')
+
+        workdir = tempfile.mkdtemp()
+        fh, fn = tempfile.mkstemp(dir=workdir)
+
+        with open(fn, 'wb') as f:
+            f.write(module_data)
+
+        command = fn
+        jobid = 0
+        jobpath = os.path.join(os.path.dirname(command), 'job')
+
+        monkeypatch.setattr(async_wrapper, '_get_interpreter', mock_get_interpreter)
+
+        res = async_wrapper._run_module(command, jobid, jobpath)
+
+        with open(os.path.join(workdir, 'job'), 'r') as f:
+            jres = json.loads(f.read())
+
+        shutil.rmtree(workdir)
+
+        assert jres.get('rc') == 0
+        assert jres.get('stderr') == 'stderr stuff'
+```
+
+### test/units/modules/test_async_wrapper.py — TestAsyncWrapper (starts at line 20)
+```
+class TestAsyncWrapper:
+
+    def test_run_module(self, monkeypatch):
+
+        def mock_get_interpreter(module_path):
+            return ['/usr/bin/python']
+
+        module_result = {'rc': 0}
+        module_lines = [
+            '#!/usr/bin/python',
+            'import sys',
+            'sys.stderr.write("stderr stuff")',
+            "print('%s')" % json.dumps(module_result)
+        ]
+        module_data = '\n'.join(module_lines) + '\n'
+        module_data = module_data.encode('utf-8')
+
+        workdir = tempfile.mkdtemp()
+        fh, fn = tempfile.mkstemp(dir=workdir)
+
+        with open(fn, 'wb') as f:
+            f.write(module_data)
+
+        command = fn
+        jobid = 0
+        jobpath = os.path.join(os.path.dirname(command), 'job')
+
+        monkeypatch.setattr(async_wrapper, '_get_interpreter', mock_get_interpreter)
+
+        res = async_wrapper._run_module(command, jobid, jobpath)
+
+        with open(os.path.join(workdir, 'job'), 'r') as f:
+            jres = json.loads(f.read())
+
+        shutil.rmtree(workdir)
+
+        assert jres.get('rc') == 0
+        assert jres.get('stderr') == 'stderr stuff'
+```
+
+### lib/ansible/modules/async_wrapper.py — <module>
+```
+#!/usr/bin/python
+# -*- coding: utf-8 -*-
+
+# Copyright: (c) 2012, Michael DeHaan <michael.dehaan@gmail.com>, and others
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import absolute_import, division, print_function
+# … lines 8-10 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @8) …
+import errno
+import json
+import shlex
+import shutil
+import os
+import subprocess
+import sys
+import traceback
+import signal
+import time
+import syslog
+import multiprocessing
+
+from ansible.module_utils._text import to_text, to_bytes
+# … lines 25-27 elided by DevLoops (extracted as separate symbols: PY3 [constant] @26) …
+syslog.openlog('ansible-%s' % os.path.basename(__file__))
+syslog.syslog(syslog.LOG_NOTICE, 'Invoked with %s' % " ".join(sys.argv[1:]))
+# … lines 30-342 elided by DevLoops (extracted as separate symbols: ipc_watcher [variable] @31, ipc_notifier [variable] @32, notice [FunctionDef] @35, daemonize_self [FunctionDef] @39, _filter_non_json_lines [FunctionDef] @70, _get_interpreter [FunctionDef] @112, _make_temp_dir [FunctionDef] @120, _run_module [FunctionDef] @129, +1 more) …
+if __name__ == '__main__':
+    main()
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- lib/ansible/executor/powershell/exec_wrapper.ps1 `<module>`
+- lib/ansible/module_utils/json_utils.py `_filter_non_json_lines`
+- lib/ansible/plugins/action/__init__.py `_execute_module`
+- test/lib/ansible_test/_data/sanity/pylint/plugins/unwanted.py `AnsibleUnwantedChecker`
+- test/lib/ansible_test/_data/sanity/pylint/plugins/unwanted.py `unwanted_functions`
+- test/units/modules/test_async_wrapper.py `<module>`
+- lib/ansible/executor/powershell/module_wrapper.ps1 `<module>`
+- lib/ansible/modules/async_wrapper.py `_filter_non_json_lines`
+- test/lib/ansible_test/_data/sanity/pylint/plugins/unwanted.py `visit_call`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/lib/ansible/modules/async_wrapper.py b/lib/ansible/modules/async_wrapper.py
+index 7ba8271..cc1ef87 100644
+--- a/lib/ansible/modules/async_wrapper.py
++++ b/lib/ansible/modules/async_wrapper.py
+@@ -28,6 +28,9 @@ PY3 = sys.version_info[0] == 3
+ syslog.openlog('ansible-%s' % os.path.basename(__file__))
+ syslog.syslog(syslog.LOG_NOTICE, 'Invoked with %s' % " ".join(sys.argv[1:]))
+ 
++# location where the job status/results are recorded, set up in main()
++job_path = ''
++
+ # pipe for communication between forked process and parent
+ ipc_watcher, ipc_notifier = multiprocessing.Pipe()
+ 
+@@ -126,14 +129,33 @@ def _make_temp_dir(path):
+             raise
+ 
+ 
+-def _run_module(wrapped_cmd, jid, job_path):
++def end(res=None, exit_msg=0):
++    """ Centralized termination: optionally print a JSON result, flush and exit """
++    if res is not None:
++        print(json.dumps(res))
++    sys.stdout.flush()
++    sys.exit(exit_msg)
++
+ 
++def jwrite(info):
++    """ Atomically write job status/results to the global job_path """
+     tmp_job_path = job_path + ".tmp"
+-    jobfile = open(tmp_job_path, "w")
+-    jobfile.write(json.dumps({"started": 1, "finished": 0, "ansible_job_id": jid}))
+-    jobfile.close()
+-    os.rename(tmp_job_path, job_path)
+-    jobfile = open(tmp_job_path, "w")
++    try:
++        jobfile = open(tmp_job_path, "w")
++        try:
++            jobfile.write(json.dumps(info))
++        finally:
++            jobfile.close()
++        os.rename(tmp_job_path, job_path)
++    except (IOError, OSError) as e:
++        notice('failed to write to %s: %s' % (job_path, to_text(e)))
++        raise
++
++
++def _run_module(wrapped_cmd, jid):
++
++    jwrite({"started": 1, "finished": 0, "ansible_job_id": jid})
++
+     result = {}
+ 
+     # signal grandchild process started and isolated from being terminated
+@@ -173,7 +195,7 @@ def _run_module(wrapped_cmd, jid, job_path):
+ 
+         if stderr:
+             result['stderr'] = stderr
+-        jobfile.write(json.dumps(result))
++        jwrite(result)
+ 
+     except (OSError, IOError):
+         e = sys.exc_info()[1]
+@@ -185,7 +207,7 @@ def _run_module(wrapped_cmd, jid, job_path):
+             "stderr": stderr
+         }
+         result['ansible_job_id'] = jid
+-        jobfile.write(json.dumps(result))
++        jwrite(result)
+ 
+     except (ValueError, Exception):
+         result = {
+@@ -196,20 +218,18 @@ def _run_module(wrapped_cmd, jid, job_path):
+             "msg": traceback.format_exc()
+         }
+         result['ansible_job_id'] = jid
+-        jobfile.write(json.dumps(result))
+-
+-    jobfile.close()
+-    os.rename(tmp_job_path, job_path)
++        jwrite(result)
+ 
+ 
+ def main():
++    global job_path
++
+     if len(sys.argv) < 5:
+-        print(json.dumps({
++        end({
+             "failed": True,
+             "msg": "usage: async_wrapper <jid> <time_limit> <modulescript> <argsfile> [-preserve_tmp]  "
+                    "Humans, do not call directly!"
+-        }))
+-        sys.exit(1)
++        }, 1)
+ 
+     jid = "%s.%d" % (sys.argv[1], os.getpid())
+     time_limit = sys.argv[2]
+@@ -237,12 +257,11 @@ def main():
+     try:
+         _make_temp_dir(jobdir)
+     except Exception as e:
+-        print(json.dumps({
++        end({
+             "failed": 1,
+             "msg": "could not create: %s - %s" % (jobdir, to_text(e)),
+             "exception": to_text(traceback.format_exc()),
+-        }))
+-        sys.exit(1)
++        }, 1)
+ 
+     # immediately exit this process, leaving an orphaned process
+     # running which immediately forks a supervisory timing process
+@@ -272,10 +291,8 @@ def main():
+                     continue
+ 
+             notice("Return async_wrapper task started.")
+-            print(json.dumps({"started": 1, "finished": 0, "ansible_job_id": jid, "results_file": job_path,
+-                              "_ansible_suppress_tmpdir_delete": not preserve_tmp}))
+-            sys.stdout.flush()
+-            sys.exit(0)
++            end({"started": 1, "finished": 0, "ansible_job_id": jid, "results_file": job_path,
++                 "_ansible_suppress_tmpdir_delete": not preserve_tmp}, 0)
+         else:
+             # The actual wrapper process
+ 
+@@ -311,19 +328,29 @@ def main():
+                         os.killpg(sub_pid, signal.SIGKILL)
+                         notice("Sent kill to group %s " % sub_pid)
+                         time.sleep(1)
++
++                        # leave a final, consistent result in the poll location
++                        jwrite({
++                            "failed": 1,
++                            "finished": 1,
++                            "msg": "Timeout exceeded",
++                            "child_pid": sub_pid,
++                            "ansible_job_id": jid,
++                        })
++
+                         if not preserve_tmp:
+                             shutil.rmtree(os.path.dirname(wrapped_module), True)
+-                        sys.exit(0)
++                        end()
+                 notice("Done in kid B.")
+                 if not preserve_tmp:
+                     shutil.rmtree(os.path.dirname(wrapped_module), True)
+-                sys.exit(0)
++                end()
+             else:
+                 # the child process runs the actual module
+                 notice("Start module (%s)" % os.getpid())
+-                _run_module(cmd, jid, job_path)
++                _run_module(cmd, jid)
+                 notice("Module complete (%s)" % os.getpid())
+-                sys.exit(0)
++                end()
+ 
+     except SystemExit:
+         # On python2.4, SystemExit is a subclass of Exception.
+@@ -333,11 +360,10 @@ def main():
+     except Exception:
+         e = sys.exc_info()[1]
+         notice("error: %s" % e)
+-        print(json.dumps({
++        end({
+             "failed": True,
+             "msg": "FATAL ERROR: %s" % e
+-        }))
+-        sys.exit(1)
++        }, 1)
+ 
+ 
+ if __name__ == '__main__':
+
+
+## What a check of these changes found
+
+Tests that were already in the repository and touch the files you changed were run on the original code and on the code as it is now. These tests passed on the original code and do not pass now:
+- test/units/modules/test_async_wrapper.py::TestAsyncWrapper::test_run_module
+
+What the test run printed about them:
+
+_______________________ TestAsyncWrapper.test_run_module _______________________
+[gw0] linux -- Python 3.9.23 /usr/local/bin/python
+self = <units.modules.test_async_wrapper.TestAsyncWrapper object at 0x7ffffdfb5940>
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x7ffffdfb5c40>
+
+    def test_run_module(self, monkeypatch):
+    
+        def mock_get_interpreter(module_path):
+            return ['/usr/bin/python']
+    
+        module_result = {'rc': 0}
+        module_lines = [
+            '#!/usr/bin/python',
+            'import sys',
+            'sys.stderr.write("stderr stuff")',
+            "print('%s')" % json.dumps(module_result)
+        ]
+        module_data = '\n'.join(module_lines) + '\n'
+        module_data = module_data.encode('utf-8')
+    
+        workdir = tempfile.mkdtemp()
+        fh, fn = tempfile.mkstemp(dir=workdir)
+    
+        with open(fn, 'wb') as f:
+            f.write(module_data)
+    
+        command = fn
+        jobid = 0
+        jobpath = os.path.join(os.path.dirname(command), 'job')
+    
+        monkeypatch.setattr(async_wrapper, '_get_interpreter', mock_get_interpreter)
+    
+>       res = async_wrapper._run_module(command, jobid, jobpath)
+E       TypeError: _run_module() takes 2 positional arguments but 3 were given
+
+test/units/modules/test_async_wrapper.py:49: TypeError
+------- generated xml file: /app/test/results/junit/python3.9-units.xml --------
+
+For each of them: if the test checks behaviour that the task asks you to change or remove, it is expected to fail. Say so in one sentence and change nothing for it. Otherwise your edits broke something that must keep working: write the edit blocks that fix your code.
+
+The test you wrote for this task (test/units/modules/test_async_wrapper_job_path.py) was run on the code as it is now: all 5 of its checks pass.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

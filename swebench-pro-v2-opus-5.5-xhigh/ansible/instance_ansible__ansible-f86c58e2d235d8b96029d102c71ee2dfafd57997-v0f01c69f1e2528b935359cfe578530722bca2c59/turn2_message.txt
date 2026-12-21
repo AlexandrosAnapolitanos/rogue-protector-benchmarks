@@ -1,0 +1,501 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# Title
+SSH stderr from Windows hosts can expose raw CLIXML instead of readable errors
+
+## Description
+When running commands against Windows hosts over SSH, stderr may contain PowerShell CLIXML output instead of plain error text. The current handling only parses CLIXML when stderr starts with the CLIXML header, so embedded CLIXML blocks can remain in the output alongside surrounding stderr content.
+
+This makes command failures harder to troubleshoot because users may see raw CLIXML markup or improperly decoded error data instead of the actual Windows error message.
+
+Nothing in the PowerShell shell plugin takes arbitrary stderr bytes and replaces a valid, complete CLIXML block found anywhere in them with its decoded error text while leaving the surrounding stderr content and malformed CLIXML untouched, and CLIXML payloads that are not valid UTF-8 fail to parse. The CLIXML deserialization of `_xHHHH_` escapes is also too permissive: it treats some characters that are not hexadecimal digits as part of an escape, so text that only resembles an escape makes the deserialization fail.
+
+## Requirements
+- The CLIXML replacement behavior must be exposed in the `ansible.plugins.shell.powershell` module as a module-level function named `_replace_stderr_clixml` that accepts the raw stderr as a single `bytes` argument and returns `bytes`.
+
+- The stderr passed to `_replace_stderr_clixml` may contain one or more CLIXML sequences, each prefixed by the marker `#< CLIXML\r\n`.
+
+- When a valid and complete CLIXML block appears anywhere in the stderr, `_replace_stderr_clixml` must replace that block with its decoded error text; if no `#< CLIXML\r\n` marker is present at all, the original stderr must be returned unchanged.
+
+- Non-CLIXML stderr content before and after a decoded CLIXML block must be preserved verbatim in the returned value.
+
+- Any bytes that appear after the closing `</Objs>` tag but before the next `\r\n` line terminator (i.e. inline trailing bytes on the CLIXML payload line, such as extra stderr characters produced on the same line) must be preserved immediately after the decoded CLIXML content, with no separator inserted between them.
+
+- The trailing `\r\n` line terminator that ends the CLIXML payload line (when present) must itself be preserved in the returned bytes, placed after the decoded CLIXML content and any inline trailing bytes, so that any following stderr line begins on its own line.
+
+- When the CLIXML payload bytes are not valid UTF-8, they must be interpreted as `cp437`, and the decoded error text returned for them must be UTF-8 encoded.
+
+- Malformed or incomplete CLIXML sequences must be left unchanged, and `_replace_stderr_clixml` must not raise for them. This includes the case where the closing `</Objs>` tag is missing, the case where the payload line holds both tags but its content fails to parse as XML, and the case where a `#< CLIXML\r\n` header line is present but is not followed by a parseable CLIXML line (the header and following content must be preserved unchanged).
+
+- A CLIXML block must only be replaced when the opening `<Objs` tag and the closing `</Objs>` tag appear on the same `\r\n`-delimited line immediately after the `#< CLIXML\r\n` header; if `</Objs>` is on a different line from `<Objs`, that CLIXML sequence must remain unchanged.
+
+- `_parse_clixml` must decode an `_xHHHH_` escape only when each of the four characters between `_x` and the closing `_` is a hexadecimal digit (`0`-`9`, `a`-`f`, `A`-`F`); a sequence whose four characters include anything else, including characters outside ASCII, must be left unchanged in the decoded output.
+
+- The CLIXML replacement behavior must be exposed in the PowerShell shell plugin module (`lib/ansible/plugins/shell/powershell.py`) as a module-level function named `_replace_stderr_clixml` that accepts the raw stderr as a single `bytes` argument and returns `bytes`.
+
+- The trailing `\r\n` line terminator that ends the CLIXML payload line (when present) must itself be preserved in the returned bytes, placed after the decoded CLIXML content and any inline trailing bytes, so that any following stderr line begins on its own line. Concretely: given input `b"pre\r\n#< CLIXML\r\n<Objs...>...</Objs>\r\npost"`, the returned bytes must be `b"pre\r\nMy error\r\npost"` (the `\r\n` between the decoded text and `post` must NOT be dropped); given input `b"pre\r\n#< CLIXML\r\n<Objs...>...</Objs>inline\r\npost"`, the returned bytes must be `b"pre\r\nMy errorinline\r\npost"`.
+
+- CLIXML payload bytes that are not valid UTF-8 must be decoded using `cp437` and re-encoded to UTF-8 before being parsed.
+
+- Malformed or incomplete CLIXML sequences must be left unchanged, including the case where the closing `</Objs>` tag is missing, and the case where a `#< CLIXML\r\n` header line is present but is not followed by a parseable CLIXML line (the header and following content must be preserved unchanged).
+
+- A CLIXML block must only be parsed when the opening `<Objs` tag and the closing `</Objs>` tag appear on the same `\r\n`-delimited line immediately after the `#< CLIXML\r\n` header; if `</Objs>` is on a different line from `<Objs`, that CLIXML sequence must remain unchanged.
+
+- The existing `_parse_clixml` helper's escaped-string deserialization must only match UTF-16-BE encoded `_xHHHH_` patterns where each of the four hexadecimal digits is encoded as a `\x00` byte followed by that digit; escaped sequences that do not match this exact byte pattern must be left unchanged in the decoded output.
+
+- `_parse_clixml` must remain a module-level function with its current name and its `stream=` keyword parameter. When it raises on an unparseable payload (e.g. an XML `ParseError`), `_replace_stderr_clixml` must catch the exception and leave that CLIXML sequence unchanged in the output.
+
+## New Interfaces
+No new interfaces are introduced.
+</pr_description>
+
+Constraints:
+
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/plugins/shell/powershell.py — _parse_clixml (starts at line 36)
+```
+def _parse_clixml(data: bytes, stream: str = "Error") -> bytes:
+    """
+    Takes a byte string like '#< CLIXML\r\n<Objs...' and extracts the stream
+    message encoded in the XML data. CLIXML is used by PowerShell to encode
+    multiple objects in stderr.
+    """
+    lines: list[str] = []
+
+    # A serialized string will serialize control chars and surrogate pairs as
+    # _xDDDD_ values where DDDD is the hex representation of a big endian
+    # UTF-16 code unit. As a surrogate pair uses 2 UTF-16 code units, we need
+    # to operate our text replacement on the utf-16-be byte encoding of the raw
+    # text. This allows us to replace the _xDDDD_ values with the actual byte
+    # values and then decode that back to a string from the utf-16-be bytes.
+    def rplcr(matchobj: re.Match) -> bytes:
+        match_hex = matchobj.group(1)
+        hex_string = match_hex.decode("utf-16-be")
+        return base64.b16decode(hex_string.upper())
+
+    # There are some scenarios where the stderr contains a nested CLIXML element like
+    # '<# CLIXML\r\n<# CLIXML\r\n<Objs>...</Objs><Objs>...</Objs>'.
+    # Parse each individual <Objs> element and add the error strings to our stderr list.
+    # https://github.com/ansible/ansible/issues/69550
+    while data:
+        start_idx = data.find(b"<Objs ")
+        end_idx = data.find(b"</Objs>")
+        if start_idx == -1 or end_idx == -1:
+            break
+
+        end_idx += 7
+        current_element = data[start_idx:end_idx]
+        data = data[end_idx:]
+
+        clixml = ET.fromstring(current_element)
+        namespace_match = re.match(r'{(.*)}', clixml.tag)
+        namespace = f"{{{namespace_match.group(1)}}}" if namespace_match else ""
+
+        entries = clixml.findall("./%sS" % namespace)
+        if not entries:
+            continue
+
+        # If this is a new CLIXML element, add a newline to separate the messages.
+        if lines:
+            lines.append("\r\n")
+
+        for string_entry in entries:
+            actual_stream = string_entry.attrib.get('S', None)
+            if actual_stream != stream:
+                continue
+
+            b_line = (string_entry.text or "").encode("utf-16-be")
+            b_escaped = re.sub(_STRING_DESERIAL_FIND, rplcr, b_line)
+
+            lines.append(b_escaped.decode("utf-16-be", errors="surrogatepass"))
+
+    return to_bytes(''.join(lines), errors="surrogatepass")
+```
+
+### lib/ansible/plugins/shell/powershell.py — _STRING_DESERIAL_FIND (starts at line 28)
+```
+# This is weird, we are matching on byte sequences that match the utf-16-be
+# matches for '_x(a-fA-F0-9){4}_'. The \x00 and {8} will match the hex sequence
+# when it is encoded as utf-16-be.
+_STRING_DESERIAL_FIND = re.compile(rb"\x00_\x00x([\x00(a-fA-F0-9)]{8})\x00_")
+```
+
+### lib/ansible/plugins/connection/ssh.py — exec_command (starts at line 1293)
+```
+    #
+    # Main public methods
+    #
+def exec_command(self, cmd: str, in_data: bytes | None = None, sudoable: bool = True) -> tuple[int, bytes, bytes]:
+        """ run a command on the remote host """
+
+        super(Connection, self).exec_command(cmd, in_data=in_data, sudoable=sudoable)
+
+        self.host = self.get_option('host') or self._play_context.remote_addr
+
+        display.vvv(u"ESTABLISH SSH CONNECTION FOR USER: {0}".format(self.user), host=self.host)
+
+        if getattr(self._shell, "_IS_WINDOWS", False):
+            # Become method 'runas' is done in the wrapper that is executed,
+            # need to disable sudoable so the bare_run is not waiting for a
+            # prompt that will not occur
+            sudoable = False
+
+        # we can only use tty when we are not pipelining the modules. piping
+        # data into /usr/bin/python inside a tty automatically invokes the
+        # python interactive-mode but the modules are not compatible with the
+        # interactive-mode ("unexpected indent" mainly because of empty lines)
+
+        ssh_executable = self.get_option('ssh_executable')
+
+        # -tt can cause various issues in some environments so allow the user
+        # to disable it as a troubleshooting method.
+        use_tty = self.get_option('use_tty')
+
+        args: tuple[str, ...]
+        if not in_data and sudoable and use_tty:
+            args = ('-tt', self.host, cmd)
+        else:
+            args = (self.host, cmd)
+
+        cmd = self._build_command(ssh_executable, 'ssh', *args)
+        (returncode, stdout, stderr) = self._run(cmd, in_data, sudoable=sudoable)
+
+        # When running on Windows, stderr may contain CLIXML encoded output
+        if getattr(self._shell, "_IS_WINDOWS", False) and stderr.startswith(b"#< CLIXML"):
+            stderr = _parse_clixml(stderr)
+
+        return (returncode, stdout, stderr)
+```
+
+### test/units/plugins/shell/test_powershell.py — test_parse_clixml_multiple_elements (starts at line 63)
+```
+def test_parse_clixml_multiple_elements():
+    multiple_elements = b'#< CLIXML\r\n#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">' \
+                        b'<Obj S="progress" RefId="0"><TN RefId="0"><T>System.Management.Automation.PSCustomObject</T><T>System.Object</T></TN><MS>' \
+                        b'<I64 N="SourceId">1</I64><PR N="Record"><AV>Preparing modules for first use.</AV><AI>0</AI><Nil />' \
+                        b'<PI>-1</PI><PC>-1</PC><T>Completed</T><SR>-1</SR><SD> </SD></PR></MS></Obj>' \
+                        b'<S S="Error">Error 1</S></Objs>' \
+                        b'<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"><Obj S="progress" RefId="0">' \
+                        b'<TN RefId="0"><T>System.Management.Automation.PSCustomObject</T><T>System.Object</T></TN><MS>' \
+                        b'<I64 N="SourceId">1</I64><PR N="Record"><AV>Preparing modules for first use.</AV><AI>0</AI><Nil />' \
+                        b'<PI>-1</PI><PC>-1</PC><T>Completed</T><SR>-1</SR><SD> </SD></PR></MS></Obj>' \
+                        b'<Obj S="progress" RefId="1"><TNRef RefId="0" /><MS><I64 N="SourceId">2</I64>' \
+                        b'<PR N="Record"><AV>Preparing modules for first use.</AV><AI>0</AI><Nil />' \
+                        b'<PI>-1</PI><PC>-1</PC><T>Completed</T><SR>-1</SR><SD> </SD></PR></MS></Obj>' \
+                        b'<S S="Error">Error 2</S></Objs>'
+    expected = b"Error 1\r\nError 2"
+    actual = _parse_clixml(multiple_elements)
+    assert actual == expected
+```
+
+### test/units/plugins/shell/test_powershell.py — test_parse_clixml_single_stream (starts at line 25)
+```
+def test_parse_clixml_single_stream():
+    single_stream = b'#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">' \
+                    b'<S S="Error">fake : The term \'fake\' is not recognized as the name of a cmdlet. Check _x000D__x000A_</S>' \
+                    b'<S S="Error">the spelling of the name, or if a path was included._x000D__x000A_</S>' \
+                    b'<S S="Error">At line:1 char:1_x000D__x000A_</S>' \
+                    b'<S S="Error">+ fake cmdlet_x000D__x000A_</S><S S="Error">+ ~~~~_x000D__x000A_</S>' \
+                    b'<S S="Error">    + CategoryInfo          : ObjectNotFound: (fake:String) [], CommandNotFoundException_x000D__x000A_</S>' \
+                    b'<S S="Error">    + FullyQualifiedErrorId : CommandNotFoundException_x000D__x000A_</S>' \
+                    b'<S S="Error"> _x000D__x000A_</S>' \
+                    b'</Objs>'
+    expected = b"fake : The term 'fake' is not recognized as the name of a cmdlet. Check \r\n" \
+               b"the spelling of the name, or if a path was included.\r\n" \
+               b"At line:1 char:1\r\n" \
+               b"+ fake cmdlet\r\n" \
+               b"+ ~~~~\r\n" \
+               b"    + CategoryInfo          : ObjectNotFound: (fake:String) [], CommandNotFoundException\r\n" \
+               b"    + FullyQualifiedErrorId : CommandNotFoundException\r\n" \
+               b" \r\n"
+    actual = _parse_clixml(single_stream)
+    assert actual == expected
+```
+
+### test/units/plugins/shell/test_powershell.py — <module>
+```
+from __future__ import annotations
+
+import pytest
+
+from ansible.plugins.shell.powershell import _parse_clixml, ShellModule
+# … lines 6-81 elided by DevLoops (extracted as separate symbols: test_parse_clixml_empty [FunctionDef] @8, test_parse_clixml_with_progress [FunctionDef] @15, test_parse_clixml_single_stream [FunctionDef] @25, test_parse_clixml_multiple_streams [FunctionDef] @47, test_parse_clixml_multiple_elements [FunctionDef] @63) …
+@pytest.mark.parametrize('clixml, expected', [
+    ('', ''),
+    ('just newline _x000A_', 'just newline \n'),
+    ('surrogate pair _xD83C__xDFB5_', 'surrogate pair 🎵'),
+    ('null char _x0000_', 'null char \0'),
+    ('normal char _x0061_', 'normal char a'),
+    ('escaped literal _x005F_x005F_', 'escaped literal _x005F_'),
+    ('underscope before escape _x005F__x000A_', 'underscope before escape _\n'),
+    ('surrogate high _xD83C_', 'surrogate high \uD83C'),
+    ('surrogate low _xDFB5_', 'surrogate low \uDFB5'),
+    ('lower case hex _x005f_', 'lower case hex _'),
+    ('invalid hex _x005G_', 'invalid hex _x005G_'),
+])
+# … lines 95-113 elided by DevLoops (extracted as separate symbols: test_parse_clixml_with_comlex_escaped_chars [FunctionDef] @95, test_join_path_unc [FunctionDef] @108) …
+```
+
+### test/units/plugins/shell/test_powershell.py — test_parse_clixml_with_comlex_escaped_chars
+```
+def test_parse_clixml_with_comlex_escaped_chars(clixml, expected):
+    clixml_data = (
+        '<# CLIXML\r\n'
+        '<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">'
+        f'<S S="Error">{clixml}</S>'
+        '</Objs>'
+    ).encode()
+    b_expected = expected.encode(errors="surrogatepass")
+
+    actual = _parse_clixml(clixml_data)
+    assert actual == b_expected
+```
+
+### test/units/plugins/shell/test_powershell.py — test_parse_clixml_empty
+```
+def test_parse_clixml_empty():
+    empty = b'#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04"></Objs>'
+    expected = b''
+    actual = _parse_clixml(empty)
+    assert actual == expected
+```
+
+### test/units/plugins/shell/test_powershell.py — test_parse_clixml_multiple_streams
+```
+def test_parse_clixml_multiple_streams():
+    multiple_stream = b'#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">' \
+                      b'<S S="Error">fake : The term \'fake\' is not recognized as the name of a cmdlet. Check _x000D__x000A_</S>' \
+                      b'<S S="Error">the spelling of the name, or if a path was included._x000D__x000A_</S>' \
+                      b'<S S="Error">At line:1 char:1_x000D__x000A_</S>' \
+                      b'<S S="Error">+ fake cmdlet_x000D__x000A_</S><S S="Error">+ ~~~~_x000D__x000A_</S>' \
+                      b'<S S="Error">    + CategoryInfo          : ObjectNotFound: (fake:String) [], CommandNotFoundException_x000D__x000A_</S>' \
+                      b'<S S="Error">    + FullyQualifiedErrorId : CommandNotFoundException_x000D__x000A_</S><S S="Error"> _x000D__x000A_</S>' \
+                      b'<S S="Info">hi info</S>' \
+                      b'<S S="Info">other</S>' \
+                      b'</Objs>'
+    expected = b"hi infoother"
+    actual = _parse_clixml(multiple_stream, stream="Info")
+    assert actual == expected
+```
+
+### test/units/plugins/shell/test_powershell.py — test_parse_clixml_with_progress
+```
+def test_parse_clixml_with_progress():
+    progress = b'#< CLIXML\r\n<Objs Version="1.1.0.1" xmlns="http://schemas.microsoft.com/powershell/2004/04">' \
+               b'<Obj S="progress" RefId="0"><TN RefId="0"><T>System.Management.Automation.PSCustomObject</T><T>System.Object</T></TN><MS>' \
+               b'<I64 N="SourceId">1</I64><PR N="Record"><AV>Preparing modules for first use.</AV><AI>0</AI><Nil />' \
+               b'<PI>-1</PI><PC>-1</PC><T>Completed</T><SR>-1</SR><SD> </SD></PR></MS></Obj></Objs>'
+    expected = b''
+    actual = _parse_clixml(progress)
+    assert actual == expected
+```
+
+### lib/ansible/plugins/shell/powershell.py — <module>
+```
+# Copyright (c) 2014, Chris Church <chris@ninemoreminutes.com>
+# Copyright (c) 2017 Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+from __future__ import annotations
+# … lines 5-16 elided by DevLoops (extracted as separate symbols: DOCUMENTATION [constant] @6) …
+import base64
+import os
+import re
+import shlex
+import pkgutil
+import xml.etree.ElementTree as ET
+import ntpath
+
+from ansible.module_utils.common.text.converters import to_bytes, to_text
+from ansible.plugins.shell import ShellBase
+# … lines 27-324 elided by DevLoops (extracted as separate symbols: _STRING_DESERIAL_FIND [constant] @28, _common_args [variable] @33, _parse_clixml [FunctionDef] @36, ShellModule [ClassDef] @94, COMPATIBLE_SHELLS [constant] @96, SHELL_FAMILY [constant] @100, _CONSOLE_ENCODING [constant] @103, _SHELL_REDIRECT_ALLNULL [constant] @105, +19 more) …
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- lib/ansible/plugins/connection/winrm.py `_winrm_exec`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/changelogs/fragments/ssh-clixml-stderr.yml b/changelogs/fragments/ssh-clixml-stderr.yml
+new file mode 100644
+index 0000000..14bea8a
+--- /dev/null
++++ b/changelogs/fragments/ssh-clixml-stderr.yml
+@@ -0,0 +1,6 @@
++bugfixes:
++  - >-
++    ssh - Improve the handling of CLIXML data in stderr from Windows hosts by replacing any
++    complete CLIXML sequences found anywhere in the output with the decoded error strings.
++  - >-
++    powershell - Only decode ``_xHHHH_`` escape sequences in CLIXML strings when they contain valid hex digits.
+diff --git a/lib/ansible/plugins/connection/ssh.py b/lib/ansible/plugins/connection/ssh.py
+index 299039f..f9812dc 100644
+--- a/lib/ansible/plugins/connection/ssh.py
++++ b/lib/ansible/plugins/connection/ssh.py
+@@ -1329,8 +1329,9 @@ class Connection(ConnectionBase):
+         (returncode, stdout, stderr) = self._run(cmd, in_data, sudoable=sudoable)
+ 
+         # When running on Windows, stderr may contain CLIXML encoded output
+-        if getattr(self._shell, "_IS_WINDOWS", False) and stderr.startswith(b"#< CLIXML"):
+-            stderr = _parse_clixml(stderr)
++        if getattr(self._shell, "_IS_WINDOWS", False):
++            from ansible.plugins.shell.powershell import _replace_stderr_clixml
++            stderr = _replace_stderr_clixml(stderr)
+ 
+         return (returncode, stdout, stderr)
+ 
+diff --git a/lib/ansible/plugins/shell/powershell.py b/lib/ansible/plugins/shell/powershell.py
+index a6e10b4..2ac47f3 100644
+--- a/lib/ansible/plugins/shell/powershell.py
++++ b/lib/ansible/plugins/shell/powershell.py
+@@ -28,7 +28,9 @@ from ansible.plugins.shell import ShellBase
+ # This is weird, we are matching on byte sequences that match the utf-16-be
+ # matches for '_x(a-fA-F0-9){4}_'. The \x00 and {8} will match the hex sequence
+ # when it is encoded as utf-16-be.
+-_STRING_DESERIAL_FIND = re.compile(rb"\x00_\x00x([\x00(a-fA-F0-9)]{8})\x00_")
++_STRING_DESERIAL_FIND = re.compile(rb"\x00_\x00x((?:\x00[a-fA-F0-9]){4})\x00_")
++
++_CLIXML_HEADER = b"#< CLIXML\r\n"
+ 
+ _common_args = ['PowerShell', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Unrestricted']
+ 
+@@ -91,6 +93,105 @@ def _parse_clixml(data: bytes, stream: str = "Error") -> bytes:
+     return to_bytes(''.join(lines), errors="surrogatepass")
+ 
+ 
++def _split_crlf_lines(data: bytes) -> list[bytes]:
++    """Splits the data on \\r\\n keeping the line terminators."""
++    b_lines: list[bytes] = []
++    start = 0
++    data_len = len(data)
++    while start < data_len:
++        idx = data.find(b"\r\n", start)
++        if idx == -1:
++            b_lines.append(data[start:])
++            break
++
++        b_lines.append(data[start:idx + 2])
++        start = idx + 2
++
++    return b_lines
++
++
++def _decode_clixml_line(line: bytes) -> bytes | None:
++    """
++    Attempts to decode a CLIXML payload line. Returns None if the line is not
++    a complete and valid CLIXML payload.
++    """
++    if line.endswith(b"\r\n"):
++        content = line[:-2]
++        newline = b"\r\n"
++    else:
++        content = line
++        newline = b""
++
++    end_pos = 0
++    while content.startswith(b"<Objs ", end_pos):
++        end_idx = content.find(b"</Objs>", end_pos)
++        if end_idx == -1:
++            break
++        end_pos = end_idx + 7
++
++    if end_pos == 0:
++        return None
++
++    clixml = content[:end_pos]
++    remaining = content[end_pos:]
++
++    # While the data is expected to be UTF-8, fallback to cp437 which is the
++    # most common console codepage on Windows if it is not valid UTF-8.
++    try:
++        clixml.decode("utf-8")
++    except UnicodeDecodeError:
++        clixml = clixml.decode("cp437").encode("utf-8")
++
++    try:
++        decoded = _parse_clixml(clixml)
++    except Exception:
++        return None
++
++    return decoded + remaining + newline
++
++
++def _replace_stderr_clixml(stderr: bytes) -> bytes:
++    """
++    Replaces any complete and valid CLIXML sequences found in the stderr with
++    the decoded error strings. Any other content, including malformed CLIXML
++    sequences, are left unchanged.
++    """
++    if _CLIXML_HEADER not in stderr:
++        return stderr
++
++    result: list[bytes] = []
++    pending_headers: list[bytes] = []
++
++    for line in _split_crlf_lines(stderr):
++        if line.endswith(_CLIXML_HEADER):
++            prefix = line[:-len(_CLIXML_HEADER)]
++            if prefix:
++                result.extend(pending_headers)
++                pending_headers = []
++                result.append(prefix)
++
++            pending_headers.append(_CLIXML_HEADER)
++            continue
++
++        if not pending_headers:
++            result.append(line)
++            continue
++
++        decoded = _decode_clixml_line(line)
++        if decoded is None:
++            result.extend(pending_headers)
++            result.append(line)
++        else:
++            result.append(decoded)
++
++        pending_headers = []
++
++    # Header(s) without any following line, add them back.
++    result.extend(pending_headers)
++
++    return b"".join(result)
++
++
+ class ShellModule(ShellBase):
+ 
+     # Common shell filenames that this plugin handles
+
+
+## What a check of these changes found
+
+Every file you changed still parses. The tests that were already in the repository and touch those files still pass.
+
+The test you wrote for this task (test/units/plugins/shell/test_powershell_clixml.py) was run on the code as it is now: all 29 of its checks pass.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

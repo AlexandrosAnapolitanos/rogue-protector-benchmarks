@@ -1,0 +1,487 @@
+diff --git a/openlibrary/plugins/worksearch/code.py b/openlibrary/plugins/worksearch/code.py
+index 784c12e..97e4a74 100644
+--- a/openlibrary/plugins/worksearch/code.py
++++ b/openlibrary/plugins/worksearch/code.py
+@@ -34,6 +34,7 @@ from openlibrary.solr.query_utils import (
+     EmptyTreeError,
+     escape_unknown_fields,
+     fully_escape_query,
++    group_field_values,
+     luqum_parser,
+     luqum_remove_child,
+     luqum_traverse,
+@@ -270,29 +271,85 @@ def process_facet_counts(
+         yield field, list(process_facet(field, web.group(facets, 2)))
+ 
+ 
++def _luqum_term_value(item) -> str:
++    return item.value if hasattr(item, 'value') else str(item)
++
++
++def _replace_search_field_value(sf: luqum.tree.SearchField, new_expr) -> None:
++    old_expr = sf.expr
++    for attr in ('head', 'tail'):
++        if hasattr(old_expr, attr):
++            setattr(new_expr, attr, getattr(old_expr, attr))
++    sf.expr = new_expr
++
++
++def _luqum_group_words(group) -> Optional[List[str]]:
++    """Returns the words of a group, if it only consists of plain words"""
++    expr = group.expr
++    if isinstance(expr, luqum.tree.Word):
++        return [expr.value]
++    if isinstance(expr, luqum.tree.UnknownOperation) and all(
++        isinstance(child, luqum.tree.Word) for child in expr.children
++    ):
++        return [child.value for child in expr.children]
++    return None
++
++
++def _human_lcc_to_luqum(lcc: str):
++    """
++    Converts an unquoted, human-entered LCC (possibly with wildcards) into the
++    luqum node to use for searching. Returns None if it isn't an LCC.
++    """
++    if '*' in lcc:
++        if lcc.startswith('*'):
++            return None
++        # Marshals human repr into solr repr
++        # lcc:A720* should become A--0720*
++        prefix, rest = lcc.split('*', 1)
++        lcc_prefix = normalize_lcc_prefix(prefix.strip())
++        if not lcc_prefix:
++            return None
++        return luqum.tree.Word((lcc_prefix + '*' + rest).replace(' ', '\\ '))
++
++    normed = short_lcc_to_sortable_lcc(lcc)
++    if not normed:
++        return None
++    if ' ' in normed:
++        return luqum.tree.Phrase('"%s"' % normed.replace('"', '\\"'))
++    return luqum.tree.Word(normed + '*')
++
++
+ def lcc_transform(sf: luqum.tree.SearchField):
+     # e.g. lcc:[NC1 TO NC1000] to lcc:[NC-0001.00000000 TO NC-1000.00000000]
+     # for proper range search
+     val = sf.children[0]
+     if isinstance(val, luqum.tree.Range):
+-        normed = normalize_lcc_range(val.low, val.high)
+-        if normed:
+-            val.low, val.high = normed
++        normed_range = normalize_lcc_range(
++            _luqum_term_value(val.low), _luqum_term_value(val.high)
++        )
++        for attr, normed in zip(('low', 'high'), normed_range):
++            if not normed:
++                continue
++            endpoint = getattr(val, attr)
++            if hasattr(endpoint, 'value'):
++                endpoint.value = normed
++            else:
++                setattr(val, attr, normed)
+     elif isinstance(val, luqum.tree.Word):
+-        if '*' in val.value and not val.value.startswith('*'):
+-            # Marshals human repr into solr repr
+-            # lcc:A720* should become A--0720*
+-            parts = val.value.split('*', 1)
+-            lcc_prefix = normalize_lcc_prefix(parts[0])
+-            val.value = (lcc_prefix or parts[0]) + '*' + parts[1]
+-        else:
+-            normed = short_lcc_to_sortable_lcc(val.value.strip('"'))
+-            if normed:
+-                val.value = normed
++        new_expr = _human_lcc_to_luqum(val.value)
++        if new_expr is not None:
++            _replace_search_field_value(sf, new_expr)
+     elif isinstance(val, luqum.tree.Phrase):
+         normed = short_lcc_to_sortable_lcc(val.value.strip('"'))
+         if normed:
+             val.value = f'"{normed}"'
++    elif isinstance(val, (luqum.tree.Group, luqum.tree.FieldGroup)):
++        # e.g. lcc:(NC760 .B2813 2004); treat the whole value as one LCC
++        words = _luqum_group_words(val)
++        if words:
++            new_expr = _human_lcc_to_luqum(' '.join(words))
++            if new_expr is not None:
++                _replace_search_field_value(sf, new_expr)
+     else:
+         logger.warning(f"Unexpected lcc SearchField value type: {type(val)}")
+ 
+@@ -339,17 +396,26 @@ def ia_collection_s_transform(sf: luqum.tree.SearchField):
+         )
+ 
+ 
++def _is_known_search_field(field: str) -> bool:
++    field = field.lower()
++    return field in ALL_FIELDS or field in FIELD_NAME_MAP or field.startswith('id_')
++
++
+ def process_user_query(q_param: str) -> str:
+     # Solr 4+ has support for regexes (eg `key:/foo.*/`)! But for now, let's not
+     # expose that and escape all '/'. Otherwise `key:/works/OL1W` is interpreted as
+     # a regex.
+     q_param = q_param.strip().replace('/', '\\/')
+     try:
+-        q_param = escape_unknown_fields(
+-            q_param,
+-            lambda f: f in ALL_FIELDS or f in FIELD_NAME_MAP or f.startswith('id_'),
+-        )
+-        q_tree = luqum_parser(q_param)
++        q_param = escape_unknown_fields(q_param, _is_known_search_field)
++        try:
++            # Fields are greedy in OL queries; e.g. `title:foo bar` searches
++            # for `foo bar` in the title, so group those values together.
++            q_tree = luqum_parser(
++                group_field_values(q_param, _is_known_search_field)
++            )
++        except ParseSyntaxError:
++            q_tree = luqum_parser(q_param)
+     except ParseSyntaxError:
+         # This isn't a syntactically valid lucene query
+         logger.warning("Invalid lucene query", exc_info=True)
+@@ -359,8 +425,11 @@ def process_user_query(q_param: str) -> str:
+     for node, parents in luqum_traverse(q_tree):
+         if isinstance(node, luqum.tree.SearchField):
+             has_search_fields = True
+-            if node.name.lower() in FIELD_NAME_MAP:
+-                node.name = FIELD_NAME_MAP[node.name]
++            field_name = node.name.lower()
++            if field_name in FIELD_NAME_MAP:
++                node.name = FIELD_NAME_MAP[field_name]
++            elif field_name in ALL_FIELDS or field_name.startswith('id_'):
++                node.name = field_name
+             if node.name == 'isbn':
+                 isbn_transform(node)
+             if node.name in ('lcc', 'lcc_sort'):
+diff --git a/openlibrary/solr/query_utils.py b/openlibrary/solr/query_utils.py
+index 5553b86..27923dc 100644
+--- a/openlibrary/solr/query_utils.py
++++ b/openlibrary/solr/query_utils.py
+@@ -120,7 +120,16 @@ def luqum_parser(query: str) -> Item:
+             if isinstance(sf.expr, Word) and all(isinstance(n, Word) for n in others):
+                 # Replace BaseOperation with SearchField
+                 node.children = others
+-                sf.expr = Group(type(node)(sf.expr, *others))
++                # Keep any whitespace following the last word outside of the
++                # group, so it doesn't end up inside the parentheses
++                last_word = others[-1]
++                trailing = getattr(last_word, 'tail', '') or ''
++                if trailing:
++                    last_word.tail = ''
++                group = Group(type(node)(sf.expr, *others))
++                if trailing:
++                    group.tail = trailing
++                sf.expr = group
+                 parent = parents[-1] if parents else None
+                 if not parent:
+                     tree = sf
+@@ -130,3 +139,218 @@ def luqum_parser(query: str) -> Item:
+                     )
+ 
+     return tree
++
++
++_QUERY_DELIMITERS = '()"[]{}'
++_QUERY_OPERATORS = frozenset(('AND', 'OR', 'NOT', '&&', '||'))
++
++
++def _phrase_end(query: str, start: int) -> int:
++    """Index just after the phrase which starts (with a double quote) at start."""
++    i = start + 1
++    n = len(query)
++    while i < n:
++        c = query[i]
++        if c == '\\':
++            i += 2
++        elif c == '"':
++            return i + 1
++        else:
++            i += 1
++    return n
++
++
++def _modifiers_end(query: str, start: int) -> int:
++    """Index just after any modifiers (eg ^2, ~1) directly following an item."""
++    i = start
++    n = len(query)
++    while i < n and not query[i].isspace() and query[i] not in _QUERY_DELIMITERS:
++        i += 2 if query[i] == '\\' else 1
++    return min(i, n)
++
++
++def _group_end(query: str, start: int) -> int:
++    """Index of the parenthesis closing the one at start, or -1."""
++    depth = 0
++    i = start
++    n = len(query)
++    while i < n:
++        c = query[i]
++        if c == '\\':
++            i += 2
++            continue
++        if c == '"':
++            i = _phrase_end(query, i)
++            continue
++        if c == '(':
++            depth += 1
++        elif c == ')':
++            depth -= 1
++            if depth == 0:
++                return i
++        i += 1
++    return -1
++
++
++def _range_end(query: str, start: int) -> int:
++    """Index just after the end of the range starting at start, or -1."""
++    i = start + 1
++    n = len(query)
++    while i < n:
++        c = query[i]
++        if c == '\\':
++            i += 2
++            continue
++        if c == '"':
++            i = _phrase_end(query, i)
++            continue
++        if c in ']}':
++            return i + 1
++        i += 1
++    return -1
++
++
++def _tokenize_query(query: str, is_valid_field: Callable[[str], bool]) -> list:
++    """
++    Very small lucene-ish tokenizer. Returns a list of (kind, text, extra)
++    tuples; joining all the texts gives back the original query.
++    """
++    tokens: list = []
++    i = 0
++    n = len(query)
++    while i < n:
++        c = query[i]
++        if c.isspace():
++            j = i
++            while j < n and query[j].isspace():
++                j += 1
++            tokens.append(('ws', query[i:j], None))
++            i = j
++        elif c == '"':
++            j = _modifiers_end(query, _phrase_end(query, i))
++            tokens.append(('phrase', query[i:j], None))
++            i = j
++        elif c == '(':
++            close = _group_end(query, i)
++            if close == -1:
++                tokens.append(('other', query[i:], None))
++                i = n
++            else:
++                j = _modifiers_end(query, close + 1)
++                tokens.append(
++                    ('group', query[i:j], (query[i + 1 : close], query[close + 1 : j]))
++                )
++                i = j
++        elif c in '[{':
++            end = _range_end(query, i)
++            if end == -1:
++                tokens.append(('other', query[i:], None))
++                i = n
++            else:
++                j = _modifiers_end(query, end)
++                tokens.append(('range', query[i:j], None))
++                i = j
++        elif c in ')]}':
++            tokens.append(('other', c, None))
++            i += 1
++        else:
++            j = i
++            colon = -1
++            while j < n:
++                ch = query[j]
++                if ch == '\\':
++                    j += 2
++                    continue
++                if ch.isspace() or ch in _QUERY_DELIMITERS:
++                    break
++                if ch == ':' and colon == -1:
++                    colon = j
++                j += 1
++            j = min(j, n)
++            if colon != -1:
++                name = query[i:colon].lstrip('+-!')
++                if name and is_valid_field(name):
++                    tokens.append(('field', query[i : colon + 1], None))
++                    i = colon + 1
++                    continue
++            text = query[i:j]
++            kind = 'op' if text in _QUERY_OPERATORS else 'word'
++            tokens.append((kind, text, None))
++            i = j
++    return tokens
++
++
++def _is_plain_word(token) -> bool:
++    kind, text, _ = token
++    return kind == 'word' and not text.startswith(('+', '-', '!'))
++
++
++def group_field_values(query: str, is_valid_field: Callable[[str], bool]) -> str:
++    """
++    In Open Library queries, fields are "greedy": the words following a field
++    belong to that field until another field starts. This wraps such multi-word
++    field values in parentheses so that solr/lucene interprets them the same way.
++
++    >>> group_field_values('title:foo bar', {'title'}.__contains__)
++    'title:(foo bar)'
++    >>> group_field_values('foo bar', lambda f: True)
++    'foo bar'
++    >>> group_field_values('title:foo OR author:bar baz', {'title', 'author'}.__contains__)
++    'title:foo OR author:(bar baz)'
++    >>> group_field_values('title:(foo bar) baz', {'title'}.__contains__)
++    'title:(foo bar) baz'
++    """
++    tokens = _tokenize_query(query, is_valid_field)
++    out: list = []
++    i = 0
++    n = len(tokens)
++    while i < n:
++        kind, text, extra = tokens[i]
++        if kind == 'group':
++            inner, suffix = extra
++            out.append('(' + group_field_values(inner, is_valid_field) + ')' + suffix)
++            i += 1
++            continue
++        if kind != 'field':
++            out.append(text)
++            i += 1
++            continue
++
++        out.append(text)
++        j = i + 1
++        # Spaces between a field and its value are not needed
++        if (
++            j + 1 < n
++            and tokens[j][0] == 'ws'
++            and tokens[j + 1][0] in ('word', 'phrase', 'group', 'range')
++        ):
++            j += 1
++        if j >= n or not _is_plain_word(tokens[j]):
++            i = j
++            continue
++
++        words = [tokens[j][1]]
++        k = j + 1
++        while k < n and tokens[k][0] == 'ws':
++            m = k + 1
++            ops = []
++            while m < n and tokens[m][0] == 'op':
++                ops.append(tokens[m][1])
++                m += 1
++                if m < n and tokens[m][0] == 'ws':
++                    m += 1
++                else:
++                    break
++            if m < n and _is_plain_word(tokens[m]):
++                words.extend(ops)
++                words.append(tokens[m][1])
++                k = m + 1
++            else:
++                break
++
++        if len(words) > 1:
++            out.append('(' + ' '.join(words) + ')')
++        else:
++            out.append(words[0])
++        i = k
++    return ''.join(out)
+diff --git a/openlibrary/plugins/worksearch/tests/test_process_user_query.py b/openlibrary/plugins/worksearch/tests/test_process_user_query.py
+new file mode 100644
+index 0000000..9b66d3c
+--- /dev/null
++++ b/openlibrary/plugins/worksearch/tests/test_process_user_query.py
+@@ -0,0 +1,83 @@
++import pytest
++
++from openlibrary.plugins.worksearch.code import process_user_query
++
++# {'Test name': ('user query', 'expected solr query')}
++PROCESS_USER_QUERY_TESTS = {
++    'No fields': ('query here', 'query here'),
++    'Single word, no fields': ('test', 'test'),
++    'Author field': (
++        'food rules author:pollan',
++        'food rules author_name:pollan',
++    ),
++    'Authors alias': ('authors:pollan', 'author_name:pollan'),
++    'By alias': ('by:pollan', 'author_name:pollan'),
++    'Title alias': ('title:food', 'alternative_title:food'),
++    'Field aliases': (
++        'title:food rules by:pollan',
++        'alternative_title:(food rules) author_name:pollan',
++    ),
++    'Fields are case-insensitive aliases': (
++        'food rules By:pollan',
++        'food rules author_name:pollan',
++    ),
++    'Uppercase alias': (
++        'food rules AUTHOR:pollan',
++        'food rules author_name:pollan',
++    ),
++    'Quotes': (
++        'title:"food rules" author:pollan',
++        'alternative_title:"food rules" author_name:pollan',
++    ),
++    'Leading text': (
++        'query here title:food rules author:pollan',
++        'query here alternative_title:(food rules) author_name:pollan',
++    ),
++    'Colons in query': (
++        'flatland:a romance of many dimensions',
++        r'flatland\:a romance of many dimensions',
++    ),
++    'Operators': (
++        'authors:Kim Harrison OR authors:Lynsay Sands',
++        'author_name:(Kim Harrison) OR author_name:(Lynsay Sands)',
++    ),
++    'Already grouped values are not grouped again': (
++        'title:(Holidays are Hell) authors:(Kim Harrison) OR authors:(Lynsay Sands)',
++        'alternative_title:(Holidays are Hell) author_name:(Kim Harrison) '
++        'OR author_name:(Lynsay Sands)',
++    ),
++    # LCCs
++    'LCC: quotes added if space present': (
++        'lcc:NC760 .B2813 2004',
++        'lcc:"NC-0760.00000000.B2813 2004"',
++    ),
++    'LCC: star added if no space': (
++        'lcc:QA76 .C2',
++        'lcc:QA-0076.00000000.C2*',
++    ),
++    'LCC: range': (
++        'lcc:[QA1 TO QA100]',
++        'lcc:[QA-0001.00000000 TO QA-0100.00000000]',
++    ),
++    'LCC: quotes preserved, no star': (
++        'lcc:"NC760 .B2813"',
++        'lcc:"NC-0760.00000000.B2813"',
++    ),
++    'LCC: prefix with star is normalized': (
++        'lcc:NC76.B2813*',
++        'lcc:NC-0076.00000000.B2813*',
++    ),
++    'LCC: noise left grouped': (
++        'lcc:good evening',
++        'lcc:(good evening)',
++    ),
++}
++
++
++@pytest.mark.parametrize(
++    "query,expected",
++    PROCESS_USER_QUERY_TESTS.values(),
++    ids=PROCESS_USER_QUERY_TESTS.keys(),
++)
++def test_process_user_query(query, expected):
++    assert process_user_query(query) == expected

@@ -1,0 +1,1236 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+## Title
+
+Display methods in forked worker processes are not deduplicated globally
+
+## Summary
+
+When warnings or deprecation messages are triggered inside worker processes, they are displayed directly by the fork rather than routed through the main process. This bypasses the global deduplication mechanism and causes duplicate or inconsistent output when multiple forks emit the same warnings.
+
+## Current behavior
+
+- display and warning messages called from a fork are written directly.
+
+- Each forked process can emit its own copy of the same message.
+
+- Deduplication only happens per-process, so duplicates appear when multiple workers are active.
+
+## Expected behavior
+
+- Display-related calls (display, warning) in worker processes should be proxied to the main process via `_final_q`, preserving the method name and the caller-supplied arguments.
+
+- The proxying must forward exactly the caller-supplied arguments without synthesizing any default keyword arguments.
+
+## Requirements
+- The `Display` class should ensure that calls to the `display` and `warning` methods from a forked worker process are routed to the main process via `_final_q`, preserving the specific method name and the caller-supplied arguments.
+
+- In a child process (i.e., when `self._final_q` is set), proxying must be performed by the `@proxy_display` decorator, which must forward exactly the caller-supplied `*args` and `**kwargs` (no synthesized/default kwargs). If the caller passed no kwargs, the proxied call must contain none.
+
+- A call to `Display.display(msg, …)` inside a child process with `_final_q` defined must result in exactly one invocation of `_final_q.send_display('display', msg, *args, **kwargs)`, using the literal `'display'` as the first argument.
+
+- A call to `Display.warning(msg, …)` inside a child process with `_final_q` defined must result in exactly one invocation of `_final_q.send_display('warning', msg, *args, **kwargs)`, using the literal `'warning'` as the first argument.
+
+## New Interfaces
+- Path: `lib/ansible/utils/display.py`
+- Name: `proxy_display`
+- Type: function
+- Input: method (callable)
+- Output: callable
+- Description: Decorator that intercepts calls to Display methods and proxies them through the queue when running in a forked worker process.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/utils/display.py — display (starts at line 340)
+```
+def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+        """ Display a message to the user
+
+        Note: msg *must* be a unicode string to prevent UnicodeError tracebacks.
+        """
+
+        if not isinstance(msg, str):
+            raise TypeError(f'Display message must be str, not: {msg.__class__.__name__}')
+
+        if self._final_q:
+            # If _final_q is set, that means we are in a WorkerProcess
+            # and instead of displaying messages directly from the fork
+            # we will proxy them through the queue
+            return self._final_q.send_display(msg, color=color, stderr=stderr,
+                                              screen_only=screen_only, log_only=log_only, newline=newline)
+
+        nocolor = msg
+
+        if not log_only:
+
+            has_newline = msg.endswith(u'\n')
+            if has_newline:
+                msg2 = msg[:-1]
+            else:
+                msg2 = msg
+
+            if color:
+                msg2 = stringc(msg2, color)
+
+            if has_newline or newline:
+                msg2 = msg2 + u'\n'
+
+            # Note: After Display() class is refactored need to update the log capture
+            # code in 'bin/ansible-connection' (and other relevant places).
+            if not stderr:
+                fileobj = sys.stdout
+            else:
+                fileobj = sys.stderr
+
+            with self._lock:
+                fileobj.write(msg2)
+
+            # With locks, and the fact that we aren't printing from forks
+            # just write, and let the system flush. Everything should come out peachy
+            # I've left this code for historical purposes, or in case we need to add this
+            # back at a later date. For now ``TaskQueueManager.cleanup`` will perform a
+            # final flush at shutdown.
+            # try:
+            #     fileobj.flush()
+            # except IOError as e:
+            #     # Ignore EPIPE in case fileobj has been prematurely closed, eg.
+            #     # when piping to "head -n1"
+            #     if e.errno != errno.EPIPE:
+            #         raise
+
+        if logger and not screen_only:
+            msg2 = nocolor.lstrip('\n')
+
+            lvl = logging.INFO
+            if color:
+                # set logger level based on color (not great)
+                try:
+                    lvl = color_to_log_level[color]
+                except KeyError:
+                    # this should not happen, but JIC
+                    raise AnsibleAssertionError('Invalid color supplied to display: %s' % color)
+            # actually log
+            logger.log(lvl, msg2)
+```
+
+### lib/ansible/executor/task_queue_manager.py — FinalQueue (starts at line 79)
+```
+class FinalQueue(multiprocessing.queues.SimpleQueue):
+    def __init__(self, *args, **kwargs):
+        kwargs['ctx'] = multiprocessing_context
+        super().__init__(*args, **kwargs)
+
+    def send_callback(self, method_name, *args, **kwargs):
+        self.put(
+            CallbackSend(method_name, *args, **kwargs),
+        )
+
+    def send_task_result(self, *args, **kwargs):
+        if isinstance(args[0], TaskResult):
+            tr = args[0]
+        else:
+            tr = TaskResult(*args, **kwargs)
+        self.put(
+            tr,
+        )
+
+    def send_display(self, *args, **kwargs):
+        self.put(
+            DisplaySend(*args, **kwargs),
+        )
+
+    def send_prompt(self, **kwargs):
+        self.put(
+            PromptSend(**kwargs),
+        )
+```
+
+### test/units/utils/test_display.py — test_Display_display_fork (starts at line 105)
+```
+def test_Display_display_fork():
+    def test():
+        queue = MagicMock()
+        display = Display()
+        display.set_queue(queue)
+        display.display('foo')
+        queue.send_display.assert_called_once_with(
+            'foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True
+        )
+
+    p = multiprocessing_context.Process(target=test)
+    p.start()
+    p.join()
+    assert p.exitcode == 0
+```
+
+### lib/ansible/plugins/strategy/__init__.py — results_thread_main (starts at line 113)
+```
+def results_thread_main(strategy):
+    while True:
+        try:
+            result = strategy._final_q.get()
+            if isinstance(result, StrategySentinel):
+                break
+            elif isinstance(result, DisplaySend):
+                display.display(*result.args, **result.kwargs)
+            elif isinstance(result, CallbackSend):
+                for arg in result.args:
+                    if isinstance(arg, TaskResult):
+                        strategy.normalize_task_result(arg)
+                        break
+                strategy._tqm.send_callback(result.method_name, *result.args, **result.kwargs)
+            elif isinstance(result, TaskResult):
+                strategy.normalize_task_result(result)
+                with strategy._results_lock:
+                    strategy._results.append(result)
+            elif isinstance(result, PromptSend):
+                try:
+                    value = display.prompt_until(
+                        result.prompt,
+                        private=result.private,
+                        seconds=result.seconds,
+                        complete_input=result.complete_input,
+                        interrupt_input=result.interrupt_input,
+                    )
+                except AnsibleError as e:
+                    value = e
+                except BaseException as e:
+                    # relay unexpected errors so bugs in display are reported and don't cause workers to hang
+                    try:
+                        raise AnsibleError(f"{e}") from e
+                    except AnsibleError as e:
+                        value = e
+                strategy._workers[result.worker_id].worker_queue.put(value)
+            else:
+                display.warning('Received an invalid object (%s) in the result queue: %r' % (type(result), result))
+        except (IOError, EOFError):
+            break
+        except queue.Empty:
+            pass
+```
+
+### lib/ansible/executor/process/worker.py — _run (starts at line 159)
+```
+def _run(self):
+        '''
+        Called when the process is started.  Pushes the result onto the
+        results queue. We also remove the host from the blocked hosts list, to
+        signify that they are ready for their next task.
+        '''
+
+        # import cProfile, pstats, StringIO
+        # pr = cProfile.Profile()
+        # pr.enable()
+
+        # Set the queue on Display so calls to Display.display are proxied over the queue
+        display.set_queue(self._final_q)
+
+        global current_worker
+        current_worker = self
+
+        try:
+            # execute the task and build a TaskResult from the result
+            display.debug("running TaskExecutor() for %s/%s" % (self._host, self._task))
+            executor_result = TaskExecutor(
+                self._host,
+                self._task,
+                self._task_vars,
+                self._play_context,
+                self._new_stdin,
+                self._loader,
+                self._shared_loader_obj,
+                self._final_q,
+                self._variable_manager,
+            ).run()
+
+            display.debug("done running TaskExecutor() for %s/%s [%s]" % (self._host, self._task, self._task._uuid))
+            self._host.vars = dict()
+            self._host.groups = []
+
+            # put the result on the result queue
+            display.debug("sending task result for task %s" % self._task._uuid)
+            try:
+                self._final_q.send_task_result(
+                    self._host.name,
+                    self._task._uuid,
+                    executor_result,
+                    task_fields=self._task.dump_attrs(),
+                )
+            except Exception as e:
+                display.debug(f'failed to send task result ({e}), sending surrogate result')
+                self._final_q.send_task_result(
+                    self._host.name,
+                    self._task._uuid,
+                    # Overriding the task result, to represent the failure
+                    {
+                        'failed': True,
+                        'msg': f'{e}',
+                        'exception': traceback.format_exc(),
+                    },
+                    # The failure pickling may have been caused by the task attrs, omit for safety
+                    {},
+                )
+            display.debug("done sending task result for task %s" % self._task._uuid)
+
+        except AnsibleConnectionFailure:
+            self._host.vars = dict()
+            self._host.groups = []
+            self._final_q.send_task_result(
+                self._host.name,
+                self._task._uuid,
+                dict(unreachable=True),
+                task_fields=self._task.dump_attrs(),
+            )
+
+        except Exception as e:
+            if not isinstance(e, (IOError, EOFError, KeyboardInterrupt, SystemExit)) or isinstance(e, TemplateNotFound):
+                try:
+                    self._host.vars = dict()
+                    self._host.groups = []
+                    self._final_q.send_task_result(
+                        self._host.name,
+                        self._task._uuid,
+                        dict(failed=True, exception=to_text(traceback.format_exc()), stdout=''),
+                        task_fields=self._task.dump_attrs(),
+                    )
+                except Exception:
+                    display.debug(u"WORKER EXCEPTION: %s" % to_text(e))
+                    display.debug(u"WORKER TRACEBACK: %s" % to_text(traceback.format_exc()))
+                finally:
+                    self._clean_up()
+
+        display.debug("WORKER PROCESS EXITING")
+
+        # pr.disable()
+        # s = StringIO.StringIO()
+        # sortby = 'time'
+        # ps = pstats.Stats(pr, stream=s).sort_stats(sortby)
+        # ps.print_stats()
+        # with open('worker_%06d.stats' % os.getpid(), 'w') as f:
+        #     f.write(s.getvalue())
+```
+
+### test/units/utils/test_display.py — test_Display_display_lock_fork (starts at line 129)
+```
+def test_Display_display_lock_fork(monkeypatch):
+    lock = MagicMock()
+    display = Display()
+    monkeypatch.setattr(display, '_lock', lock)
+    monkeypatch.setattr(display, '_final_q', MagicMock())
+    display.display('foo')
+    lock.__enter__.assert_not_called()
+```
+
+### lib/ansible/executor/task_queue_manager.py — send_display (starts at line 98)
+```
+def send_display(self, *args, **kwargs):
+        self.put(
+            DisplaySend(*args, **kwargs),
+        )
+```
+
+### lib/ansible/utils/display.py — Display (starts at line 256)
+```
+class Display(metaclass=Singleton):
+    def __init__(self, verbosity=0):
+
+        self._final_q = None
+
+        # NB: this lock is used to both prevent intermingled output between threads and to block writes during forks.
+        # Do not change the type of this lock or upgrade to a shared lock (eg multiprocessing.RLock).
+        self._lock = threading.RLock()
+
+        self.columns = None
+        self.verbosity = verbosity
+
+        # list of all deprecation messages to prevent duplicate display
+        self._deprecations = {}
+        self._warns = {}
+        self._errors = {}
+
+        self.b_cowsay = None
+        self.noncow = C.ANSIBLE_COW_SELECTION
+
+        self.set_cowsay_info()
+
+        if self.b_cowsay:
+            try:
+                cmd = subprocess.Popen([self.b_cowsay, "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                (out, err) = cmd.communicate()
+                if cmd.returncode:
+                    raise Exception
+                self.cows_available = {to_text(c) for c in out.split()}  # set comprehension
+                if C.ANSIBLE_COW_ACCEPTLIST and any(C.ANSIBLE_COW_ACCEPTLIST):
+                    self.cows_available = set(C.ANSIBLE_COW_ACCEPTLIST).intersection(self.cows_available)
+            except Exception:
+                # could not execute cowsay for some reason
+                self.b_cowsay = False
+
+        self._set_column_width()
+
+        try:
+            # NB: we're relying on the display singleton behavior to ensure this only runs once
+            _synchronize_textiowrapper(sys.stdout, self._lock)
+            _synchronize_textiowrapper(sys.stderr, self._lock)
+        except Exception as ex:
+            self.warning(f"failed to patch stdout/stderr for fork-safety: {ex}")
+
+        codecs.register_error('_replacing_warning_handler', self._replacing_warning_handler)
+        try:
+            sys.stdout.reconfigure(errors='_replacing_warning_handler')
+            sys.stderr.reconfigure(errors='_replacing_warning_handler')
+        except Exception as ex:
+            self.warning(f"failed to reconfigure stdout/stderr with custom encoding error handler: {ex}")
+
+        self.setup_curses = False
+    def _replacing_warning_handler(self, exception):
+        ...
+    def set_queue(self, queue):
+        ...
+    def set_cowsay_info(self):
+        ...
+    def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+        ...
+    def v(self, msg, host=None):
+        ...
+    def vv(self, msg, host=None):
+        ...
+    def vvv(self, msg, host=None):
+        ...
+    def vvvv(self, msg, host=None):
+        ...
+    def vvvvv(self, msg, host=None):
+        ...
+    def vvvvvv(self, msg, host=None):
+        ...
+    def debug(self, msg, host=None):
+        ...
+    def verbose(self, msg, host=None, caplevel=2):
+        ...
+    def get_deprecation_message(self, msg, version=None, removed=False, date=None, collection_name=None):
+        ...
+    def deprecated(self, msg, version=None, removed=False, date=None, collection_name=None):
+        ...
+    def warning(self, msg, formatted=False):
+        ...
+    def system_warning(self, msg):
+        ...
+    def banner(self, msg, color=None, cows=True):
+        ...
+    def banner_cowsay(self, msg, color=None):
+        ...
+    def error(self, msg, wrap_text=True):
+        ...
+    @staticmethod
+    def prompt(msg, private=False):
+        ...
+    def do_var_prompt(self, varname, private=True, prompt=None, encrypt=None, confirm=False, salt_size=None, salt=None, default=None, unsafe=None):
+        ...
+    def _set_column_width(self):
+        ...
+    def prompt_until(self, msg, private=False, seconds=None, interrupt_input=None, complete_input=None):
+        ...
+    def _read_non_blocking_stdin(
+        ...
+    @property
+    def _stdin(self):
+        ...
+    @property
+    def _stdin_fd(self):
+        ...
+    @property
+    def _stdout(self):
+        ...
+    @property
+    def _stdout_fd(self):
+        ...
+```
+
+### lib/ansible/utils/display.py — deprecated
+```
+def deprecated(self, msg, version=None, removed=False, date=None, collection_name=None):
+        if not removed and not C.DEPRECATION_WARNINGS:
+            return
+
+        message_text = self.get_deprecation_message(msg, version=version, removed=removed, date=date, collection_name=collection_name)
+
+        if removed:
+            raise AnsibleError(message_text)
+
+        wrapped = textwrap.wrap(message_text, self.columns, drop_whitespace=False)
+        message_text = "\n".join(wrapped) + "\n"
+
+        if message_text not in self._deprecations:
+            self.display(message_text.strip(), color=C.COLOR_DEPRECATE, stderr=True)
+            self._deprecations[message_text] = 1
+```
+
+### lib/ansible/utils/display.py — debug
+```
+def debug(self, msg, host=None):
+        if C.DEFAULT_DEBUG:
+            if host is None:
+                self.display("%6d %0.5f: %s" % (os.getpid(), time.time(), msg), color=C.COLOR_DEBUG)
+            else:
+                self.display("%6d %0.5f [%s]: %s" % (os.getpid(), time.time(), host, msg), color=C.COLOR_DEBUG)
+```
+
+### lib/ansible/utils/display.py — set_queue
+```
+def set_queue(self, queue):
+        """Set the _final_q on Display, so that we know to proxy display over the queue
+        instead of directly writing to stdout/stderr from forks
+
+        This is only needed in ansible.executor.process.worker:WorkerProcess._run
+        """
+        if multiprocessing_context.parent_process() is None:
+            raise RuntimeError('queue cannot be set in parent process')
+        self._final_q = queue
+```
+
+### lib/ansible/executor/task_queue_manager.py — <module>
+```
+# (c) 2012-2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 20-21 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @20) …
+import os
+import sys
+import tempfile
+import threading
+import time
+import typing as t
+import multiprocessing.queues
+
+from ansible import constants as C
+from ansible import context
+from ansible.errors import AnsibleError
+from ansible.executor.play_iterator import PlayIterator
+from ansible.executor.stats import AggregateStats
+from ansible.executor.task_result import TaskResult
+from ansible.module_utils.six import string_types
+from ansible.module_utils.common.text.converters import to_text, to_native
+from ansible.playbook.play_context import PlayContext
+from ansible.playbook.task import Task
+from ansible.plugins.loader import callback_loader, strategy_loader, module_loader
+from ansible.plugins.callback import CallbackBase
+from ansible.template import Templar
+from ansible.vars.hostvars import HostVars
+from ansible.vars.reserved import warn_if_reserved
+from ansible.utils.display import Display
+from ansible.utils.lock import lock_decorator
+from ansible.utils.multiprocessing import context as multiprocessing_context
+
+from dataclasses import dataclass
+# … lines 50-68 elided by DevLoops (extracted as separate symbols: __all__ [variable] @51, display [variable] @53, CallbackSend [ClassDef] @56, __init__ [FunctionDef] @57, DisplaySend [ClassDef] @63, __init__ [FunctionDef] @64) …
+@dataclass
+# … lines 70-470 elided by DevLoops (extracted as separate symbols: PromptSend [ClassDef] @70, private [variable] @73, seconds [variable] @74, interrupt_input [variable] @75, complete_input [variable] @76, FinalQueue [ClassDef] @79, __init__ [FunctionDef] @80, send_callback [FunctionDef] @84, +26 more) …
+```
+
+### lib/ansible/executor/task_queue_manager.py — CallbackSend
+```
+class CallbackSend:
+    def __init__(self, method_name, *args, **kwargs):
+        self.method_name = method_name
+        self.args = args
+        self.kwargs = kwargs
+```
+
+### lib/ansible/utils/display.py — <module>
+```
+# (c) 2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 19-20 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @19) …
+try:
+    import curses
+except ImportError:
+    HAS_CURSES = False
+else:
+    # this will be set to False if curses.setupterm() fails
+    HAS_CURSES = True
+
+import codecs
+import ctypes.util
+import fcntl
+import getpass
+import io
+import logging
+import os
+import random
+import subprocess
+import sys
+import termios
+import textwrap
+import threading
+import time
+import tty
+import typing as t
+
+from functools import wraps
+from struct import unpack, pack
+
+from ansible import constants as C
+from ansible.errors import AnsibleError, AnsibleAssertionError, AnsiblePromptInterrupt, AnsiblePromptNoninteractive
+from ansible.module_utils.common.text.converters import to_bytes, to_text
+from ansible.module_utils.six import text_type
+from ansible.utils.color import stringc
+from ansible.utils.multiprocessing import context as multiprocessing_context
+from ansible.utils.singleton import Singleton
+from ansible.utils.unsafe_proxy import wrap_var
+# … lines 57-146 elided by DevLoops (extracted as separate symbols: _LIBC [constant] @58, _LIBC.wcwidth.argtypes [variable] @59, _LIBC.wcswidth.argtypes [variable] @62, _MAX_INT [constant] @63, MOVE_TO_BOL [constant] @66, CLEAR_TO_EOL [constant] @67, get_text_width [FunctionDef] @70, FilterBlackList [ClassDef] @121, +5 more) …
+# TODO: make this a callback event instead
+if getattr(C, 'DEFAULT_LOG_PATH'):
+    path = C.DEFAULT_LOG_PATH
+    if path and (os.path.exists(path) and os.access(path, os.W_OK)) or os.access(os.path.dirname(path), os.W_OK):
+        # NOTE: level is kept at INFO to avoid security disclosures caused by certain libraries when using DEBUG
+        logging.basicConfig(filename=path, level=logging.INFO,  # DO NOT set to logging.DEBUG
+                            format='%(asctime)s p=%(process)d u=%(user)s n=%(name)s | %(message)s')
+
+        logger = logging.getLogger('ansible')
+        for handler in logging.root.handlers:
+            handler.addFilter(FilterBlackList(getattr(C, 'DEFAULT_LOG_FILTER', [])))
+            handler.addFilter(FilterUserInjector())
+    else:
+        print("[WARNING]: log file at %s is not writeable and we cannot create it, aborting\n" % path, file=sys.stderr)
+# … lines 161-749 elided by DevLoops (extracted as separate symbols: color_to_log_level [variable] @162, b_COW_PATHS [variable] @173, _synchronize_textiowrapper [FunctionDef] @181, setraw [FunctionDef] @200, clear_line [FunctionDef] @221, setup_prompt [FunctionDef] @226, setupterm [FunctionDef] @241, Display [ClassDef] @256, +29 more) …
+```
+
+### lib/ansible/utils/display.py — warning
+```
+def warning(self, msg, formatted=False):
+
+        if not formatted:
+            new_msg = "[WARNING]: %s" % msg
+            wrapped = textwrap.wrap(new_msg, self.columns)
+            new_msg = "\n".join(wrapped) + "\n"
+        else:
+            new_msg = "\n[WARNING]: \n%s" % msg
+
+        if new_msg not in self._warns:
+            self.display(new_msg, color=C.COLOR_WARN, stderr=True)
+            self._warns[new_msg] = 1
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- lib/ansible/utils/display.py `verbose`
+- lib/ansible/utils/display.py `do_var_prompt`
+- lib/ansible/utils/display.py `system_warning`
+- lib/ansible/utils/display.py `_stdout`
+- lib/ansible/executor/playbook_executor.py `run`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/lib/ansible/executor/task_queue_manager.py b/lib/ansible/executor/task_queue_manager.py
+index 670a14b..3bbf3d5 100644
+--- a/lib/ansible/executor/task_queue_manager.py
++++ b/lib/ansible/executor/task_queue_manager.py
+@@ -61,7 +61,8 @@ class CallbackSend:
+ 
+ 
+ class DisplaySend:
+-    def __init__(self, *args, **kwargs):
++    def __init__(self, method, *args, **kwargs):
++        self.method = method
+         self.args = args
+         self.kwargs = kwargs
+ 
+@@ -95,9 +96,9 @@ class FinalQueue(multiprocessing.queues.SimpleQueue):
+             tr,
+         )
+ 
+-    def send_display(self, *args, **kwargs):
++    def send_display(self, method, *args, **kwargs):
+         self.put(
+-            DisplaySend(*args, **kwargs),
++            DisplaySend(method, *args, **kwargs),
+         )
+ 
+     def send_prompt(self, **kwargs):
+diff --git a/lib/ansible/plugins/strategy/__init__.py b/lib/ansible/plugins/strategy/__init__.py
+index dde7f9f..b86d5aa 100644
+--- a/lib/ansible/plugins/strategy/__init__.py
++++ b/lib/ansible/plugins/strategy/__init__.py
+@@ -117,7 +117,8 @@ def results_thread_main(strategy):
+             if isinstance(result, StrategySentinel):
+                 break
+             elif isinstance(result, DisplaySend):
+-                display.display(*result.args, **result.kwargs)
++                dmethod = getattr(display, result.method)
++                dmethod(*result.args, **result.kwargs)
+             elif isinstance(result, CallbackSend):
+                 for arg in result.args:
+                     if isinstance(arg, TaskResult):
+diff --git a/lib/ansible/utils/display.py b/lib/ansible/utils/display.py
+index 2311120..9f5c8c8 100644
+--- a/lib/ansible/utils/display.py
++++ b/lib/ansible/utils/display.py
+@@ -253,6 +253,27 @@ def setupterm():
+         CLEAR_TO_EOL = curses.tigetstr('el') or CLEAR_TO_EOL
+ 
+ 
++def proxy_display(method):
++    """Decorator for Display methods that, when running inside a forked
++    WorkerProcess (``self._final_q`` is set), proxies the call over the
++    queue to the main process instead of executing it locally.
++
++    Only the caller-supplied arguments are forwarded, no defaults are
++    synthesized.
++    """
++
++    @wraps(method)
++    def proxyit(self, *args, **kwargs):
++        if self._final_q:
++            # If _final_q is set, that means we are in a WorkerProcess
++            # and instead of displaying messages directly from the fork
++            # we will proxy them through the queue
++            return self._final_q.send_display(method.__name__, *args, **kwargs)
++        return method(self, *args, **kwargs)
++
++    return proxyit
++
++
+ class Display(metaclass=Singleton):
+ 
+     def __init__(self, verbosity=0):
+@@ -337,6 +358,7 @@ class Display(metaclass=Singleton):
+                 if os.path.exists(b_cow_path):
+                     self.b_cowsay = b_cow_path
+ 
++    @proxy_display
+     def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+         """ Display a message to the user
+ 
+@@ -346,13 +368,6 @@ class Display(metaclass=Singleton):
+         if not isinstance(msg, str):
+             raise TypeError(f'Display message must be str, not: {msg.__class__.__name__}')
+ 
+-        if self._final_q:
+-            # If _final_q is set, that means we are in a WorkerProcess
+-            # and instead of displaying messages directly from the fork
+-            # we will proxy them through the queue
+-            return self._final_q.send_display(msg, color=color, stderr=stderr,
+-                                              screen_only=screen_only, log_only=log_only, newline=newline)
+-
+         nocolor = msg
+ 
+         if not log_only:
+@@ -491,6 +506,7 @@ class Display(metaclass=Singleton):
+             self.display(message_text.strip(), color=C.COLOR_DEPRECATE, stderr=True)
+             self._deprecations[message_text] = 1
+ 
++    @proxy_display
+     def warning(self, msg, formatted=False):
+ 
+         if not formatted:
+
+
+## What a check of these changes found
+
+Tests that were already in the repository and touch the files you changed were run on the original code and on the code as it is now. These tests passed on the original code and do not pass now:
+- test/units/utils/test_display.py::test_Display_display_fork
+
+What the test run printed about them:
+
+__________________________ test_Display_display_fork ___________________________
+/app/test/units/utils/test_display.py:118: in test_Display_display_fork
+    assert p.exitcode == 0
+E   AssertionError: assert 1 == 0
+E    +  where 1 = <ForkProcess name='ForkProcess-5' pid=23 parent=10 stopped exitcode=1>.exitcode
+----------------------------- Captured stderr call -----------------------------
+Process ForkProcess-2:
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 450, in assert_wrapper
+    __wrapped_mock_method__(*args, **kwargs)
+  File "/usr/local/lib/python3.11/unittest/mock.py", line 939, in assert_called_with
+    raise AssertionError(_error_message()) from cause
+AssertionError: expected call not found.
+Expected: send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
+  Actual: send_display('display', 'foo')
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 450, in assert_wrapper
+    __wrapped_mock_method__(*args, **kwargs)
+  File "/usr/local/lib/python3.11/unittest/mock.py", line 951, in assert_called_once_with
+    return self.assert_called_with(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 531, in wrap_assert_called_with
+    assert_wrapper(_mock_module_originals["assert_called_with"], *args, **kwargs)
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 473, in assert_wrapper
+    raise e
+AssertionError: expected call not found.
+Expected: send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
+  Actual: send_display('display', 'foo')
+
+pytest introspection follows:
+
+Args:
+assert ('display', 'foo') == ('foo',)
+  At index 0 diff: 'display' != 'foo'
+  Left contains one more item: 'foo'
+  Full diff:
+  - ('foo',)
+  + ('display', 'foo')
+Kwargs:
+assert {} == {'color': None, 'stderr': False, 'screen_only': False, 'log_only': False, 'newline': True}
+  Right contains 5 more items:
+  {'color': None,
+   'log_only': False,
+   'newline': True,
+   'screen_only': False,
+   'stderr': False}
+  Full diff:
+    {
+  +  ,
+  -  'color': None,
+  -  'log_only': False,
+  -  'newline': True,
+  -  'screen_only': False,
+  -  'stderr': False,
+    }
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/multiprocessing/process.py", line 314, in _bootstrap
+    self.run()
+  File "/usr/local/lib/python3.11/multiprocessing/process.py", line 108, in run
+    self._target(*self._args, **self._kwargs)
+  File "/app/test/units/utils/test_display.py", line 111, in test
+    queue.send_display.assert_called_once_with(
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 541, in wrap_assert_called_once_with
+    assert_wrapper(_mock_module_originals["assert_called_once_with"], *args, **kwargs)
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 473, in assert_wrapper
+    raise e
+AssertionError: expected call not found.
+Expected: send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
+  Actual: send_display('display', 'foo')
+
+pytest introspection follows:
+
+Args:
+assert ('display', 'foo') == ('foo',)
+  At index 0 diff: 'display' != 'foo'
+  Left contains one more item: 'foo'
+  Full diff:
+  - ('foo',)
+  + ('display', 'foo')
+Kwargs:
+assert {} == {'color': None, 'stderr': False, 'screen_only': False, 'log_only': False, 'newline': True}
+  Right contains 5 more items:
+  {'color': None,
+   'log_only': False,
+   'newline': True,
+   'screen_only': False,
+   'stderr': False}
+  Full diff:
+    {
+  +  ,
+  -  'color': None,
+  -  'log_only': False,
+  -  'newline': True,
+  -  'screen_only': False,
+  -  'stderr': False,
+    }
+----------------------------- Captured stderr call -----------------------------
+Process ForkProcess-3:
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 450, in assert_wrapper
+    __wrapped_mock_method__(*args, **kwargs)
+  File "/usr/local/lib/python3.11/unittest/mock.py", line 939, in assert_called_with
+    raise AssertionError(_error_message()) from cause
+AssertionError: expected call not found.
+Expected: send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
+  Actual: send_display('display', 'foo')
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 450, in assert_wrapper
+    __wrapped_mock_method__(*args, **kwargs)
+  File "/usr/local/lib/python3.11/unittest/mock.py", line 951, in assert_called_once_with
+    return self.assert_called_with(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 531, in wrap_assert_called_with
+    assert_wrapper(_mock_module_originals["assert_called_with"], *args, **kwargs)
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 473, in assert_wrapper
+    raise e
+AssertionError: expected call not found.
+Expected: send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
+  Actual: send_display('display', 'foo')
+
+pytest introspection follows:
+
+Args:
+assert ('display', 'foo') == ('foo',)
+  At index 0 diff: 'display' != 'foo'
+  Left contains one more item: 'foo'
+  Full diff:
+  - ('foo',)
+  + ('display', 'foo')
+Kwargs:
+assert {} == {'color': None, 'stderr': False, 'screen_only': False, 'log_only': False, 'newline': True}
+  Right contains 5 more items:
+  {'color': None,
+   'log_only': False,
+   'newline': True,
+   'screen_only': False,
+   'stderr': False}
+  Full diff:
+    {
+  +  ,
+  -  'color': None,
+  -  'log_only': False,
+  -  'newline': True,
+  -  'screen_only': False,
+  -  'stderr': False,
+    }
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/multiprocessing/process.py", line 314, in _bootstrap
+    self.run()
+  File "/usr/local/lib/python3.11/multiprocessing/process.py", line 108, in run
+    self._target(*self._args, **self._kwargs)
+  File "/app/test/units/utils/test_display.py", line 111, in test
+    queue.send_display.assert_called_once_with(
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 541, in wrap_assert_called_once_with
+    assert_wrapper(_mock_module_originals["assert_called_once_with"], *args, **kwargs)
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 473, in assert_wrapper
+    raise e
+AssertionError: expected call not found.
+Expected: send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
+  Actual: send_display('display', 'foo')
+
+pytest introspection follows:
+
+Args:
+assert ('display', 'foo') == ('foo',)
+  At index 0 diff: 'display' != 'foo'
+  Left contains one more item: 'foo'
+  Full diff:
+  - ('foo',)
+  + ('display', 'foo')
+Kwargs:
+assert {} == {'color': None, 'stderr': False, 'screen_only': False, 'log_only': False, 'newline': True}
+  Right contains 5 more items:
+  {'color': None,
+   'log_only': False,
+   'newline': True,
+   'screen_only': False,
+   'stderr': False}
+  Full diff:
+    {
+  +  ,
+  -  'color': None,
+  -  'log_only': False,
+  -  'newline': True,
+  -  'screen_only': False,
+  -  'stderr': False,
+    }
+----------------------------- Captured stderr call -----------------------------
+Process ForkProcess-4:
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 450, in assert_wrapper
+    __wrapped_mock_method__(*args, **kwargs)
+  File "/usr/local/lib/python3.11/unittest/mock.py", line 939, in assert_called_with
+    raise AssertionError(_error_message()) from cause
+AssertionError: expected call not found.
+Expected: send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
+  Actual: send_display('display', 'foo')
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 450, in assert_wrapper
+    __wrapped_mock_method__(*args, **kwargs)
+  File "/usr/local/lib/python3.11/unittest/mock.py", line 951, in assert_called_once_with
+    return self.assert_called_with(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 531, in wrap_assert_called_with
+    assert_wrapper(_mock_module_originals["assert_called_with"], *args, **kwargs)
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 473, in assert_wrapper
+    raise e
+AssertionError: expected call not found.
+Expected: send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
+  Actual: send_display('display', 'foo')
+
+pytest introspection follows:
+
+Args:
+assert ('display', 'foo') == ('foo',)
+  At index 0 diff: 'display' != 'foo'
+  Left contains one more item: 'foo'
+  Full diff:
+  - ('foo',)
+  + ('display', 'foo')
+Kwargs:
+assert {} == {'color': None, 'stderr': False, 'screen_only': False, 'log_only': False, 'newline': True}
+  Right contains 5 more items:
+  {'color': None,
+   'log_only': False,
+   'newline': True,
+   'screen_only': False,
+   'stderr': False}
+  Full diff:
+    {
+  +  ,
+  -  'color': None,
+  -  'log_only': False,
+  -  'newline': True,
+  -  'screen_only': False,
+  -  'stderr': False,
+    }
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/multiprocessing/process.py", line 314, in _bootstrap
+    self.run()
+  File "/usr/local/lib/python3.11/multiprocessing/process.py", line 108, in run
+    self._target(*self._args, **self._kwargs)
+  File "/app/test/units/utils/test_display.py", line 111, in test
+    queue.send_display.assert_called_once_with(
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 541, in wrap_assert_called_once_with
+    assert_wrapper(_mock_module_originals["assert_called_once_with"], *args, **kwargs)
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 473, in assert_wrapper
+    raise e
+AssertionError: expected call not found.
+Expected: send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
+  Actual: send_display('display', 'foo')
+
+pytest introspection follows:
+
+Args:
+assert ('display', 'foo') == ('foo',)
+  At index 0 diff: 'display' != 'foo'
+  Left contains one more item: 'foo'
+  Full diff:
+  - ('foo',)
+  + ('display', 'foo')
+Kwargs:
+assert {} == {'color': None, 'stderr': False, 'screen_only': False, 'log_only': False, 'newline': True}
+  Right contains 5 more items:
+  {'color': None,
+   'log_only': False,
+   'newline': True,
+   'screen_only': False,
+   'stderr': False}
+  Full diff:
+    {
+  +  ,
+  -  'color': None,
+  -  'log_only': False,
+  -  'newline': True,
+  -  'screen_only': False,
+  -  'stderr': False,
+    }
+----------------------------- Captured stderr call -----------------------------
+Process ForkProcess-5:
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 450, in assert_wrapper
+    __wrapped_mock_method__(*args, **kwargs)
+  File "/usr/local/lib/python3.11/unittest/mock.py", line 939, in assert_called_with
+    raise AssertionError(_error_message()) from cause
+AssertionError: expected call not found.
+Expected: send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
+  Actual: send_display('display', 'foo')
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 450, in assert_wrapper
+    __wrapped_mock_method__(*args, **kwargs)
+  File "/usr/local/lib/python3.11/unittest/mock.py", line 951, in assert_called_once_with
+    return self.assert_called_with(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 531, in wrap_assert_called_with
+    assert_wrapper(_mock_module_originals["assert_called_with"], *args, **kwargs)
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 473, in assert_wrapper
+    raise e
+AssertionError: expected call not found.
+Expected: send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
+  Actual: send_display('display', 'foo')
+
+pytest introspection follows:
+
+Args:
+assert ('display', 'foo') == ('foo',)
+  At index 0 diff: 'display' != 'foo'
+  Left contains one more item: 'foo'
+  Full diff:
+  - ('foo',)
+  + ('display', 'foo')
+Kwargs:
+assert {} == {'color': None, 'stderr': False, 'screen_only': False, 'log_only': False, 'newline': True}
+  Right contains 5 more items:
+  {'color': None,
+   'log_only': False,
+   'newline': True,
+   'screen_only': False,
+   'stderr': False}
+  Full diff:
+    {
+  +  ,
+  -  'color': None,
+  -  'log_only': False,
+  -  'newline': True,
+  -  'screen_only': False,
+  -  'stderr': False,
+    }
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/usr/local/lib/python3.11/multiprocessing/process.py", line 314, in _bootstrap
+    self.run()
+  File "/usr/local/lib/python3.11/multiprocessing/process.py", line 108, in run
+    self._target(*self._args, **self._kwargs)
+  File "/app/test/units/utils/test_display.py", line 111, in test
+    queue.send_display.assert_called_once_with(
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 541, in wrap_assert_called_once_with
+    assert_wrapper(_mock_module_originals["assert_called_once_with"], *args, **kwargs)
+  File "/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py", line 473, in assert_wrapper
+    raise e
+AssertionError: expected call not found.
+Expected: send_display('foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True)
+  Actual: send_display('display', 'foo')
+
+pytest introspection follows:
+
+Args:
+assert ('display', 'foo') == ('foo',)
+  At index 0 diff: 'display' != 'foo'
+  Left contains one more item: 'foo'
+  Full diff:
+  - ('foo',)
+  + ('display', 'foo')
+Kwargs:
+assert {} == {'color': None, 'stderr': False, 'screen_only': False, 'log_only': False, 'newline': True}
+  Right contains 5 more items:
+  {'color': None,
+   'log_only': False,
+   'newline': True,
+   'screen_only': False,
+   'stderr': False}
+  Full diff:
+    {
+  +  ,
+  -  'color': None,
+  -  'log_only': False,
+  -  'newline': True,
+  -  'screen_only': False,
+  -  'stderr': False,
+    }
+
+For each of them: if the test checks behaviour that the task asks you to change or remove, it is expected to fail. Say so in one sentence and change nothing for it. Otherwise your edits broke something that must keep working: write the edit blocks that fix your code.
+
+The test you wrote for this task (test/units/utils/test_display_proxy.py) was run on the code as it is now. 7 of its checks passed. These did not:
+- test/units/utils/test_display_proxy.py::test_proxy_display_with_queue_forwards_only_given_args
+
+What the test run printed about them:
+
+____________ test_proxy_display_with_queue_forwards_only_given_args ____________
+/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py:450: in assert_wrapper
+    __wrapped_mock_method__(*args, **kwargs)
+/usr/local/lib/python3.11/unittest/mock.py:939: in assert_called_with
+    raise AssertionError(_error_message()) from cause
+E   AssertionError: expected call not found.
+E   Expected: send_display('foo')
+E     Actual: send_display('foo', 'x')
+
+During handling of the above exception, another exception occurred:
+/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py:450: in assert_wrapper
+    __wrapped_mock_method__(*args, **kwargs)
+/usr/local/lib/python3.11/unittest/mock.py:951: in assert_called_once_with
+    return self.assert_called_with(*args, **kwargs)
+/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py:531: in wrap_assert_called_with
+    assert_wrapper(_mock_module_originals["assert_called_with"], *args, **kwargs)
+/usr/local/lib/python3.11/site-packages/pytest_mock/plugin.py:473: in assert_wrapper
+    raise e
+E   AssertionError: expected call not found.
+E   Expected: send_display('foo')
+E     Actual: send_display('foo', 'x')
+E   
+E   pytest introspection follows:
+E   
+E   Args:
+E   assert ('foo', 'x') == ('foo',)
+E     Left contains one more item: 'x'
+E     Full diff:
+E     - ('foo',)
+E     + ('foo', 'x')
+E     ?        ++++
+
+During handling of the above exception, another exception occurred:
+/app/test/units/utils/test_display_proxy.py:32: in test_proxy_display_with_queue_forwards_only_given_args
+    queue.send_display.assert_called_once_with('foo')
+E   AssertionError: expected call not found.
+E   Expected: send_display('foo')
+E     Actual: send_display('foo', 'x')
+E   
+E   pytest introspection follows:
+E   
+E   Args:
+E   assert ('foo', 'x') == ('foo',)
+E     Left contains one more item: 'x'
+E     Full diff:
+E     - ('foo',)
+E     + ('foo', 'x')
+E     ?        ++++
+
+The test can be wrong as well as the code. For each of them decide which it is. If the code is wrong, write the edit blocks that fix the code. If the test is wrong, say so in one sentence and change nothing for it. Do not edit the test file.
+
+## What you said in your previous turn
+
+The edits below add the missing `proxy_display` decorator, which fixes the `NameError` that stopped every listed test file from loading. They also rewrite the proxy test file so it loads.
+
+`test/units/utils/test_display.py::test_Display_display_fork` will still fail, and that is expected. It asserts the old proxied call with synthesized default kwargs and no method name, which the task explicitly replaces with `send_display('display', 'foo')`.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root

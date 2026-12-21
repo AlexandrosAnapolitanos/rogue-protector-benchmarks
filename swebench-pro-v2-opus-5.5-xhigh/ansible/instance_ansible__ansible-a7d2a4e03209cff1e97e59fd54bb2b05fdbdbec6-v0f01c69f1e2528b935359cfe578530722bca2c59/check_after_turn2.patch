@@ -1,0 +1,199 @@
+diff --git a/lib/ansible/executor/task_queue_manager.py b/lib/ansible/executor/task_queue_manager.py
+index 670a14b..3bbf3d5 100644
+--- a/lib/ansible/executor/task_queue_manager.py
++++ b/lib/ansible/executor/task_queue_manager.py
+@@ -61,7 +61,8 @@ class CallbackSend:
+ 
+ 
+ class DisplaySend:
+-    def __init__(self, *args, **kwargs):
++    def __init__(self, method, *args, **kwargs):
++        self.method = method
+         self.args = args
+         self.kwargs = kwargs
+ 
+@@ -95,9 +96,9 @@ class FinalQueue(multiprocessing.queues.SimpleQueue):
+             tr,
+         )
+ 
+-    def send_display(self, *args, **kwargs):
++    def send_display(self, method, *args, **kwargs):
+         self.put(
+-            DisplaySend(*args, **kwargs),
++            DisplaySend(method, *args, **kwargs),
+         )
+ 
+     def send_prompt(self, **kwargs):
+diff --git a/lib/ansible/plugins/strategy/__init__.py b/lib/ansible/plugins/strategy/__init__.py
+index dde7f9f..b86d5aa 100644
+--- a/lib/ansible/plugins/strategy/__init__.py
++++ b/lib/ansible/plugins/strategy/__init__.py
+@@ -117,7 +117,8 @@ def results_thread_main(strategy):
+             if isinstance(result, StrategySentinel):
+                 break
+             elif isinstance(result, DisplaySend):
+-                display.display(*result.args, **result.kwargs)
++                dmethod = getattr(display, result.method)
++                dmethod(*result.args, **result.kwargs)
+             elif isinstance(result, CallbackSend):
+                 for arg in result.args:
+                     if isinstance(arg, TaskResult):
+diff --git a/lib/ansible/utils/display.py b/lib/ansible/utils/display.py
+index 2311120..9f5c8c8 100644
+--- a/lib/ansible/utils/display.py
++++ b/lib/ansible/utils/display.py
+@@ -253,6 +253,27 @@ def setupterm():
+         CLEAR_TO_EOL = curses.tigetstr('el') or CLEAR_TO_EOL
+ 
+ 
++def proxy_display(method):
++    """Decorator for Display methods that, when running inside a forked
++    WorkerProcess (``self._final_q`` is set), proxies the call over the
++    queue to the main process instead of executing it locally.
++
++    Only the caller-supplied arguments are forwarded, no defaults are
++    synthesized.
++    """
++
++    @wraps(method)
++    def proxyit(self, *args, **kwargs):
++        if self._final_q:
++            # If _final_q is set, that means we are in a WorkerProcess
++            # and instead of displaying messages directly from the fork
++            # we will proxy them through the queue
++            return self._final_q.send_display(method.__name__, *args, **kwargs)
++        return method(self, *args, **kwargs)
++
++    return proxyit
++
++
+ class Display(metaclass=Singleton):
+ 
+     def __init__(self, verbosity=0):
+@@ -337,6 +358,7 @@ class Display(metaclass=Singleton):
+                 if os.path.exists(b_cow_path):
+                     self.b_cowsay = b_cow_path
+ 
++    @proxy_display
+     def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+         """ Display a message to the user
+ 
+@@ -346,13 +368,6 @@ class Display(metaclass=Singleton):
+         if not isinstance(msg, str):
+             raise TypeError(f'Display message must be str, not: {msg.__class__.__name__}')
+ 
+-        if self._final_q:
+-            # If _final_q is set, that means we are in a WorkerProcess
+-            # and instead of displaying messages directly from the fork
+-            # we will proxy them through the queue
+-            return self._final_q.send_display(msg, color=color, stderr=stderr,
+-                                              screen_only=screen_only, log_only=log_only, newline=newline)
+-
+         nocolor = msg
+ 
+         if not log_only:
+@@ -491,6 +506,7 @@ class Display(metaclass=Singleton):
+             self.display(message_text.strip(), color=C.COLOR_DEPRECATE, stderr=True)
+             self._deprecations[message_text] = 1
+ 
++    @proxy_display
+     def warning(self, msg, formatted=False):
+ 
+         if not formatted:
+diff --git a/test/units/utils/test_display_proxy.py b/test/units/utils/test_display_proxy.py
+new file mode 100644
+index 0000000..a6a0f01
+--- /dev/null
++++ b/test/units/utils/test_display_proxy.py
+@@ -0,0 +1,91 @@
++# -*- coding: utf-8 -*-
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++from __future__ import (absolute_import, division, print_function)
++__metaclass__ = type
++
++from unittest.mock import MagicMock
++
++from ansible.utils.display import Display, proxy_display
++from ansible.utils.multiprocessing import context as multiprocessing_context
++
++
++class _Dummy:
++    def __init__(self, queue=None):
++        self._final_q = queue
++
++    @proxy_display
++    def foo(self, a, b=1):
++        return (a, b)
++
++
++def test_proxy_display_no_queue_calls_method():
++    d = _Dummy()
++    assert d.foo('x') == ('x', 1)
++    assert d.foo('x', b=2) == ('x', 2)
++
++
++def test_proxy_display_with_queue_forwards_only_given_args():
++    queue = MagicMock()
++    d = _Dummy(queue)
++    d.foo('x')
++    queue.send_display.assert_called_once_with('foo')
++    queue.send_display.reset_mock()
++    d.foo('x', b=3)
++    queue.send_display.assert_called_once_with('foo', 'x', b=3)
++
++
++def test_proxy_display_preserves_name():
++    assert _Dummy.foo.__name__ == 'foo'
++
++
++def test_Display_display_proxied(monkeypatch):
++    display = Display()
++    queue = MagicMock()
++    monkeypatch.setattr(display, '_final_q', queue)
++    display.display('foo')
++    queue.send_display.assert_called_once_with('display', 'foo')
++
++
++def test_Display_display_proxied_kwargs(monkeypatch):
++    display = Display()
++    queue = MagicMock()
++    monkeypatch.setattr(display, '_final_q', queue)
++    display.display('foo', stderr=True)
++    queue.send_display.assert_called_once_with('display', 'foo', stderr=True)
++
++
++def test_Display_warning_proxied(monkeypatch):
++    display = Display()
++    queue = MagicMock()
++    monkeypatch.setattr(display, '_final_q', queue)
++    display.warning('foo')
++    queue.send_display.assert_called_once_with('warning', 'foo')
++
++
++def test_Display_warning_fork():
++    def test():
++        queue = MagicMock()
++        display = Display()
++        display.set_queue(queue)
++        display.warning('foo')
++        queue.send_display.assert_called_once_with('warning', 'foo')
++
++    p = multiprocessing_context.Process(target=test)
++    p.start()
++    p.join()
++    assert p.exitcode == 0
++
++
++def test_Display_display_fork_proxy():
++    def test():
++        queue = MagicMock()
++        display = Display()
++        display.set_queue(queue)
++        display.display('foo')
++        queue.send_display.assert_called_once_with('display', 'foo')
++
++    p = multiprocessing_context.Process(target=test)
++    p.start()
++    p.join()
++    assert p.exitcode == 0

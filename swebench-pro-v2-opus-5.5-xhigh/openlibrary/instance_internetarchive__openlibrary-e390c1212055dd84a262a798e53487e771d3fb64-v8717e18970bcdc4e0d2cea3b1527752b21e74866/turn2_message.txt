@@ -1,0 +1,1230 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+
+# Title: Multiple ebook editions can expose the wrong lending option
+
+## Description
+
+Currently, works with multiple ebook editions can surface a lower priority lending option in search metadata, making availability information less accurate.
+
+Note: the existing tests may still reflect the old behavior. Implement the requirements above as written.
+
+## Requirements
+
+- Ebook availability metadata should be built from editions that include an Internet Archive identifier, so the `ia` field reflects the ebook editions considered for the work search document.
+
+- When a work has multiple ebook editions, the selected `lending_edition_s` must be the edition with the *highest availability* under the priority order defined below (public > borrowable > print disabled > unclassified), and must NOT be a legacy borrowable/lending candidate chosen simply because it was encountered first. Despite its historical name, `lending_edition_s` is populated for both public and borrowable editions; it is only left unset when the best available ebook edition is print-disabled or unclassified.
+
+- Public ebook editions must be treated as the highest availability option for search metadata, strictly ahead of borrowable, print disabled, and unclassified editions. In particular, when a work has BOTH a public ebook edition and a borrowable ebook edition, the public edition, not the borrowable edition, must become the `lending_edition_s` (and `lending_identifier_s`). The field name `lending_edition_s` is historical and does not restrict the winner to borrowable editions.
+
+- Within one availability level, editions whose Internet Archive identifier ends with the suffix `goog` (Google-hosted scans) should be ranked *after* non-google editions when picking the best available edition; this tiebreaker applies to all outputs derived from the best edition (e.g. `lending_edition_s`, `lending_identifier_s`, and the head of `ia`).
+
+- `has_fulltext` and `public_scan_b` should reflect the best available ebook edition for the work, so a public scan results in both fields being set to true.
+
+- `ia_collection_s` should preserve the combined Internet Archive collections from the ebook editions used in the work metadata, so collection based availability information remains available in the search document.
+
+- `printdisabled_s` should include the edition keys for all ebook editions marked as print disabled, while still allowing a better available edition to be selected for `lending_edition_s`.
+
+## New Interfaces
+
+- Path: `openlibrary/solr/update_work.py`
+
+- Name: `AvailabilityEnum`
+
+- Type: class
+
+- Input: NA
+
+- Output: NA
+
+- Description: IntEnum defining IA availability levels: PUBLIC, BORROWABLE, PRINTDISABLED, UNCLASSIFIED.
+
+- Path: `openlibrary/solr/update_work.py`
+
+- Name: `get_ia_availability_enum`
+
+- Type: method
+
+- Input: `collections: list[str], access_restricted_item: bool`
+
+- Output: `AvailabilityEnum`
+
+- Description: Returns the availability level of an edition based on its IA collections and access restriction status.
+
+- Path: `openlibrary/solr/update_work.py`
+
+- Name: `get_ia_sorting_key`
+
+- Type: method
+
+- Input: `ed: dict`
+
+- Output: `tuple[AvailabilityEnum, str]`
+
+- Description: Returns a sorting key for an edition based on its availability and whether it is a Google scan.
+
+</pr_description>
+
+Constraints:
+
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### openlibrary/solr/update_work.py — add_ebook_info (starts at line 731)
+```
+def add_ebook_info(doc, editions):
+        """
+        Add ebook information from the editions to the work Solr document.
+
+        :param dict doc: Solr document for the work these editions belong to.
+        :param list[dict] editions: Editions with extra data from process_editions
+        """
+
+        def add(name, value):
+            if value is not None:
+                doc[name] = value
+
+        def add_list(name, values):
+            doc[name] = list(values)
+
+        borrowable_editions = set()
+        printdisabled_editions = set()
+        open_editions = set()
+        unclassified_editions = set()
+
+        printdisabled = set()
+        all_collection = set()
+        public_scan = False
+        lending_edition = None
+        in_library_edition = None
+        lending_ia_identifier = None
+
+        for e in editions:
+            if 'ocaid' not in e:
+                continue
+
+            assert isinstance(e['ocaid'], str)
+            ocaid = e['ocaid'].strip()
+            collections = e.get('ia_collection', [])
+            all_collection.update(collections)
+
+            if 'inlibrary' in collections:
+                borrowable_editions.add(ocaid)
+            elif 'printdisabled' in collections:
+                printdisabled_editions.add(ocaid)
+            elif e.get('access_restricted_item', False) == "true" or not collections:
+                unclassified_editions.add(ocaid)
+            else:
+                public_scan = True
+                open_editions.add(ocaid)
+
+            # Legacy
+            if 'printdisabled' in collections:
+                printdisabled.add(re_edition_key.match(e['key']).group(1))
+            # partners may still rely on these legacy fields, leave logic unchanged
+            if not lending_edition and 'lendinglibrary' in e.get('ia_collection', []):
+                lending_edition = re_edition_key.match(e['key']).group(1)
+                lending_ia_identifier = e['ocaid']
+            if not in_library_edition and 'inlibrary' in e.get('ia_collection', []):
+                in_library_edition = re_edition_key.match(e['key']).group(1)
+                lending_ia_identifier = e['ocaid']
+
+        ia_list = (
+            # deprioritize_low_quality_goog
+            sorted(list(open_editions), key=lambda ocaid: ocaid.endswith("goog")) +
+            list(borrowable_editions) +
+            list(printdisabled_editions) +
+            list(unclassified_editions)
+        )
+        add_list('ia', ia_list)
+        add("ebook_count_i", len(ia_list))
+
+        has_fulltext = any(e.get('ocaid', None) for e in editions)
+
+        if has_fulltext:
+            add('public_scan_b', public_scan)
+        if all_collection:
+            add('ia_collection_s', ';'.join(all_collection))
+        if lending_edition:
+            add('lending_edition_s', lending_edition)
+            add('lending_identifier_s', lending_ia_identifier)
+        elif in_library_edition:
+            add('lending_edition_s', in_library_edition)
+            add('lending_identifier_s', lending_ia_identifier)
+        if printdisabled:
+            add('printdisabled_s', ';'.join(list(printdisabled)))
+```
+
+### openlibrary/tests/solr/test_update_work.py — test_sort (starts at line 694)
+```
+def test_sort(self):
+        doc = {}
+        editions = [{
+            "key": "/books/OL789M",
+            "ocaid": "ocaid_restricted",
+            "access_restricted_item": "true",
+            "ia_collection": []
+        }, {
+            "key": "/books/OL567M",
+            "ocaid": "ocaid_printdisabled",
+            "access_restricted_item": "true",
+            "ia_collection": ["printdisabled"]
+        }, {
+            "key": "/books/OL234M",
+            "ocaid": "ocaid_borrowable",
+            "access_restricted_item": "true",
+            "ia_collection": ["inlibrary"]
+        }, {
+            "key": "/books/OL123M",
+            "ocaid": "ocaid_open",
+            "access_restricted_item": "false",
+            "ia_collection": ["americanlibraries"]
+        }]
+        SolrProcessor.add_ebook_info(doc, editions)
+        assert doc['ia'] == [
+            "ocaid_open",
+            "ocaid_borrowable",
+            "ocaid_printdisabled",
+            "ocaid_restricted"
+        ]
+```
+
+### openlibrary/tests/solr/test_update_work.py — test_with_multiple_editions (starts at line 351)
+```
+async def test_with_multiple_editions(self):
+        w = make_work()
+        update_work.data_provider = FakeDataProvider(
+            [
+                w,
+                make_edition(w, key="/books/OL1M"),
+                make_edition(
+                    w,
+                    key="/books/OL2M",
+                    ocaid='foo00bar',
+                    _ia_meta={"collection": ['americana']},
+                ),
+                make_edition(
+                    w,
+                    key="/books/OL3M",
+                    ocaid='foo01bar',
+                    _ia_meta={"collection": ['inlibrary', 'americana']},
+                ),
+                make_edition(
+                    w,
+                    key="/books/OL4M",
+                    ocaid='foo02bar',
+                    _ia_meta={"collection": ['printdisabled', 'inlibrary']},
+                ),
+            ]
+        )
+        d = await build_data(w)
+        assert d['has_fulltext'] is True
+        assert d['public_scan_b'] is True
+        assert d['printdisabled_s'] == 'OL4M'
+        assert d['lending_edition_s'] == 'OL3M'
+        assert sorted(d['ia']) == ['foo00bar', 'foo01bar', 'foo02bar']
+        assert sss(d['ia_collection_s']) == sss(
+            "americana;inlibrary;printdisabled"
+        )
+
+        assert d['edition_count'] == 4
+        assert d['ebook_count_i'] == 3
+```
+
+### openlibrary/tests/solr/test_update_work.py — Test_Sort_Editions_Ocaids (starts at line 692)
+```
+class Test_Sort_Editions_Ocaids:
+
+    def test_sort(self):
+        doc = {}
+        editions = [{
+            "key": "/books/OL789M",
+            "ocaid": "ocaid_restricted",
+            "access_restricted_item": "true",
+            "ia_collection": []
+        }, {
+            "key": "/books/OL567M",
+            "ocaid": "ocaid_printdisabled",
+            "access_restricted_item": "true",
+            "ia_collection": ["printdisabled"]
+        }, {
+            "key": "/books/OL234M",
+            "ocaid": "ocaid_borrowable",
+            "access_restricted_item": "true",
+            "ia_collection": ["inlibrary"]
+        }, {
+            "key": "/books/OL123M",
+            "ocaid": "ocaid_open",
+            "access_restricted_item": "false",
+            "ia_collection": ["americanlibraries"]
+        }]
+        SolrProcessor.add_ebook_info(doc, editions)
+        assert doc['ia'] == [
+            "ocaid_open",
+            "ocaid_borrowable",
+            "ocaid_printdisabled",
+            "ocaid_restricted"
+        ]
+```
+
+### openlibrary/solr/update_work.py — build_data (starts at line 554)
+```
+def build_data(self, w, editions, subjects, has_fulltext):
+        """
+        Get the Solr document to insert for the provided work.
+
+        :param dict w: Work
+        :param list[dict] editions: Editions of work
+        :param dict[str, dict[str, int]] subjects: subject counts grouped by subject_type
+        :param bool has_fulltext:
+        :rtype: dict
+        """
+        d = {}
+
+        def add(name, value):
+            if value is not None:
+                d[name] = value
+
+        def add_list(name, values):
+            d[name] = list(values)
+
+        # use the full key and add type to the doc.
+        add('key', w['key'])
+        add('type', 'work')
+        add('seed', BaseDocBuilder().compute_seeds(w, editions))
+        add('title', w.get('title'))
+        add('subtitle', w.get('subtitle'))
+        add('has_fulltext', has_fulltext)
+
+        add_list("alternative_title", self.get_alternate_titles(w, editions))
+        add_list('alternative_subtitle', self.get_alternate_subtitles(w, editions))
+
+        add('edition_count', len(editions))
+
+        add_list(
+            "edition_key", [re_edition_key.match(e['key']).group(1) for e in editions]
+        )
+        add_list(
+            "by_statement", {e["by_statement"] for e in editions if "by_statement" in e}
+        )
+
+        k = 'publish_date'
+        pub_dates = {e[k] for e in editions if e.get(k)}
+        add_list(k, pub_dates)
+        pub_years = {self.get_pub_year(e) for e in editions}
+        pub_years = pub_years - {
+            None,
+        }
+        if pub_years:
+            add_list('publish_year', pub_years)
+            add('first_publish_year', min(int(y) for y in pub_years))
+
+        number_of_pages_median = pick_number_of_pages_median(editions)
+        if number_of_pages_median:
+            add('number_of_pages_median', number_of_pages_median)
+
+        field_map = [
+            ('lccn', 'lccn'),
+            ('publish_places', 'publish_place'),
+            ('oclc_numbers', 'oclc'),
+            ('contributions', 'contributor'),
+        ]
+        for db_key, solr_key in field_map:
+            values = {v for e in editions if db_key in e for v in e[db_key]}
+            add_list(solr_key, values)
+
+        raw_lccs = {lcc for ed in editions for lcc in ed.get('lc_classifications', [])}
+        lccs = {lcc for lcc in map(short_lcc_to_sortable_lcc, raw_lccs) if lcc}
+        if lccs:
+            add_list("lcc", lccs)
+            # Choose the... idk, longest for sorting?
+            add("lcc_sort", choose_sorting_lcc(lccs))
+
+        def get_edition_ddcs(ed: dict):
+            ddcs = ed.get('dewey_decimal_class', [])  # type: List[str]
+            if len(ddcs) > 1:
+                # In DDC, `92` or `920` is sometimes appended to a DDC to denote
+                # "Biography". We have a clause to handle this if it's part of the same
+                # DDC (See utils/ddc.py), but some books have it as an entirely separate
+                # DDC; e.g.:
+                # * [ "979.4/830046872073", "92" ]
+                #   https://openlibrary.org/books/OL3029363M.json
+                # * [ "813/.54", "B", "92" ]
+                #   https://openlibrary.org/books/OL2401343M.json
+                # * [ "092", "823.914" ]
+                # https://openlibrary.org/books/OL24767417M
+                ddcs = [ddc for ddc in ddcs if ddc not in ('92', '920', '092')]
+            return ddcs
+
+        raw_ddcs = {ddc for ed in editions for ddc in get_edition_ddcs(ed)}
+        ddcs = {ddc for raw_ddc in raw_ddcs for ddc in normalize_ddc(raw_ddc)}
+        if ddcs:
+            add_list("ddc", ddcs)
+            add("ddc_sort", choose_sorting_ddc(ddcs))
+
+        add_list("isbn", self.get_isbns(editions))
+        add("last_modified_i", self.get_last_modified(w, editions))
+
+        self.add_ebook_info(d, editions)
+
+        # Anand - Oct 2013
+        # If not public scan then add the work to Protected DAISY subject.
+        # This is not the right place to add it, but seems to the quickest way.
+        if has_fulltext and not d.get('public_scan_b'):
+            subjects['subject']['Protected DAISY'] = 1
+
+        return d
+```
+
+### openlibrary/tests/solr/test_update_work.py — test_with_two_lending_editions (starts at line 271)
+```
+async def test_with_two_lending_editions(self):
+        w = make_work()
+        update_work.data_provider = FakeDataProvider(
+            [
+                w,
+                make_edition(
+                    w,
+                    key="/books/OL1M",
+                    ocaid='foo01bar',
+                    _ia_meta={"collection": ['inlibrary', 'americana']},
+                ),
+                make_edition(
+                    w,
+                    key="/books/OL2M",
+                    ocaid='foo02bar',
+                    _ia_meta={"collection": ['inlibrary', 'internetarchivebooks']},
+                ),
+            ]
+        )
+        d = await build_data(w)
+        assert d['has_fulltext'] is True
+        assert d['public_scan_b'] is False
+        assert 'printdisabled_s' not in d
+        assert d['lending_edition_s'] == 'OL1M'
+        assert sorted(d['ia']) == ['foo01bar', 'foo02bar']
+        assert sss(d['ia_collection_s']) == sss(
+            "inlibrary;americana;internetarchivebooks"
+        )
+        assert d['edition_count'] == 2
+        assert d['ebook_count_i'] == 2
+```
+
+### openlibrary/solr/update_work.py — SolrProcessor
+```
+class SolrProcessor:
+    """Processes data to into a form suitable for adding to works solr."""
+    def __init__(self, resolve_redirects=False):
+        self.resolve_redirects = resolve_redirects
+    def process_editions(self, w, editions, ia_metadata, identifiers):
+        ...
+    @staticmethod
+    def normalize_authors(authors) -> list[dict]:
+        ...
+    async def get_author(self, a):
+        ...
+    async def extract_authors(self, w):
+        ...
+    def get_pub_year(self, e):
+        ...
+    def get_subject_counts(self, w, editions, has_fulltext):
+        ...
+    def build_data(self, w, editions, subjects, has_fulltext):
+        ...
+    def get_alternate_titles(self, w, editions):
+        ...
+    def get_alternate_subtitles(self, w, editions):
+        ...
+    def get_isbns(self, editions):
+        ...
+    def get_last_modified(self, work, editions):
+        ...
+    @staticmethod
+    def add_ebook_info(doc, editions):
+        ...
+```
+
+### openlibrary/tests/solr/test_update_work.py — Test_build_data
+```
+class Test_build_data:
+    @classmethod
+    def setup_class(cls):
+        ...
+    @pytest.mark.asyncio
+    async def test_simple_work(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_edition_count_when_editions_on_work(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_edition_count_when_editions_in_data_provider(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_edition_key(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_publish_year(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_isbns(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_other_identifiers(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_identifiers(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_ia_boxid(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_with_one_lending_edition(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_with_two_lending_editions(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_with_one_inlibrary_edition(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_with_one_printdisabled_edition(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_with_multiple_editions(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_subjects(self):
+        ...
+    @pytest.mark.asyncio
+    async def test_author_info(self):
+        ...
+    LCC_TESTS = {
+        'Remove dupes': (['A', 'A'], ['A--0000.00000000'], 0),
+        'Ignores garbage': (['$9.99'], None, None),
+        'Handles none': ([], None, None),
+        'Handles empty string': ([''], None, None),
+        'Stores multiple': (
+            ['A123', 'B42'],
+            ['A--0123.00000000', 'B--0042.00000000'],
+            None,
+        ),
+        'Handles full LCC': (
+            ['PT2603.0.E46 Z589 1991'],
+            ['PT-2603.00000000.E46 Z589 1991'],
+            0,
+        ),
+        'Stores longest for sorting': (
+            ['A123.C14', 'B42'],
+            ['A--0123.00000000.C14', 'B--0042.00000000'],
+            0,
+        ),
+        'Ignores ISBNs/DDCs': (
+            ['9781234123411', 'ML410', '123.4'],
+            ['ML-0410.00000000'],
+            0,
+        ),
+    }
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+    async def test_lccs(self, doc_lccs, solr_lccs, sort_lcc_index):
+        ...
+    DDC_TESTS = {
+        'Remove dupes': (['123.5', '123.5'], ['123.5'], 0),
+        'Handles none': ([], None, None),
+        'Handles empty string': ([''], None, None),
+        'Stores multiple': (['05', '123.5'], ['005', '123.5'], 1),
+        'Handles full DDC': (['j132.452939 [B]'], ['132.452939 B', 'j132.452939 B'], 0),
+        'Handles alternate DDCs': (['132.52 153.6'], ['132.52', '153.6'], 0),
+        'Stores longest for sorting': (
+            ['123.4', '123.41422'],
+            ['123.4', '123.41422'],
+            1,
+        ),
+        'Ignores ISBNs/LCCs': (['9781234123411', 'ML410', '132.3'], ['132.3'], 0),
+        'Ignores superfluous 920s': (['123.5', '920'], ['123.5'], 0),
+        'Ignores superfluous 92s': (['123.5', '92'], ['123.5'], 0),
+        'Ignores superfluous 92s (2)': (['123.5', 'B', '92'], ['123.5'], 0),
+        'Skips 920s': (['920', '123.5'], ['123.5'], 0),
+        'Skips 92s': (['92', '123.5'], ['123.5'], 0),
+        'Skips 092s': (['092', '123.5'], ['123.5'], 0),
+    }
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+    async def test_ddcs(self, doc_ddcs, solr_ddcs, sort_ddc_index):
+        ...
+```
+
+### openlibrary/tests/solr/test_update_work.py — test_with_one_inlibrary_edition
+```
+async def test_with_one_inlibrary_edition(self):
+        w = make_work()
+        update_work.data_provider = FakeDataProvider(
+            [
+                w,
+                make_edition(
+                    w,
+                    key="/books/OL1M",
+                    ocaid='foo00bar',
+                    _ia_meta={"collection": ['printdisabled', 'inlibrary']},
+                ),
+            ]
+        )
+        d = await build_data(w)
+        assert d['has_fulltext'] is True
+        assert d['public_scan_b'] is False
+        assert d['printdisabled_s'] == 'OL1M'
+        assert d['lending_edition_s'] == 'OL1M'
+        assert d['ia'] == ['foo00bar']
+        assert sss(d['ia_collection_s']) == sss("printdisabled;inlibrary")
+        assert d['edition_count'] == 1
+        assert d['ebook_count_i'] == 1
+```
+
+### openlibrary/tests/solr/test_update_work.py — test_with_one_printdisabled_edition
+```
+async def test_with_one_printdisabled_edition(self):
+        w = make_work()
+        update_work.data_provider = FakeDataProvider(
+            [
+                w,
+                make_edition(
+                    w,
+                    key="/books/OL1M",
+                    ocaid='foo00bar',
+                    _ia_meta={"collection": ['printdisabled', 'americana']},
+                ),
+            ]
+        )
+        d = await build_data(w)
+        assert d['has_fulltext'] is True
+        assert d['public_scan_b'] is False
+        assert d['printdisabled_s'] == 'OL1M'
+        assert 'lending_edition_s' not in d
+        assert d['ia'] == ['foo00bar']
+        assert sss(d['ia_collection_s']) == sss("printdisabled;americana")
+        assert d['edition_count'] == 1
+        assert d['ebook_count_i'] == 1
+```
+
+### openlibrary/tests/solr/test_update_work.py — test_with_one_lending_edition
+```
+async def test_with_one_lending_edition(self):
+        w = make_work()
+        update_work.data_provider = FakeDataProvider(
+            [
+                w,
+                make_edition(
+                    w,
+                    key="/books/OL1M",
+                    ocaid='foo00bar',
+                    _ia_meta={"collection": ['inlibrary', 'americana']},
+                ),
+            ]
+        )
+        d = await build_data(w)
+        assert d['has_fulltext'] is True
+        assert d['public_scan_b'] is False
+        assert 'printdisabled_s' not in d
+        assert d['lending_edition_s'] == 'OL1M'
+        assert d['ia'] == ['foo00bar']
+        assert sss(d['ia_collection_s']) == sss("americana;inlibrary")
+        assert d['edition_count'] == 1
+        assert d['ebook_count_i'] == 1
+```
+
+### openlibrary/solr/update_work.py — process_editions
+```
+def process_editions(self, w, editions, ia_metadata, identifiers):
+        """
+        Add extra fields to the editions dicts (ex: pub_year, public_scan, ia_collection, etc.).
+        Also gets all the identifiers from the editions and puts them in identifiers.
+
+        :param dict w: Work dict
+        :param list[dict] editions: Editions of work
+        :param ia_metadata: boxid/collection of each associated IA id
+            (ex: `{foobar: {boxid: {"foo"}, collection: {"lendinglibrary"}}}`)
+        :param defaultdict[str, list] identifiers: Where to store the identifiers from each edition
+        :return: edition dicts with extra fields
+        :rtype: list[dict]
+        """
+        for e in editions:
+            pub_year = self.get_pub_year(e)
+            if pub_year:
+                e['pub_year'] = pub_year
+
+            ia = None
+            if 'ocaid' in e:
+                ia = e['ocaid']
+            elif 'ia_loaded_id' in e:
+                loaded = e['ia_loaded_id']
+                ia = loaded if isinstance(loaded, str) else loaded[0]
+
+            # If the _ia_meta field is already set in the edition, use it instead of querying archive.org.
+            # This is useful to when doing complete reindexing of solr.
+            if ia and '_ia_meta' in e:
+                ia_meta_fields = e['_ia_meta']
+            elif ia:
+                ia_meta_fields = ia_metadata.get(ia)
+            else:
+                ia_meta_fields = None
+
+            if ia_meta_fields:
+                collection = ia_meta_fields['collection']
+                if 'ia_box_id' in e and isinstance(e['ia_box_id'], str):
+                    e['ia_box_id'] = [e['ia_box_id']]
+                if ia_meta_fields.get('boxid'):
+                    box_id = list(ia_meta_fields['boxid'])[0]
+                    e.setdefault('ia_box_id', [])
+                    if box_id.lower() not in [x.lower() for x in e['ia_box_id']]:
+                        e['ia_box_id'].append(box_id)
+                e['ia_collection'] = collection
+                e['public_scan'] = ('lendinglibrary' not in collection) and (
+                    'printdisabled' not in collection
+                )
+                e['access_restricted_item'] = ia_meta_fields.get('access_restricted_item', False)
+
+            if 'identifiers' in e:
+                for k, id_list in e['identifiers'].items():
+                    k_orig = k
+                    k = (
+                        k.replace('.', '_')
+                        .replace(',', '_')
+                        .replace('(', '')
+                        .replace(')', '')
+                        .replace(':', '_')
+                        .replace('/', '')
+                        .replace('#', '')
+                        .lower()
+                    )
+                    m = re_solr_field.match(k)
+                    if not m:
+                        logger.error('bad identifier key %s %s', k_orig, k)
+                    assert m
+                    for v in id_list:
+                        v = v.strip()
+                        if v not in identifiers[k]:
+                            identifiers[k].append(v)
+        return sorted(editions, key=lambda e: int(e.get('pub_year') or -sys.maxsize))
+```
+
+### openlibrary/solr/update_work.py — build_data2
+```
+def build_data2(
+    w: dict, editions: list[dict], authors, ia: dict[str, Optional[IALiteMetadata]]
+) -> SolrDocument:
+    """
+    Construct the Solr document to insert into Solr for the given work
+
+    :param w: Work to get data for
+    :param editions: Editions of work
+    :param authors: Authors of work
+    :param ia: boxid/collection of each associated IA id
+        (ex: `{foobar: {boxid: {"foo"}, collection: {"lendinglibrary"}}}`)
+    :rtype: dict
+    """
+    resolve_redirects = False
+
+    assert w['type']['key'] == '/type/work'
+    # Some works are missing a title, but have titles on their editions
+    w['title'] = next(
+        itertools.chain(
+            (
+                book['title']
+                for book in itertools.chain([w], editions)
+                if book.get('title')
+            ),
+            ['__None__'],
+        )
+    )
+    if w['title'] == '__None__':
+        logger.warning('Work missing title %s' % w['key'])
+
+    p = SolrProcessor(resolve_redirects)
+
+    identifiers: dict[str, list] = defaultdict(list)
+    editions = p.process_editions(w, editions, ia, identifiers)
+
+    has_fulltext = any(e.get('ocaid', None) for e in editions)
+
+    subjects = p.get_subject_counts(w, editions, has_fulltext)
+
+    def add_field(doc, name, value):
+        doc[name] = value
+
+    def add_field_list(doc, name, field_list):
+        doc[name] = list(field_list)
+
+    doc = p.build_data(w, editions, subjects, has_fulltext)
+
+    work_cover_id = next(
+        itertools.chain(
+            (cover_id for cover_id in w.get('covers', []) if cover_id != -1), [None]
+        )
+    )
+
+    cover_edition = pick_cover_edition(editions, work_cover_id)
+    if cover_edition:
+        m = re_edition_key.match(cover_edition['key'])
+        if m:
+            cover_edition_key = m.group(1)
+            add_field(doc, 'cover_edition_key', cover_edition_key)
+
+    main_cover_id = work_cover_id or (
+        next(cover_id for cover_id in cover_edition['covers'] if cover_id != -1)
+        if cover_edition
+        else None
+    )
+    if main_cover_id:
+        assert isinstance(main_cover_id, int)
+        add_field(doc, 'cover_i', main_cover_id)
+
+    k = 'first_sentence'
+    fs = {
+        e[k]['value'] if isinstance(e[k], dict) else e[k]
+        for e in editions
+        if e.get(k, None)
+    }
+    add_field_list(doc, k, fs)
+
+    publishers: set[str] = set()
+    for e in editions:
+        publishers.update(
+            'Sine nomine' if is_sine_nomine(i) else i for i in e.get('publishers', [])
+        )
+    add_field_list(doc, 'publisher', publishers)
+    #    add_field_list(doc, 'publisher_facet', publishers)
+
+    languages: list[str] = []
+    ia_loaded_id = set()
+    ia_box_id = set()
+
+    for e in editions:
+        languages += get_edition_languages(e)
+        if e.get('ia_loaded_id'):
+            if isinstance(e['ia_loaded_id'], str):
+                ia_loaded_id.add(e['ia_loaded_id'])
+            else:
+                try:
+                    assert isinstance(e['ia_loaded_id'], list) and isinstance(
+                        e['ia_loaded_id'][0], str
+                    )
+                except AssertionError:
+                    logger.error(
+                        "AssertionError: ia=%s, ia_loaded_id=%s",
+                        e.get("ia"),
+                        e['ia_loaded_id'],
+                    )
+                    raise
+                ia_loaded_id.update(e['ia_loaded_id'])
+        if e.get('ia_box_id'):
+            if isinstance(e['ia_box_id'], str):
+                ia_box_id.add(e['ia_box_id'])
+            else:
+                try:
+                    assert isinstance(e['ia_box_id'], list) and isinstance(
+                        e['ia_box_id'][0], str
+                    )
+                except AssertionError:
+                    logger.error("AssertionError: %s", e['key'])
+                    raise
+                ia_box_id.update(e['ia_box_id'])
+    if languages:
+        add_field_list(doc, 'language', uniq(languages))
+
+    # if lending_edition or in_library_edition:
+    #    add_field(doc, "borrowed_b", is_borrowed(lending_edition or in_library_edition))
+
+    author_keys = [
+        m.group(1) for m in (re_author_key.match(a['key']) for a in authors) if m
+    ]
+    author_names = [a.get('name', '') for a in authors]
+    add_field_list(doc, 'author_key', author_keys)
+    add_field_list(doc, 'author_name', author_names)
+
+    alt_names = set()
+    for a in authors:
+        if 'alternate_names' in a:
+            alt_names.update(a['alternate_names'])
+
+    add_field_list(doc, 'author_alternative_name', alt_names)
+    add_field_list(
+        doc, 'author_facet', (' '.join(v) for v in zip(author_keys, author_names))
+    )
+    # if subjects:
+    #    add_field(doc, 'fiction', subjects['fiction'])
+
+    for k in 'person', 'place', 'subject', 'time':
+        if k not in subjects:
+            continue
+        subjects_k_keys = list(subjects[k])
+        add_field_list(doc, k, subjects_k_keys)
+        add_field_list(doc, k + '_facet', subjects_k_keys)
+        subject_keys = [str_to_key(s) for s in subjects_k_keys]
+        add_field_list(doc, k + '_key', subject_keys)
+
+    for k in sorted(identifiers):
+        add_field_list(doc, 'id_' + k, identifiers[k])
+
+    if ia_loaded_id:
+        add_field_list(doc, 'ia_loaded_id', ia_loaded_id)
+
+    if ia_box_id:
+        add_field_list(doc, 'ia_box_id', ia_box_id)
+
+    return doc
+```
+
+### openlibrary/solr/update_work.py — update_work
+```
+async def update_work(work: dict) -> list[SolrUpdateRequest]:
+    """
+    Get the Solr requests necessary to insert/update this work into Solr.
+
+    :param dict work: Work to insert/update
+    """
+    wkey = work['key']
+    requests: list[SolrUpdateRequest] = []
+
+    # q = {'type': '/type/redirect', 'location': wkey}
+    # redirect_keys = [r['key'][7:] for r in query_iter(q)]
+    # redirect_keys = [k[7:] for k in data_provider.find_redirects(wkey)]
+
+    # deletes += redirect_keys
+    # deletes += [wkey[7:]] # strip /works/ from /works/OL1234W
+
+    # Handle edition records as well
+    # When an edition does not contain a works list, create a fake work and index it.
+    if work['type']['key'] == '/type/edition':
+        fake_work = {
+            # Solr uses type-prefixed keys. It's required to be unique across
+            # all types of documents. The website takes care of redirecting
+            # /works/OL1M to /books/OL1M.
+            'key': wkey.replace("/books/", "/works/"),
+            'type': {'key': '/type/work'},
+            'title': work.get('title'),
+            'editions': [work],
+            'authors': [
+                {'type': '/type/author_role', 'author': {'key': a['key']}}
+                for a in work.get('authors', [])
+            ],
+        }
+        # Hack to add subjects when indexing /books/ia:xxx
+        if work.get("subjects"):
+            fake_work['subjects'] = work['subjects']
+        return await update_work(fake_work)
+    elif work['type']['key'] == '/type/work':
+        try:
+            solr_doc = await build_data(work)
+        except:
+            logger.error("failed to update work %s", work['key'], exc_info=True)
+        else:
+            if solr_doc is not None:
+                iaids = solr_doc.get('ia') or []
+                # Delete all ia:foobar keys
+                if iaids:
+                    requests.append(
+                        DeleteRequest([f"/works/ia:{iaid}" for iaid in iaids])
+                    )
+                requests.append(AddRequest(solr_doc))
+    elif work['type']['key'] in ['/type/delete', '/type/redirect']:
+        requests.append(DeleteRequest([wkey]))
+    else:
+        logger.error("unrecognized type while updating work %s", wkey)
+
+    return requests
+```
+
+### openlibrary/solr/update_work.py — <module>
+```
+import datetime
+import itertools
+import logging
+import os
+import re
+from json import JSONDecodeError
+from math import ceil
+from statistics import median
+from typing import Literal, List, Optional, cast, TypedDict, Set, Dict, Any, Union
+
+import httpx
+import requests
+import sys
+import time
+
+from httpx import HTTPError, TimeoutException
+from six.moves.urllib.parse import urlparse
+from collections import defaultdict
+from unicodedata import normalize
+
+import json
+import six
+from six.moves.http_client import HTTPConnection
+import web
+
+from openlibrary import config
+from openlibrary.catalog.utils.query import set_query_host, base_url as get_ol_base_url
+from openlibrary.core import helpers as h
+from openlibrary.solr.data_provider import (
+    get_data_provider,
+    DataProvider,
+    ExternalDataProvider,
+)
+from openlibrary.solr.solr_types import SolrDocument
+from openlibrary.utils import uniq
+from openlibrary.utils.ddc import normalize_ddc, choose_sorting_ddc
+from openlibrary.utils.isbn import opposite_isbn
+from openlibrary.utils.lcc import short_lcc_to_sortable_lcc, choose_sorting_lcc
+# … lines 39-1724 elided by DevLoops (extracted as separate symbols: logger [variable] @40, re_lang_key [variable] @42, re_author_key [variable] @43, re_bad_char [variable] @44, re_edition_key [variable] @45, re_solr_field [variable] @46, re_year [variable] @47, data_provider [variable] @49, +75 more) …
+if __name__ == '__main__':
+    from scripts.solr_builder.solr_builder.fn_to_cli import FnToCLI
+
+    FnToCLI(main).run()
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- Makefile `<module>`
+- scripts/solr_builder/solr_builder/solr_builder.py `main`
+- setup.py `<module>`
+- openlibrary/core/models.py `is_access_restricted`
+- openlibrary/core/models.py `ia_metadata`
+- scripts/solr_builder/solr_builder/solr_builder.py `<module>`
+- openlibrary/core/models.py `get_ebook_status`
+- openlibrary/core/models.py `get_ebook_info`
+- openlibrary/solr/update_work.py `update_keys`
+- openlibrary/core/models.py `in_borrowable_collection`
+- openlibrary/core/models.py `Edition`
+- openlibrary/tests/solr/test_update_work.py `<module>`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/openlibrary/solr/update_work.py b/openlibrary/solr/update_work.py
+index a5b8170..07e4132 100644
+--- a/openlibrary/solr/update_work.py
++++ b/openlibrary/solr/update_work.py
+@@ -36,6 +36,63 @@ from openlibrary.utils import uniq
+ from openlibrary.utils.ddc import normalize_ddc, choose_sorting_ddc
+ from openlibrary.utils.isbn import opposite_isbn
+ from openlibrary.utils.lcc import short_lcc_to_sortable_lcc, choose_sorting_lcc
++from enum import IntEnum
++
++
++class AvailabilityEnum(IntEnum):
++    """
++    Availability levels of an Internet Archive item, ordered from the most
++    available (lowest value) to the least available (highest value).
++    """
++
++    PUBLIC = 1
++    BORROWABLE = 2
++    PRINTDISABLED = 3
++    UNCLASSIFIED = 4
++
++
++def get_ia_availability_enum(
++    collections: list[str],
++    access_restricted_item: bool,
++) -> AvailabilityEnum:
++    """
++    Get the availability level of an edition based on its IA collections
++    and whether the IA item is access restricted.
++    """
++    collections = collections or []
++    if 'inlibrary' in collections:
++        return AvailabilityEnum.BORROWABLE
++    elif 'printdisabled' in collections:
++        return AvailabilityEnum.PRINTDISABLED
++    elif access_restricted_item or not collections:
++        return AvailabilityEnum.UNCLASSIFIED
++    else:
++        return AvailabilityEnum.PUBLIC
++
++
++def _is_access_restricted(value) -> bool:
++    if value is True:
++        return True
++    if isinstance(value, str):
++        return value.strip().lower() == 'true'
++    return False
++
++
++def get_ia_sorting_key(ed: dict) -> tuple[AvailabilityEnum, str]:
++    """
++    Get a sorting key for an edition with an ocaid; lower sorts first, i.e.
++    more available editions come first, and within one availability level,
++    google scans (lower quality) come after non-google scans.
++    """
++    ocaid = (ed.get('ocaid') or '').strip()
++    return (
++        get_ia_availability_enum(
++            ed.get('ia_collection', []) or [],
++            _is_access_restricted(ed.get('access_restricted_item', False)),
++        ),
++        # De-prioritize google scans because they are lower quality
++        '1: goog' if ocaid.endswith('goog') else '0: non-goog',
++    )
+ 
+ logger = logging.getLogger("openlibrary.solr")
+ 
+@@ -743,72 +800,57 @@ class SolrProcessor:
+         def add_list(name, values):
+             doc[name] = list(values)
+ 
+-        borrowable_editions = set()
+-        printdisabled_editions = set()
+-        open_editions = set()
+-        unclassified_editions = set()
+-
+-        printdisabled = set()
+-        all_collection = set()
+-        public_scan = False
+-        lending_edition = None
+-        in_library_edition = None
+-        lending_ia_identifier = None
+-
++        # Only consider editions which have an Internet Archive identifier
++        ia_eds = []
+         for e in editions:
+-            if 'ocaid' not in e:
++            if 'ocaid' not in e or e['ocaid'] is None:
+                 continue
+-
+             assert isinstance(e['ocaid'], str)
+-            ocaid = e['ocaid'].strip()
+-            collections = e.get('ia_collection', [])
+-            all_collection.update(collections)
+-
+-            if 'inlibrary' in collections:
+-                borrowable_editions.add(ocaid)
+-            elif 'printdisabled' in collections:
+-                printdisabled_editions.add(ocaid)
+-            elif e.get('access_restricted_item', False) == "true" or not collections:
+-                unclassified_editions.add(ocaid)
+-            else:
+-                public_scan = True
+-                open_editions.add(ocaid)
+-
+-            # Legacy
+-            if 'printdisabled' in collections:
+-                printdisabled.add(re_edition_key.match(e['key']).group(1))
+-            # partners may still rely on these legacy fields, leave logic unchanged
+-            if not lending_edition and 'lendinglibrary' in e.get('ia_collection', []):
+-                lending_edition = re_edition_key.match(e['key']).group(1)
+-                lending_ia_identifier = e['ocaid']
+-            if not in_library_edition and 'inlibrary' in e.get('ia_collection', []):
+-                in_library_edition = re_edition_key.match(e['key']).group(1)
+-                lending_ia_identifier = e['ocaid']
+-
+-        ia_list = (
+-            # deprioritize_low_quality_goog
+-            sorted(list(open_editions), key=lambda ocaid: ocaid.endswith("goog")) +
+-            list(borrowable_editions) +
+-            list(printdisabled_editions) +
+-            list(unclassified_editions)
+-        )
+-        add_list('ia', ia_list)
+-        add("ebook_count_i", len(ia_list))
++            if not e['ocaid'].strip():
++                continue
++            ia_eds.append(e)
++
++        # Sort by availability (best first); stable sort keeps original order
++        # within the same level.
++        ia_eds = sorted(ia_eds, key=get_ia_sorting_key)
+ 
+-        has_fulltext = any(e.get('ocaid', None) for e in editions)
++        add_list('ia', [e['ocaid'].strip() for e in ia_eds])
++        add("ebook_count_i", len(ia_eds))
+ 
+-        if has_fulltext:
+-            add('public_scan_b', public_scan)
++        if not ia_eds:
++            return
++
++        best_ed = ia_eds[0]
++        best_availability = get_ia_sorting_key(best_ed)[0]
++
++        add('has_fulltext', True)
++        add('public_scan_b', best_availability == AvailabilityEnum.PUBLIC)
++
++        all_collection = uniq(
++            [c for e in ia_eds for c in (e.get('ia_collection', []) or [])]
++        )
+         if all_collection:
+             add('ia_collection_s', ';'.join(all_collection))
+-        if lending_edition:
+-            add('lending_edition_s', lending_edition)
+-            add('lending_identifier_s', lending_ia_identifier)
+-        elif in_library_edition:
+-            add('lending_edition_s', in_library_edition)
+-            add('lending_identifier_s', lending_ia_identifier)
++
++        # Despite its historical name, lending_edition_s holds the best
++        # available edition, be it public or borrowable.
++        if best_availability <= AvailabilityEnum.BORROWABLE:
++            add('lending_edition_s', re_edition_key.match(best_ed['key']).group(1))
++            add('lending_identifier_s', best_ed['ocaid'].strip())
++
++        printdisabled = uniq(
++            [
++                re_edition_key.match(e['key']).group(1)
++                for e in ia_eds
++                if 'printdisabled' in (e.get('ia_collection', []) or [])
++            ]
++        )
+         if printdisabled:
+-            add('printdisabled_s', ';'.join(list(printdisabled)))
++            add('printdisabled_s', ';'.join(printdisabled))
++
++    # Expose availability helpers on the processor as well
++    get_ia_availability_enum = staticmethod(get_ia_availability_enum)
++    get_ia_sorting_key = staticmethod(get_ia_sorting_key)
+ 
+ 
+ async def build_data(w: dict) -> SolrDocument:
+
+
+## What a check of these changes found
+
+Tests that were already in the repository and touch the files you changed were run on the original code and on the code as it is now. These tests passed on the original code and do not pass now:
+- openlibrary/tests/solr/test_update_work.py::Test_build_data::test_with_multiple_editions
+
+What the test run printed about them:
+
+_________________ Test_build_data.test_with_multiple_editions __________________
+openlibrary/tests/solr/test_update_work.py:381: in test_with_multiple_editions
+    assert d['lending_edition_s'] == 'OL3M'
+E   AssertionError: assert 'OL2M' == 'OL3M'
+E     - OL3M
+E     ?   ^
+E     + OL2M
+E     ?   ^
+
+For each of them: if the test checks behaviour that the task asks you to change or remove, it is expected to fail. Say so in one sentence and change nothing for it. Otherwise your edits broke something that must keep working: write the edit blocks that fix your code.
+
+The test you wrote for this task (openlibrary/tests/solr/test_update_work_availability.py) was run on the code as it is now: all 15 of its checks pass.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

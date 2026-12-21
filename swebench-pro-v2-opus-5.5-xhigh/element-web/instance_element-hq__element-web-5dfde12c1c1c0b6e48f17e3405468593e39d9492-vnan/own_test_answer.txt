@@ -1,0 +1,371 @@
+FILE: test/voice-broadcast/models/VoiceBroadcastReliability-test.ts
+<<<<<<< SEARCH
+=======
+/*
+Copyright 2023 The Matrix.org Foundation C.I.C.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+import React from "react";
+import { mocked } from "jest-mock";
+import { MatrixClient, MatrixEvent, MsgType, Room } from "matrix-js-sdk/src/matrix";
+import { SyncState } from "matrix-js-sdk/src/sync";
+
+import Modal from "../../../src/Modal";
+import InfoDialog from "../../../src/components/views/dialogs/InfoDialog";
+import { uploadFile } from "../../../src/ContentMessages";
+import { IEncryptedFile } from "../../../src/customisations/models/IMediaEventContent";
+import { createVoiceMessageContent } from "../../../src/utils/createVoiceMessageContent";
+import { getClientInformationEventType, pruneClientInformation } from "../../../src/utils/device/clientInformation";
+import {
+    createVoiceBroadcastRecorder,
+    getChunkLength,
+    startNewVoiceBroadcastRecording,
+    VoiceBroadcastInfoEventType,
+    VoiceBroadcastInfoState,
+    VoiceBroadcastPlaybacksStore,
+    VoiceBroadcastPreRecording,
+    VoiceBroadcastPreRecordingStore,
+    VoiceBroadcastRecorder,
+    VoiceBroadcastRecorderEvent,
+    VoiceBroadcastRecording,
+    VoiceBroadcastRecordingsStore,
+} from "../../../src/voice-broadcast";
+import { setUpVoiceBroadcastPreRecording } from "../../../src/voice-broadcast/utils/setUpVoiceBroadcastPreRecording";
+import { VoiceRecording } from "../../../src/audio/VoiceRecording";
+import { flushPromises, mkEvent, mkRoomMemberJoinEvent, mkStubRoom, stubClient } from "../../test-utils";
+
+jest.mock("../../../src/voice-broadcast/audio/VoiceBroadcastRecorder", () => ({
+    ...(jest.requireActual("../../../src/voice-broadcast/audio/VoiceBroadcastRecorder") as object),
+    createVoiceBroadcastRecorder: jest.fn(),
+}));
+
+// mock VoiceRecording because it contains all the audio APIs
+jest.mock("../../../src/audio/VoiceRecording", () => ({
+    VoiceRecording: jest.fn().mockReturnValue({
+        disableMaxLength: jest.fn(),
+        liveData: {
+            onUpdate: jest.fn(),
+        },
+        off: jest.fn(),
+        on: jest.fn(),
+        start: jest.fn(),
+        stop: jest.fn(),
+        destroy: jest.fn(),
+        contentType: "audio/ogg",
+    }),
+}));
+
+jest.mock("../../../src/ContentMessages", () => ({
+    uploadFile: jest.fn(),
+}));
+
+jest.mock("../../../src/utils/createVoiceMessageContent", () => ({
+    createVoiceMessageContent: jest.fn(),
+}));
+
+jest.mock("../../../src/Modal");
+
+const CONNECTION_ERROR_DESCRIPTION =
+    "Unfortunately we're unable to start a recording right now. Please try again later.";
+
+describe("pruneClientInformation", () => {
+    let client: MatrixClient;
+
+    const mkAccountDataEvent = (type: string, content: Record<string, unknown> = {}): MatrixEvent =>
+        mkEvent({
+            // @ts-ignore account data events have no user
+            user: undefined,
+            // @ts-ignore account data events have no room
+            room: undefined,
+            type,
+            event: true,
+            content,
+        });
+
+    beforeEach(() => {
+        client = stubClient();
+        client.deleteAccountData = jest.fn().mockResolvedValue({});
+
+        const events = [
+            mkAccountDataEvent(getClientInformationEventType("CURRENTDEVICE"), { name: "Element" }),
+            mkAccountDataEvent(getClientInformationEventType("OTHERDEVICE"), { name: "Element" }),
+            mkAccountDataEvent(getClientInformationEventType("STALE1"), { name: "Element" }),
+            mkAccountDataEvent(getClientInformationEventType("STALE2"), { name: "Element" }),
+            mkAccountDataEvent("im.vector.setting.breadcrumbs", { recent_rooms: [] }),
+            mkAccountDataEvent("m.push_rules"),
+        ];
+
+        (client.store as unknown as { accountData: Record<string, MatrixEvent> }).accountData = Object.fromEntries(
+            events.map((event) => [event.getType(), event]),
+        );
+    });
+
+    it("should form the client information type by appending the device id to a fixed prefix", () => {
+        const typeA = getClientInformationEventType("DEVICEA");
+        const typeB = getClientInformationEventType("OTHER_DEVICE_B");
+        expect(typeA.endsWith("DEVICEA")).toBe(true);
+        expect(typeB.endsWith("OTHER_DEVICE_B")).toBe(true);
+        const prefixA = typeA.slice(0, typeA.length - "DEVICEA".length);
+        const prefixB = typeB.slice(0, typeB.length - "OTHER_DEVICE_B".length);
+        expect(prefixA).toBe(prefixB);
+        expect(prefixA.length).toBeGreaterThan(0);
+    });
+
+    it("should delete client information of devices not in the list and keep the others", () => {
+        pruneClientInformation(["CURRENTDEVICE", "OTHERDEVICE"], client);
+
+        expect(client.deleteAccountData).toHaveBeenCalledTimes(2);
+        expect(client.deleteAccountData).toHaveBeenCalledWith(getClientInformationEventType("STALE1"));
+        expect(client.deleteAccountData).toHaveBeenCalledWith(getClientInformationEventType("STALE2"));
+        expect(client.deleteAccountData).not.toHaveBeenCalledWith(getClientInformationEventType("CURRENTDEVICE"));
+        expect(client.deleteAccountData).not.toHaveBeenCalledWith(getClientInformationEventType("OTHERDEVICE"));
+        expect(client.deleteAccountData).not.toHaveBeenCalledWith("im.vector.setting.breadcrumbs");
+        expect(client.deleteAccountData).not.toHaveBeenCalledWith("m.push_rules");
+    });
+
+    it("should not delete anything when all devices are still present", () => {
+        pruneClientInformation(["CURRENTDEVICE", "OTHERDEVICE", "STALE1", "STALE2"], client);
+
+        expect(client.deleteAccountData).not.toHaveBeenCalled();
+    });
+});
+
+describe("starting a voice broadcast", () => {
+    const roomId = "!room:example.com";
+    let client: MatrixClient;
+    let room: Room;
+    let recordingsStore: VoiceBroadcastRecordingsStore;
+    let playbacksStore: VoiceBroadcastPlaybacksStore;
+    let preRecordingStore: VoiceBroadcastPreRecordingStore;
+
+    const itShouldShowTheConnectionErrorDialog = () => {
+        it("should show the connection error info dialog", () => {
+            expect(Modal.createDialog).toHaveBeenCalledTimes(1);
+            const [component, props] = mocked(Modal.createDialog).mock.calls[0] as unknown as [
+                unknown,
+                Record<string, unknown>,
+            ];
+            expect(component).toBe(InfoDialog);
+            expect(Object.keys(props).sort()).toEqual(["description", "hasCloseButton", "title"]);
+            expect(props.title).toBe("Connection error");
+            expect(props.hasCloseButton).toBe(true);
+
+            const description = props.description as React.ReactElement<{ children?: unknown }>;
+            expect(React.isValidElement(description)).toBe(true);
+            expect(description.type).toBe("p");
+            expect(description.props.children).toBe(CONNECTION_ERROR_DESCRIPTION);
+        });
+    };
+
+    beforeEach(() => {
+        client = stubClient();
+        room = new Room(roomId, client, client.getSafeUserId());
+        jest.spyOn(room.currentState, "maySendStateEvent").mockReturnValue(true);
+        room.currentState.setStateEvents([mkRoomMemberJoinEvent(client.getSafeUserId(), roomId)]);
+        mocked(client.getRoom).mockImplementation((getRoomId: string) => (getRoomId === roomId ? room : null));
+
+        recordingsStore = new VoiceBroadcastRecordingsStore();
+        playbacksStore = new VoiceBroadcastPlaybacksStore(recordingsStore);
+        preRecordingStore = new VoiceBroadcastPreRecordingStore();
+
+        mocked(Modal.createDialog).mockClear();
+    });
+
+    describe("when the client is in a connection error state", () => {
+        beforeEach(() => {
+            mocked(client.getSyncState).mockReturnValue(SyncState.Error);
+        });
+
+        describe("and starting a new voice broadcast recording", () => {
+            let result: VoiceBroadcastRecording | null;
+
+            beforeEach(async () => {
+                result = await startNewVoiceBroadcastRecording(room, client, playbacksStore, recordingsStore);
+            });
+
+            it("should not start a recording", () => {
+                expect(result).toBeNull();
+                expect(recordingsStore.getCurrent()).toBeNull();
+                expect(client.sendStateEvent).not.toHaveBeenCalled();
+            });
+
+            itShouldShowTheConnectionErrorDialog();
+        });
+
+        describe("and setting up a voice broadcast pre-recording", () => {
+            let result: VoiceBroadcastPreRecording | null;
+
+            beforeEach(async () => {
+                result = await setUpVoiceBroadcastPreRecording(
+                    room,
+                    client,
+                    playbacksStore,
+                    recordingsStore,
+                    preRecordingStore,
+                );
+            });
+
+            it("should not set up a pre-recording", () => {
+                expect(result).toBeNull();
+                expect(preRecordingStore.getCurrent()).toBeNull();
+            });
+
+            itShouldShowTheConnectionErrorDialog();
+        });
+    });
+
+    describe("when the client is syncing", () => {
+        it("should set up a pre-recording without showing a dialog", async () => {
+            const result = await setUpVoiceBroadcastPreRecording(
+                room,
+                client,
+                playbacksStore,
+                recordingsStore,
+                preRecordingStore,
+            );
+
+            expect(result).toBeInstanceOf(VoiceBroadcastPreRecording);
+            expect(Modal.createDialog).not.toHaveBeenCalled();
+        });
+    });
+});
+
+describe("VoiceBroadcastRecording chunk sequence", () => {
+    const roomId = "!room:example.com";
+    const uploadedUrl = "mxc://example.com/vb";
+    const uploadedFile = { file: true } as unknown as IEncryptedFile;
+    let client: MatrixClient;
+    let room: Room;
+    let infoEvent: MatrixEvent;
+    let recording: VoiceBroadcastRecording;
+    let voiceBroadcastRecorder: VoiceBroadcastRecorder;
+
+    const emitChunk = async (data: number[], length: number): Promise<void> => {
+        voiceBroadcastRecorder.emit(VoiceBroadcastRecorderEvent.ChunkRecorded, {
+            buffer: new Uint8Array(data),
+            length,
+        });
+        await flushPromises();
+    };
+
+    const getSentChunkSequences = (): unknown[] =>
+        mocked(client.sendMessage).mock.calls.map((call) => {
+            const content = (call as unknown[])[1] as Record<string, any>;
+            return content?.["io.element.voice_broadcast_chunk"]?.sequence;
+        });
+
+    const expectInfoEvent = (state: VoiceBroadcastInfoState, lastChunkSequence: number): void => {
+        expect(client.sendStateEvent).toHaveBeenCalledWith(
+            roomId,
+            VoiceBroadcastInfoEventType,
+            expect.objectContaining({
+                state,
+                last_chunk_sequence: lastChunkSequence,
+            }),
+            client.getUserId(),
+        );
+    };
+
+    beforeEach(() => {
+        client = stubClient();
+        room = mkStubRoom(roomId, "Test Room", client);
+        mocked(client.getRoom).mockImplementation((getRoomId: string) => (getRoomId === roomId ? room : null));
+
+        voiceBroadcastRecorder = new VoiceBroadcastRecorder(new VoiceRecording(), getChunkLength());
+        mocked(createVoiceBroadcastRecorder).mockReturnValue(voiceBroadcastRecorder);
+
+        mocked(uploadFile).mockResolvedValue({
+            url: uploadedUrl,
+            file: uploadedFile,
+        });
+
+        mocked(createVoiceMessageContent).mockImplementation(
+            (mxc: string, mimetype: string, duration: number, size: number, file?: IEncryptedFile) =>
+                ({
+                    body: "Voice message",
+                    msgtype: MsgType.Audio,
+                    url: mxc,
+                    file,
+                    info: {
+                        duration,
+                        mimetype,
+                        size,
+                    },
+                } as unknown as ReturnType<typeof createVoiceMessageContent>),
+        );
+
+        infoEvent = mkEvent({
+            event: true,
+            type: VoiceBroadcastInfoEventType,
+            user: client.getUserId()!,
+            room: roomId,
+            content: {
+                device_id: client.getDeviceId(),
+                state: VoiceBroadcastInfoState.Started,
+            },
+        });
+        recording = new VoiceBroadcastRecording(infoEvent, client);
+    });
+
+    it("should report 0 as last chunk sequence when stopped before any chunk has been sent", async () => {
+        await recording.stop();
+
+        expect(client.sendMessage).not.toHaveBeenCalled();
+        expectInfoEvent(VoiceBroadcastInfoState.Stopped, 0);
+    });
+
+    it("should report 0 as last chunk sequence when paused and resumed before any chunk has been sent", async () => {
+        await recording.pause();
+        expectInfoEvent(VoiceBroadcastInfoState.Paused, 0);
+
+        await recording.resume();
+        expectInfoEvent(VoiceBroadcastInfoState.Resumed, 0);
+
+        expect(client.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it("should number chunks consecutively starting at 1 and report the last one when stopped", async () => {
+        await recording.start();
+        await emitChunk([1, 2, 3], 23);
+        await emitChunk([4, 5], 30);
+
+        jest.spyOn(voiceBroadcastRecorder, "stop").mockResolvedValue({
+            buffer: new Uint8Array([6, 7]),
+            length: 5,
+        });
+        await recording.stop();
+
+        expect(getSentChunkSequences()).toEqual([1, 2, 3]);
+        expectInfoEvent(VoiceBroadcastInfoState.Stopped, 3);
+    });
+
+    it("should report the most recently sent chunk when paused, resumed and stopped", async () => {
+        await recording.start();
+        await emitChunk([1, 2, 3], 23);
+
+        await recording.pause();
+        expectInfoEvent(VoiceBroadcastInfoState.Paused, 1);
+
+        await recording.resume();
+        expectInfoEvent(VoiceBroadcastInfoState.Resumed, 1);
+
+        await emitChunk([4, 5, 6], 12);
+        await recording.stop();
+
+        expect(getSentChunkSequences()).toEqual([1, 2]);
+        expectInfoEvent(VoiceBroadcastInfoState.Stopped, 2);
+    });
+});
+>>>>>>> REPLACE

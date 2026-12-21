@@ -1,0 +1,559 @@
+Version handling for QtWebEngine now goes through a single `WebEngineVersions` value object. There is also a new ELF parser in `qutebrowser/misc/elf.py`. Nothing here has been run or tested.
+
+**`qtwebengine_versions(avoid_init=False)`** checks these sources in order:
+1. If `version.webenginesettings` is `None`, it returns `WebEngineVersions.unknown('not installed')`.
+2. Otherwise it uses the parsed user agent, initialising it first unless `avoid_init` is set.
+3. Failing that, on Linux it reads the QtWebEngine library file.
+4. Then it falls back to the PyQtWebEngine version.
+5. Last, it uses the Qt version.
+
+**`str()` output**
+- With no QtWebEngine version: `QtWebEngine unknown (<source>)`.
+- With a version: `QtWebEngine 5.15.2, Chromium 83.0.4103.122`.
+- If the source is not the user agent, it adds ` (from <source>)`.
+
+`_backend` now returns this string for the QtWebEngine backend. The old `_chromium_version()` is removed and its docstring moved to the new function. The existing `TestChromiumVersion` tests call `_chromium_version()` and will fail until they are updated.
+
+**ELF parser**
+- `_parse_from_file(fobj)` rejects anything other than little-endian ELF version 1, i.e. big-endian files raise `ParseError`.
+- Every section read is bounds-checked against the file size before reading. This avoids huge reads or long loops on corrupted input.
+- As a final safety net, any remaining low-level error is converted to `elf.ParseError`.
+- `parse_webenginecore()` finds `libQt5WebEngineCore.so*` in Qt's library directory. It returns `None` (logged at debug level) if the file is missing or can't be parsed.
+
+**Choices to check**
+- **QtWebEngine version from the user agent:** the parsed user-agent object may not carry a QtWebEngine version field (I couldn't see `websettings.py`). When it's missing, the runtime Qt version is used instead, which is usually but not always the same.
+- **Version type:** versions are stored as `QVersionNumber`, so any test that builds a `WebEngineVersions` by hand needs to pass that type.
+- **Coverage list:** I didn't add the new module to `PERFECT_FILES` in `scripts/dev/check_coverage.py`.
+
+FILE: qutebrowser/misc/elf.py
+<<<<<<< SEARCH
+=======
+# vim: ft=python fileencoding=utf-8 sts=4 sw=4 et:
+
+# Copyright 2021 Florian Bruhin (The Compiler) <mail@qutebrowser.org>
+#
+# This file is part of qutebrowser.
+#
+# qutebrowser is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# qutebrowser is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with qutebrowser.  If not, see <https://www.gnu.org/licenses/>.
+
+"""Simplistic ELF parser to get the QtWebEngine/Chromium versions.
+
+QtWebEngine doesn't offer an API to find out its own version (or the version
+of the underlying Chromium) without initializing a lot of things. However,
+the user agent string (which contains both versions) is compiled into the
+QtWebEngineCore library as a constant string, which lives in the .rodata
+section of the ELF file.
+
+This module implements a tiny subset of ELF parsing, just enough to find the
+.rodata section and to look for the version information in it.
+
+Everything which can go wrong while parsing is reported via ParseError, as the
+file on disk might be malformed, truncated, or not an ELF file at all.
+
+See https://en.wikipedia.org/wiki/Executable_and_Linkable_Format for a
+description of the format.
+"""
+
+import io
+import re
+import enum
+import struct
+import pathlib
+import dataclasses
+from typing import IO, Any, ClassVar, Dict, Optional, Tuple
+
+from PyQt5.QtCore import QLibraryInfo
+
+from qutebrowser.utils import log
+
+
+class ParseError(Exception):
+
+    """Raised when the ELF file can't be parsed."""
+
+
+class Bitness(enum.Enum):
+
+    """Whether the ELF file is 32- or 64-bit."""
+
+    x32 = 1
+    x64 = 2
+
+
+class Endianness(enum.Enum):
+
+    """Whether the ELF file is little- or big-endian."""
+
+    little = 1
+    big = 2
+
+
+def _safe_seek(fobj: IO[bytes], pos: int) -> None:
+    """Seek to the given absolute position, raising ParseError on errors."""
+    if pos < 0:
+        raise ParseError(f"Invalid negative offset {pos}")
+    try:
+        fobj.seek(pos)
+    except (OSError, ValueError, OverflowError) as e:
+        raise ParseError(e)
+
+
+def _safe_read(fobj: IO[bytes], size: int) -> bytes:
+    """Read exactly the given amount of bytes, raising ParseError on errors."""
+    if size < 0:
+        raise ParseError(f"Invalid negative size {size}")
+    try:
+        data = fobj.read(size)
+    except (OSError, ValueError, OverflowError, MemoryError) as e:
+        raise ParseError(e)
+
+    if data is None or len(data) != size:
+        raise ParseError(f"Unexpected end of file while reading {size} bytes")
+    return data
+
+
+def _file_size(fobj: IO[bytes]) -> int:
+    """Get the size of the given file object."""
+    try:
+        return fobj.seek(0, io.SEEK_END)
+    except (OSError, ValueError, OverflowError) as e:
+        raise ParseError(e)
+
+
+def _unpack(fmt: str, fobj: IO[bytes]) -> Tuple[Any, ...]:
+    """Unpack the given struct format from the current file position."""
+    size = struct.calcsize(fmt)
+    data = _safe_read(fobj, size)
+    try:
+        return struct.unpack(fmt, data)
+    except struct.error as e:
+        raise ParseError(e)
+
+
+@dataclasses.dataclass
+class Ident:
+
+    """File identification for ELF (the first 16 bytes of the file)."""
+
+    magic: bytes
+    klass: Bitness
+    data: Endianness
+    version: int
+    osabi: int
+    abiversion: int
+
+    _FORMAT: ClassVar[str] = '<4sBBBBB7x'
+
+    @classmethod
+    def parse(cls, fobj: IO[bytes]) -> 'Ident':
+        """Parse an ELF ident header from a file."""
+        magic, klass, data, version, osabi, abiversion = _unpack(
+            cls._FORMAT, fobj)
+
+        try:
+            bitness = Bitness(klass)
+        except ValueError:
+            raise ParseError(f"Invalid bitness {klass}")
+
+        try:
+            endianness = Endianness(data)
+        except ValueError:
+            raise ParseError(f"Invalid endianness {data}")
+
+        return cls(
+            magic=magic,
+            klass=bitness,
+            data=endianness,
+            version=version,
+            osabi=osabi,
+            abiversion=abiversion,
+        )
+
+
+@dataclasses.dataclass
+class Header:
+
+    """ELF header without file identification."""
+
+    typ: int
+    machine: int
+    version: int
+    entry: int
+    phoff: int
+    shoff: int
+    flags: int
+    ehsize: int
+    phentsize: int
+    phnum: int
+    shentsize: int
+    shnum: int
+    shstrndx: int
+
+    _FORMATS: ClassVar[Dict[Bitness, str]] = {
+        Bitness.x64: '<HHIQQQIHHHHHH',
+        Bitness.x32: '<HHIIIIIHHHHHH',
+    }
+
+    @classmethod
+    def parse(cls, fobj: IO[bytes], bitness: Bitness) -> 'Header':
+        """Parse an ELF header from a file."""
+        try:
+            fmt = cls._FORMATS[bitness]
+        except KeyError:
+            raise ParseError(f"Invalid bitness {bitness}")
+        return cls(*_unpack(fmt, fobj))
+
+
+@dataclasses.dataclass
+class SectionHeader:
+
+    """ELF section header."""
+
+    name: int
+    typ: int
+    flags: int
+    addr: int
+    offset: int
+    size: int
+    link: int
+    info: int
+    addralign: int
+    entsize: int
+
+    _FORMATS: ClassVar[Dict[Bitness, str]] = {
+        Bitness.x64: '<IIQQQQIIQQ',
+        Bitness.x32: '<IIIIIIIIII',
+    }
+
+    @classmethod
+    def parse(cls, fobj: IO[bytes], bitness: Bitness) -> 'SectionHeader':
+        """Parse an ELF section header from a file."""
+        try:
+            fmt = cls._FORMATS[bitness]
+        except KeyError:
+            raise ParseError(f"Invalid bitness {bitness}")
+        return cls(*_unpack(fmt, fobj))
+
+
+@dataclasses.dataclass
+class Versions:
+
+    """The versions found in the ELF file."""
+
+    webengine: str
+    chromium: str
+
+
+def _read_section_data(fobj: IO[bytes], section: SectionHeader,
+                       file_size: int) -> bytes:
+    """Read the contents of the given section."""
+    if section.offset + section.size > file_size:
+        raise ParseError(
+            f"Section at {section.offset} with size {section.size} exceeds "
+            f"file size {file_size}")
+    _safe_seek(fobj, section.offset)
+    return _safe_read(fobj, section.size)
+
+
+def _section_name(string_table: bytes, offset: int) -> bytes:
+    """Get the null-terminated section name at the given offset."""
+    if offset < 0 or offset >= len(string_table):
+        raise ParseError(f"Section name offset {offset} out of range")
+    end = string_table.find(b'\x00', offset)
+    if end == -1:
+        raise ParseError("Unterminated section name")
+    return string_table[offset:end]
+
+
+def _find_versions(data: bytes) -> Versions:
+    """Find the version numbers in the given .rodata contents."""
+    match = re.search(rb'QtWebEngine/([0-9.]+) Chrome/([0-9.]+)', data)
+    if match is None:
+        raise ParseError("No version information found in .rodata")
+
+    try:
+        return Versions(
+            webengine=match.group(1).decode('ascii'),
+            chromium=match.group(2).decode('ascii'),
+        )
+    except UnicodeDecodeError as e:
+        raise ParseError(e)
+
+
+def _parse_unchecked(fobj: IO[bytes]) -> Versions:
+    """Parse the given file; helper for _parse_from_file."""
+    file_size = _file_size(fobj)
+    _safe_seek(fobj, 0)
+
+    ident = Ident.parse(fobj)
+    if ident.magic != b'\x7fELF':
+        raise ParseError(f"Invalid magic {ident.magic!r}")
+    if ident.data != Endianness.little:
+        raise ParseError("Big endian is unsupported")
+    if ident.version != 1:
+        raise ParseError(f"Only version 1 is supported, not {ident.version}")
+
+    bitness = ident.klass
+    header = Header.parse(fobj, bitness=bitness)
+
+    entry_size = struct.calcsize(SectionHeader._FORMATS[bitness])
+    if header.shentsize < entry_size:
+        raise ParseError(
+            f"Invalid section header entry size {header.shentsize}")
+    if header.shnum == 0:
+        raise ParseError("No section headers found")
+    if header.shstrndx >= header.shnum:
+        raise ParseError(
+            f"String table index {header.shstrndx} out of range")
+    if header.shoff + header.shnum * header.shentsize > file_size:
+        raise ParseError("Section headers exceed file size")
+
+    def read_section_header(index: int) -> SectionHeader:
+        _safe_seek(fobj, header.shoff + index * header.shentsize)
+        return SectionHeader.parse(fobj, bitness=bitness)
+
+    string_table_header = read_section_header(header.shstrndx)
+    string_table = _read_section_data(fobj, string_table_header, file_size)
+
+    for index in range(header.shnum):
+        section = read_section_header(index)
+        if _section_name(string_table, section.name) == b'.rodata':
+            data = _read_section_data(fobj, section, file_size)
+            return _find_versions(data)
+
+    raise ParseError("No .rodata section found")
+
+
+def _parse_from_file(fobj: IO[bytes]) -> Versions:
+    """Parse the given binary file object.
+
+    Any failure while parsing gets converted into a ParseError.
+    """
+    try:
+        return _parse_unchecked(fobj)
+    except (struct.error, OSError, ValueError, OverflowError, IndexError,
+            KeyError, MemoryError) as e:
+        raise ParseError(f"{e.__class__.__name__}: {e}") from e
+
+
+def parse_webenginecore() -> Optional[Versions]:
+    """Parse the QtWebEngineCore library file.
+
+    Returns None if the file couldn't be found or parsed.
+    """
+    library_path = pathlib.Path(
+        QLibraryInfo.location(QLibraryInfo.LibrariesPath))
+
+    preferred = library_path / 'libQt5WebEngineCore.so.5'
+    if preferred.exists():
+        lib_file = preferred
+    else:
+        candidates = sorted(library_path.glob('libQt5WebEngineCore.so*'))
+        if not candidates:
+            log.misc.debug(f"No QtWebEngine .so found in {library_path}")
+            return None
+        lib_file = candidates[0]
+
+    log.misc.debug(f"QtWebEngine .so found at {lib_file}")
+
+    try:
+        with lib_file.open('rb') as f:
+            versions = _parse_from_file(f)
+    except (OSError, ParseError) as e:
+        log.misc.debug(f"Failed to parse ELF file {lib_file}: {e}")
+        return None
+
+    log.misc.debug(f"Got versions from ELF: {versions}")
+    return versions
+>>>>>>> REPLACE
+
+FILE: qutebrowser/utils/version.py
+<<<<<<< SEARCH
+from typing import Mapping, Optional, Sequence, Tuple, cast
+
+from PyQt5.QtCore import PYQT_VERSION_STR, QLibraryInfo
+=======
+from typing import Mapping, Optional, Sequence, Tuple, cast, TYPE_CHECKING
+
+from PyQt5.QtCore import (PYQT_VERSION_STR, QLibraryInfo, QVersionNumber,
+                          qVersion)
+>>>>>>> REPLACE
+
+FILE: qutebrowser/utils/version.py
+<<<<<<< SEARCH
+from qutebrowser.misc import objects, earlyinit, sql, httpclient, pastebin
+=======
+from qutebrowser.misc import (objects, earlyinit, sql, httpclient, pastebin,
+                              elf)
+>>>>>>> REPLACE
+
+FILE: qutebrowser/utils/version.py
+<<<<<<< SEARCH
+try:
+    from qutebrowser.browser.webengine import webenginesettings
+except ImportError:  # pragma: no cover
+    webenginesettings = None  # type: ignore[assignment]
+=======
+try:
+    from qutebrowser.browser.webengine import webenginesettings
+except ImportError:  # pragma: no cover
+    webenginesettings = None  # type: ignore[assignment]
+
+if TYPE_CHECKING:
+    from qutebrowser.config import websettings
+>>>>>>> REPLACE
+
+FILE: qutebrowser/utils/version.py
+<<<<<<< SEARCH
+def _chromium_version() -> str:
+    """Get the Chromium version for QtWebEngine.
+=======
+def _parse_qt_version(version_str: str) -> QVersionNumber:
+    """Parse a version string into a QVersionNumber."""
+    return QVersionNumber.fromString(version_str)
+
+
+@dataclasses.dataclass
+class WebEngineVersions:
+
+    """Version numbers for QtWebEngine and the underlying Chromium."""
+
+    webengine: Optional[QVersionNumber]
+    chromium: Optional[str]
+    source: str
+
+    def __str__(self) -> str:
+        if self.webengine is None:
+            return f'QtWebEngine unknown ({self.source})'
+
+        s = f'QtWebEngine {self.webengine.toString()}'
+        if self.chromium is not None:
+            s += f', Chromium {self.chromium}'
+        if self.source != 'UA':
+            s += f' (from {self.source})'
+        return s
+
+    @classmethod
+    def unknown(cls, reason: str) -> 'WebEngineVersions':
+        """Get a WebEngineVersions without any version information."""
+        return cls(
+            webengine=None,
+            chromium=None,
+            source=reason,
+        )
+
+    @classmethod
+    def from_ua(cls, ua: 'websettings.UserAgent') -> 'WebEngineVersions':
+        """Get the versions from a parsed user agent."""
+        qt_version = getattr(ua, 'qt_version', None)
+        if not qt_version:
+            qt_version = qVersion()
+        return cls(
+            webengine=_parse_qt_version(qt_version),
+            chromium=ua.upstream_browser_version,
+            source='UA',
+        )
+
+    @classmethod
+    def from_elf(cls, versions: elf.Versions) -> 'WebEngineVersions':
+        """Get the versions from the parsed ELF file."""
+        return cls(
+            webengine=_parse_qt_version(versions.webengine),
+            chromium=versions.chromium,
+            source='ELF',
+        )
+
+    @classmethod
+    def from_pyqt(cls, pyqt_webengine_version: str) -> 'WebEngineVersions':
+        """Get the versions based on the PyQtWebEngine version."""
+        return cls(
+            webengine=_parse_qt_version(pyqt_webengine_version),
+            chromium=None,
+            source='PyQt',
+        )
+
+    @classmethod
+    def from_qt(cls, qt_version: str) -> 'WebEngineVersions':
+        """Get the versions based on the Qt version."""
+        return cls(
+            webengine=_parse_qt_version(qt_version),
+            chromium=None,
+            source='Qt',
+        )
+
+
+def _pyqt_webengine_version() -> Optional[str]:
+    """Get the PyQtWebEngine version, if available."""
+    try:
+        from PyQt5.QtWebEngine import PYQT_WEBENGINE_VERSION_STR
+    except ImportError:
+        return None
+    return PYQT_WEBENGINE_VERSION_STR
+
+
+def qtwebengine_versions(avoid_init: bool = False) -> WebEngineVersions:
+    """Get the QtWebEngine and Chromium version numbers.
+
+    If we already have a parsed user agent, it's used. Otherwise, unless
+    avoid_init is given, the user agent gets initialized. If initializing is
+    to be avoided, we fall back on reading the QtWebEngine library file (on
+    Linux), and finally on the PyQtWebEngine/Qt versions.
+>>>>>>> REPLACE
+
+FILE: qutebrowser/utils/version.py
+<<<<<<< SEARCH
+    if webenginesettings is None:
+        return 'unavailable'  # type: ignore[unreachable]
+
+    if webenginesettings.parsed_user_agent is None:
+        if 'avoid-chromium-init' in objects.debug_flags:
+            return 'avoided'
+        webenginesettings.init_user_agent()
+        assert webenginesettings.parsed_user_agent is not None
+
+    return webenginesettings.parsed_user_agent.upstream_browser_version
+=======
+    if webenginesettings is None:
+        return WebEngineVersions.unknown(  # type: ignore[unreachable]
+            'not installed')
+
+    if webenginesettings.parsed_user_agent is None and not avoid_init:
+        webenginesettings.init_user_agent()
+
+    if webenginesettings.parsed_user_agent is not None:
+        return WebEngineVersions.from_ua(webenginesettings.parsed_user_agent)
+
+    if utils.is_linux:
+        elf_versions = elf.parse_webenginecore()
+        if elf_versions is not None:
+            return WebEngineVersions.from_elf(elf_versions)
+
+    pyqt_webengine_version = _pyqt_webengine_version()
+    if pyqt_webengine_version is not None:
+        return WebEngineVersions.from_pyqt(pyqt_webengine_version)
+
+    return WebEngineVersions.from_qt(qVersion())
+>>>>>>> REPLACE
+
+FILE: qutebrowser/utils/version.py
+<<<<<<< SEARCH
+        webengine = usertypes.Backend.QtWebEngine
+        assert objects.backend == webengine, objects.backend
+        return 'QtWebEngine (Chromium {})'.format(_chromium_version())
+=======
+        webengine = usertypes.Backend.QtWebEngine
+        assert objects.backend == webengine, objects.backend
+        return str(qtwebengine_versions(
+            avoid_init='avoid-chromium-init' in objects.debug_flags))
+>>>>>>> REPLACE

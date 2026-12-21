@@ -1,0 +1,2299 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+## Title
+Module utility dependency discovery: stabilize the finder entry point, payload base files, parser-error reporting, and six handling
+
+## Description
+When a module's dependency discovery runs, the finder that scans module source and assembles the support-code payload must behave predictably for a set of core cases. The generated payload must always include the base `ansible` and `ansible.module_utils` package initialization files so the packaged module can import support code, even when the scanned module declares no explicit `module_utils` imports. Source that cannot be parsed (invalid syntax or bad indentation) must fail discovery with a clear, uniform error that identifies the affected module and surfaces the underlying parser message, rather than failing later in an opaque way. Imports of the bundled `six` library are special: `ansible.module_utils.six`, its submodules, and the `ansible.module_utils.six.moves.*` shims must all resolve to the single bundled base `six` module in the payload. Finally, the finder entry point must expose a stable calling convention that takes the module short name, the module fully qualified name, the raw source bytes, and the destination archive.
+
+## Requirements
+- Module payload assembly must include `ansible/__init__.py` and `ansible/module_utils/__init__.py` even when the scanned module has no explicit `module_utils` imports.
+
+- Invalid Python syntax or indentation in scanned module source must fail dependency discovery with an `AnsibleError` whose message has the form `Unable to import <module_name> due to <parser_error_message>`, where `<module_name>` is the short module name passed to the finder and `<parser_error_message>` is the message produced by the Python parser.
+
+- Imports of `ansible.module_utils.six` and any `six` submodules, including `ansible.module_utils.six.moves.*`, must resolve to the bundled base `six` module so that the generated payload contains `ansible/module_utils/six/__init__.py` and no additional synthetic `six` submodule entries.
+
+- The dependency-discovery entry point `recursive_finder` must be callable with exactly four positional arguments, in order: the module short name, the module fully qualified name, the raw module source bytes, and the destination `ZipFile` into which discovered support files are written.
+
+## New Interfaces
+No new interfaces are introduced.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/executor/module_common.py — recursive_finder (starts at line 720)
+```
+def recursive_finder(name, module_fqn, data, py_module_names, py_module_cache, zf):
+    """
+    Using ModuleDepFinder, make sure we have all of the module_utils files that
+    the module and its module_utils files needs.
+    :arg name: Name of the python module we're examining
+    :arg module_fqn: Fully qualified name of the python module we're scanning
+    :arg py_module_names: set of the fully qualified module names represented as a tuple of their
+        FQN with __init__ appended if the module is also a python package).  Presence of a FQN in
+        this set means that we've already examined it for module_util deps.
+    :arg py_module_cache: map python module names (represented as a tuple of their FQN with __init__
+        appended if the module is also a python package) to a tuple of the code in the module and
+        the pathname the module would have inside of a Python toplevel (like site-packages)
+    :arg zf: An open :python:class:`zipfile.ZipFile` object that holds the Ansible module payload
+        which we're assembling
+    """
+    # Parse the module and find the imports of ansible.module_utils
+    try:
+        tree = compile(data, '<unknown>', 'exec', ast.PyCF_ONLY_AST)
+    except (SyntaxError, IndentationError) as e:
+        raise AnsibleError("Unable to import %s due to %s" % (name, e.msg))
+
+    finder = ModuleDepFinder(module_fqn)
+    finder.visit(tree)
+
+    #
+    # Determine what imports that we've found are modules (vs class, function.
+    # variable names) for packages
+    #
+    module_utils_paths = [p for p in module_utils_loader._get_paths(subdirs=False) if os.path.isdir(p)]
+    # FIXME: Do we still need this?  It feels like module-utils_loader should include
+    # _MODULE_UTILS_PATH
+    module_utils_paths.append(_MODULE_UTILS_PATH)
+
+    normalized_modules = set()
+    # Loop through the imports that we've found to normalize them
+    # Exclude paths that match with paths we've already processed
+    # (Have to exclude them a second time once the paths are processed)
+
+    for py_module_name in finder.submodules.difference(py_module_names):
+        module_info = None
+
+        if py_module_name[0:3] == ('ansible', 'module_utils', 'six'):
+            # Special case the python six library because it messes with the
+            # import process in an incompatible way
+            module_info = ModuleInfo('six', module_utils_paths)
+            py_module_name = ('ansible', 'module_utils', 'six')
+            idx = 0
+        elif py_module_name[0:3] == ('ansible', 'module_utils', '_six'):
+            # Special case the python six library because it messes with the
+            # import process in an incompatible way
+            module_info = ModuleInfo('_six', [os.path.join(p, 'six') for p in module_utils_paths])
+            py_module_name = ('ansible', 'module_utils', 'six', '_six')
+            idx = 0
+        elif py_module_name[0] == 'ansible_collections':
+            # FIXME (nitz): replicate module name resolution like below for granular imports
+            for idx in (1, 2):
+                if len(py_module_name) < idx:
+                    break
+                try:
+                    # this is a collection-hosted MU; look it up with pkgutil.get_data()
+                    module_info = CollectionModuleInfo(py_module_name[-idx], '.'.join(py_module_name[:-idx]))
+                    break
+                except ImportError:
+                    continue
+        elif py_module_name[0:2] == ('ansible', 'module_utils'):
+            # Need to remove ansible.module_utils because PluginLoader may find different paths
+            # for us to look in
+            relative_module_utils_dir = py_module_name[2:]
+            # Check whether either the last or the second to last identifier is
+            # a module name
+            for idx in (1, 2):
+                if len(relative_module_utils_dir) < idx:
+                    break
+                try:
+                    module_info = ModuleInfo(py_module_name[-idx],
+                                             [os.path.join(p, *relative_module_utils_dir[:-idx]) for p in module_utils_paths])
+                    break
+                except ImportError:
+                    # check metadata for redirect, generate stub if present
+                    try:
+                        module_info = InternalRedirectModuleInfo(py_module_name[-idx],
+                                                                 '.'.join(py_module_name[:(None if idx == 1 else -1)]))
+                        break
+                    except ImportError:
+                        continue
+        else:
+            # If we get here, it's because of a bug in ModuleDepFinder.  If we get a reproducer we
+            # should then fix ModuleDepFinder
+            display.warning('ModuleDepFinder improperly found a non-module_utils import %s'
+                            % [py_module_name])
+            continue
+
+        # Could not find the module.  Construct a helpful error message.
+        if module_info is None:
+            msg = ['Could not find imported module support code for %s.  Looked for' % (name,)]
+            if idx == 2:
+                msg.append('either %s.py or %s.py' % (py_module_name[-1], py_module_name[-2]))
+            else:
+                msg.append(py_module_name[-1])
+            raise AnsibleError(' '.join(msg))
+
+        if isinstance(module_info, CollectionModuleInfo):
+            if idx == 2:
+                # We've determined that the last portion was an identifier and
+                # thus, not part of the module name
+                py_module_name = py_module_name[:-1]
+
+            # HACK: maybe surface collection dirs in here and use existing find_module code?
+            normalized_name = py_module_name
+            normalized_data = module_info.get_source()
+            normalized_path = os.path.join(*py_module_name)
+            py_module_cache[normalized_name] = (normalized_data, normalized_path)
+            normalized_modules.add(normalized_name)
+
+            # HACK: walk back up the package hierarchy to pick up package inits; this won't do the right thing
+            # for actual packages yet...
+            accumulated_pkg_name = []
+            for pkg in py_module_name[:-1]:
+                accumulated_pkg_name.append(pkg)  # we're accumulating this across iterations
+                normalized_name = tuple(accumulated_pkg_name[:] + ['__init__'])  # extra machinations to get a hashable type (list is not)
+                if normalized_name not in py_module_cache:
+                    normalized_path = os.path.join(*accumulated_pkg_name)
+                    # HACK: possibly preserve some of the actual package file contents; problematic for extend_paths and others though?
+                    normalized_data = ''
+                    py_module_cache[normalized_name] = (normalized_data, normalized_path)
+                    normalized_modules.add(normalized_name)
+
+        else:
+            # Found a byte compiled file rather than source.  We cannot send byte
+            # compiled over the wire as the python version might be different.
+            # imp.find_module seems to prefer to return source packages so we just
+            # error out if imp.find_module returns byte compiled files (This is
+            # fragile as it depends on undocumented imp.find_module behaviour)
+            if not module_info.pkg_dir and not module_info.py_src:
+                msg = ['Could not find python source for imported module support code for %s.  Looked for' % name]
+                if idx == 2:
+                    msg.append('either %s.py or %s.py' % (py_module_name[-1], py_module_name[-2]))
+                else:
+                    msg.append(py_module_name[-1])
+                raise AnsibleError(' '.join(msg))
+
+            if idx == 2:
+                # We've determined that the last portion was an identifier and
+                # thus, not part of the module name
+                py_module_name = py_module_name[:-1]
+
+            # If not already processed then we've got work to do
+            # If not in the cache, then read the file into the cache
+            # We already have a file handle for the module open so it makes
+            # sense to read it now
+            if py_module_name not in py_module_cache:
+                if module_info.pkg_dir:
+                    # Read the __init__.py instead of the module file as this is
+                    # a python package
+                    normalized_name = py_module_name + ('__init__',)
+                    if normalized_name not in py_module_names:
+                        normalized_data = module_info.get_source()
+                        py_module_cache[normalized_name] = (normalized_data, module_info.path)
+                        normalized_modules.add(normalized_name)
+                else:
+                    normalized_name = py_module_name
+                    if normalized_name not in py_module_names:
+                        normalized_data = module_info.get_source()
+                        py_module_cache[normalized_name] = (normalized_data, module_info.path)
+                        normalized_modules.add(normalized_name)
+
+                #
+                # Make sure that all the packages that this module is a part of
+                # are also added
+                #
+                for i in range(1, len(py_module_name)):
+                    py_pkg_name = py_module_name[:-i] + ('__init__',)
+                    if py_pkg_name not in py_module_names:
+                        # Need to remove ansible.module_utils because PluginLoader may find
+                        # different paths for us to look in
+                        relative_module_utils = py_pkg_name[2:]
+                        pkg_dir_info = ModuleInfo(relative_module_utils[-1],
+                                                  [os.path.join(p, *relative_module_utils[:-1]) for p in module_utils_paths])
+                        normalized_modules.add(py_pkg_name)
+                        py_module_cache[py_pkg_name] = (pkg_dir_info.get_source(), pkg_dir_info.path)
+
+    # FIXME: Currently the AnsiBallZ wrapper monkeypatches module args into a global
+    # variable in basic.py.  If a module doesn't import basic.py, then the AnsiBallZ wrapper will
+    # traceback when it tries to monkypatch.  So, for now, we have to unconditionally include
+    # basic.py.
+    #
+    # In the future we need to change the wrapper to monkeypatch the args into a global variable in
+    # their own, separate python module.  That way we won't require basic.py.  Modules which don't
+    # want basic.py can import that instead.  AnsibleModule will need to change to import the vars
+    # from the separate python module and mirror the args into its global variable for backwards
+    # compatibility.
+    if ('ansible', 'module_utils', 'basic',) not in py_module_names:
+        pkg_dir_info = ModuleInfo('basic', module_utils_paths)
+        normalized_modules.add(('ansible', 'module_utils', 'basic',))
+        py_module_cache[('ansible', 'module_utils', 'basic',)] = (pkg_dir_info.get_source(), pkg_dir_info.path)
+    # End of AnsiballZ hack
+
+    #
+    # iterate through all of the ansible.module_utils* imports that we haven't
+    # already checked for new imports
+    #
+
+    # set of modules that we haven't added to the zipfile
+    unprocessed_py_module_names = normalized_modules.difference(py_module_names)
+
+    for py_module_name in unprocessed_py_module_names:
+
+        py_module_path = os.path.join(*py_module_name)
+        py_module_file_name = '%s.py' % py_module_path
+
+        zf.writestr(py_module_file_name, py_module_cache[py_module_name][0])
+        mu_file = to_text(py_module_cache[py_module_name][1], errors='surrogate_or_strict')
+        display.vvvvv("Using module_utils file %s" % mu_file)
+
+    # Add the names of the files we're scheduling to examine in the loop to
+    # py_module_names so that we don't re-examine them in the next pass
+    # through recursive_finder()
+    py_module_names.update(unprocessed_py_module_names)
+
+    for py_module_file in unprocessed_py_module_names:
+        next_fqn = '.'.join(py_module_file)
+        recursive_finder(py_module_file[-1], next_fqn, py_module_cache[py_module_file][0],
+                         py_module_names, py_module_cache, zf)
+        # Save memory; the file won't have to be read again for this ansible module.
+        del py_module_cache[py_module_file]
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — test_import_six_from_many_submodules (starts at line 202)
+```
+def test_import_six_from_many_submodules(self, finder_containers):
+        name = 'ping'
+        data = b'#!/usr/bin/python\nfrom ansible.module_utils.six.moves.urllib.parse import urlparse'
+        recursive_finder(name, os.path.join(ANSIBLE_LIB, 'modules', 'system', 'ping.py'), data, *finder_containers)
+        assert finder_containers.py_module_names == set((('ansible', 'module_utils', 'six', '__init__'),)).union(MODULE_UTILS_BASIC_IMPORTS)
+        assert finder_containers.py_module_cache == {}
+        assert frozenset(finder_containers.zf.namelist()) == frozenset(('ansible/module_utils/six/__init__.py',)).union(MODULE_UTILS_BASIC_FILES)
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — test_from_import_six (starts at line 183)
+```
+    #
+    # Test importing six with many permutations because it is not a normal module
+    #
+def test_from_import_six(self, finder_containers):
+        name = 'ping'
+        data = b'#!/usr/bin/python\nfrom ansible.module_utils import six'
+        recursive_finder(name, os.path.join(ANSIBLE_LIB, 'modules', 'system', 'ping.py'), data, *finder_containers)
+        assert finder_containers.py_module_names == set((('ansible', 'module_utils', 'six', '__init__'),)).union(MODULE_UTILS_BASIC_IMPORTS)
+        assert finder_containers.py_module_cache == {}
+        assert frozenset(finder_containers.zf.namelist()) == frozenset(('ansible/module_utils/six/__init__.py', )).union(MODULE_UTILS_BASIC_FILES)
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — test_import_six (starts at line 194)
+```
+def test_import_six(self, finder_containers):
+        name = 'ping'
+        data = b'#!/usr/bin/python\nimport ansible.module_utils.six'
+        recursive_finder(name, os.path.join(ANSIBLE_LIB, 'modules', 'system', 'ping.py'), data, *finder_containers)
+        assert finder_containers.py_module_names == set((('ansible', 'module_utils', 'six', '__init__'),)).union(MODULE_UTILS_BASIC_IMPORTS)
+        assert finder_containers.py_module_cache == {}
+        assert frozenset(finder_containers.zf.namelist()) == frozenset(('ansible/module_utils/six/__init__.py', )).union(MODULE_UTILS_BASIC_FILES)
+```
+
+### lib/ansible/executor/module_common.py — visit_ImportFrom (starts at line 505)
+```
+def visit_ImportFrom(self, node):
+        """
+        Handle from ansible.module_utils.MODLIB import [.MODLIBn] [as asname]
+
+        Also has to handle relative imports
+
+        We save these as interesting submodules when the imported library is in ansible.module_utils
+        or ansible.collections
+        """
+
+        # FIXME: These should all get skipped:
+        # from ansible.executor import module_common
+        # from ...executor import module_common
+        # from ... import executor (Currently it gives a non-helpful error)
+        if node.level > 0:
+            if self.module_fqn:
+                parts = tuple(self.module_fqn.split('.'))
+                if node.module:
+                    # relative import: from .module import x
+                    node_module = '.'.join(parts[:-node.level] + (node.module,))
+                else:
+                    # relative import: from . import x
+                    node_module = '.'.join(parts[:-node.level])
+            else:
+                # fall back to an absolute import
+                node_module = node.module
+        else:
+            # absolute import: from module import x
+            node_module = node.module
+
+        # Specialcase: six is a special case because of its
+        # import logic
+        py_mod = None
+        if node.names[0].name == '_six':
+            self.submodules.add(('_six',))
+        elif node_module.startswith('ansible.module_utils'):
+            # from ansible.module_utils.MODULE1[.MODULEn] import IDENTIFIER [as asname]
+            # from ansible.module_utils.MODULE1[.MODULEn] import MODULEn+1 [as asname]
+            # from ansible.module_utils.MODULE1[.MODULEn] import MODULEn+1 [,IDENTIFIER] [as asname]
+            # from ansible.module_utils import MODULE1 [,MODULEn] [as asname]
+            py_mod = tuple(node_module.split('.'))
+
+        elif node_module.startswith('ansible_collections.'):
+            if node_module.endswith('plugins.module_utils') or '.plugins.module_utils.' in node_module:
+                # from ansible_collections.ns.coll.plugins.module_utils import MODULE [as aname] [,MODULE2] [as aname]
+                # from ansible_collections.ns.coll.plugins.module_utils.MODULE import IDENTIFIER [as aname]
+                # FIXME: Unhandled cornercase (needs to be ignored):
+                # from ansible_collections.ns.coll.plugins.[!module_utils].[FOO].plugins.module_utils import IDENTIFIER
+                py_mod = tuple(node_module.split('.'))
+            else:
+                # Not from module_utils so ignore.  for instance:
+                # from ansible_collections.ns.coll.plugins.lookup import IDENTIFIER
+                pass
+
+        if py_mod:
+            for alias in node.names:
+                self.submodules.add(py_mod + (alias.name,))
+
+        self.generic_visit(node)
+```
+
+### lib/ansible/executor/module_common.py — ModuleDepFinder (starts at line 442)
+```
+class ModuleDepFinder(ast.NodeVisitor):
+    def __init__(self, module_fqn, *args, **kwargs):
+        """
+        Walk the ast tree for the python module.
+        :arg module_fqn: The fully qualified name to reach this module in dotted notation.
+            example: ansible.module_utils.basic
+
+        Save submodule[.submoduleN][.identifier] into self.submodules
+        when they are from ansible.module_utils or ansible_collections packages
+
+        self.submodules will end up with tuples like:
+          - ('ansible', 'module_utils', 'basic',)
+          - ('ansible', 'module_utils', 'urls', 'fetch_url')
+          - ('ansible', 'module_utils', 'database', 'postgres')
+          - ('ansible', 'module_utils', 'database', 'postgres', 'quote')
+          - ('ansible', 'module_utils', 'database', 'postgres', 'quote')
+          - ('ansible_collections', 'my_ns', 'my_col', 'plugins', 'module_utils', 'foo')
+
+        It's up to calling code to determine whether the final element of the
+        tuple are module names or something else (function, class, or variable names)
+        .. seealso:: :python3:class:`ast.NodeVisitor`
+        """
+        super(ModuleDepFinder, self).__init__(*args, **kwargs)
+        self.submodules = set()
+        self.module_fqn = module_fqn
+
+        self._visit_map = {
+            Import: self.visit_Import,
+            ImportFrom: self.visit_ImportFrom,
+        }
+    def generic_visit(self, node):
+        ...
+    visit = generic_visit
+    def visit_Import(self, node):
+        ...
+    def visit_ImportFrom(self, node):
+        ...
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — MODULE_UTILS_BASIC_FILES (starts at line 68)
+```
+MODULE_UTILS_BASIC_FILES = frozenset(('ansible/module_utils/_text.py',
+                                      'ansible/module_utils/basic.py',
+                                      'ansible/module_utils/six/__init__.py',
+                                      'ansible/module_utils/_text.py',
+                                      'ansible/module_utils/common/_collections_compat.py',
+                                      'ansible/module_utils/common/_json_compat.py',
+                                      'ansible/module_utils/common/collections.py',
+                                      'ansible/module_utils/common/parameters.py',
+                                      'ansible/module_utils/common/warnings.py',
+                                      'ansible/module_utils/parsing/convert_bool.py',
+                                      'ansible/module_utils/common/__init__.py',
+                                      'ansible/module_utils/common/file.py',
+                                      'ansible/module_utils/common/process.py',
+                                      'ansible/module_utils/common/sys_info.py',
+                                      'ansible/module_utils/common/text/__init__.py',
+                                      'ansible/module_utils/common/text/converters.py',
+                                      'ansible/module_utils/common/text/formatters.py',
+                                      'ansible/module_utils/common/validation.py',
+                                      'ansible/module_utils/common/_utils.py',
+                                      'ansible/module_utils/compat/__init__.py',
+                                      'ansible/module_utils/compat/_selectors2.py',
+                                      'ansible/module_utils/compat/selectors.py',
+                                      'ansible/module_utils/distro/__init__.py',
+                                      'ansible/module_utils/distro/_distro.py',
+                                      'ansible/module_utils/parsing/__init__.py',
+                                      'ansible/module_utils/parsing/convert_bool.py',
+                                      'ansible/module_utils/pycompat24.py',
+                                      'ansible/module_utils/six/__init__.py',
+                                      ))
+```
+
+### test/lib/ansible_test/_internal/import_analysis.py — ModuleUtilFinder (starts at line 210)
+```
+class ModuleUtilFinder(ast.NodeVisitor):
+    """AST visitor to find valid module_utils imports."""
+    def __init__(self, path, module_utils):
+        """Return a list of module_utils imports found in the specified source file.
+        :type path: str
+        :type module_utils: set[str]
+        """
+        self.path = path
+        self.module_utils = module_utils
+        self.imports = set()
+
+        # implicitly import parent package
+
+        if path.endswith('/__init__.py'):
+            path = os.path.split(path)[0]
+
+        if path.startswith('lib/ansible/module_utils/'):
+            package = os.path.split(path)[0].replace('/', '.')[4:]
+
+            if package != 'ansible.module_utils' and package not in VIRTUAL_PACKAGES:
+                self.add_import(package, 0)
+
+    # noinspection PyPep8Naming
+    # pylint: disable=locally-disabled, invalid-name
+    def visit_Import(self, node):
+        """
+        :type node: ast.Import
+        """
+        self.generic_visit(node)
+
+        # import ansible.module_utils.MODULE[.MODULE]
+        # import ansible_collections.{ns}.{col}.plugins.module_utils.module_utils.MODULE[.MODULE]
+        self.add_imports([alias.name for alias in node.names], node.lineno)
+
+    # noinspection PyPep8Naming
+    # pylint: disable=locally-disabled, invalid-name
+    def visit_ImportFrom(self, node):
+        """
+        :type node: ast.ImportFrom
+        """
+        self.generic_visit(node)
+
+        if not node.module:
+            return
+
+        if not node.module.startswith('ansible'):
+            return
+
+        # from ansible.module_utils import MODULE[, MODULE]
+        # from ansible.module_utils.MODULE[.MODULE] import MODULE[, MODULE]
+        # from ansible_collections.{ns}.{col}.plugins.module_utils import MODULE[, MODULE]
+        # from ansible_collections.{ns}.{col}.plugins.module_utils.MODULE[.MODULE] import MODULE[, MODULE]
+        self.add_imports(['%s.%s' % (node.module, alias.name) for alias in node.names], node.lineno)
+
+    def add_import(self, name, line_number):
+        """
+        :type name: str
+        :type line_number: int
+        """
+        import_name = name
+
+        while self.is_module_util_name(name):
+            if name in self.module_utils:
+                if name not in self.imports:
+                    display.info('%s:%d imports module_utils: %s' % (self.path, line_number, name), verbosity=5)
+                    self.imports.add(name)
+
+                return  # duplicate imports are ignored
+
+            name = '.'.join(name.split('.')[:-1])
+
+        if is_subdir(self.path, data_context().content.test_path):
+            return  # invalid imports in tests are ignored
+
+        # Treat this error as a warning so tests can be executed as best as possible.
+        # This error should be detected by unit or integration tests.
+        display.warning('%s:%d Invalid module_utils import: %s' % (self.path, line_number, import_name))
+
+    def add_imports(self, names, line_no):  # type: (t.List[str], int) -> None
+        """Add the given import names if they are module_utils imports."""
+        for name in names:
+            if self.is_module_util_name(name):
+                self.add_import(name, line_no)
+
+    @staticmethod
+    def is_module_util_name(name):  # type: (str) -> bool
+        """Return True if the given name is a module_util name for the content under test. External module_utils are ignored."""
+        if data_context().content.is_ansible and name.startswith('ansible.module_utils.'):
+            return True
+
+        if data_context().content.collection and name.startswith('ansible_collections.%s.plugins.module_utils.' % data_context().content.collection.full_name):
+            return True
+
+        return False
+```
+
+### test/lib/ansible_test/_internal/import_analysis.py — extract_python_module_utils_imports (starts at line 167)
+```
+def extract_python_module_utils_imports(path, module_utils):
+    """Return a list of module_utils imports found in the specified source file.
+    :type path: str
+    :type module_utils: set[str]
+    :rtype: set[str]
+    """
+    # Python code must be read as bytes to avoid a SyntaxError when the source uses comments to declare the file encoding.
+    # See: https://www.python.org/dev/peps/pep-0263
+    # Specifically: If a Unicode string with a coding declaration is passed to compile(), a SyntaxError will be raised.
+    code = read_binary_file(path)
+
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as ex:
+        # Treat this error as a warning so tests can be executed as best as possible.
+        # The compile test will detect and report this syntax error.
+        display.warning('%s:%s Syntax error extracting module_utils imports: %s' % (path, ex.lineno, ex.msg))
+        return set()
+
+    finder = ModuleUtilFinder(path, module_utils)
+    finder.visit(tree)
+    return finder.imports
+```
+
+### lib/ansible/executor/module_common.py — __init__ (starts at line 444)
+```
+def __init__(self, module_fqn, *args, **kwargs):
+        """
+        Walk the ast tree for the python module.
+        :arg module_fqn: The fully qualified name to reach this module in dotted notation.
+            example: ansible.module_utils.basic
+
+        Save submodule[.submoduleN][.identifier] into self.submodules
+        when they are from ansible.module_utils or ansible_collections packages
+
+        self.submodules will end up with tuples like:
+          - ('ansible', 'module_utils', 'basic',)
+          - ('ansible', 'module_utils', 'urls', 'fetch_url')
+          - ('ansible', 'module_utils', 'database', 'postgres')
+          - ('ansible', 'module_utils', 'database', 'postgres', 'quote')
+          - ('ansible', 'module_utils', 'database', 'postgres', 'quote')
+          - ('ansible_collections', 'my_ns', 'my_col', 'plugins', 'module_utils', 'foo')
+
+        It's up to calling code to determine whether the final element of the
+        tuple are module names or something else (function, class, or variable names)
+        .. seealso:: :python3:class:`ast.NodeVisitor`
+        """
+        super(ModuleDepFinder, self).__init__(*args, **kwargs)
+        self.submodules = set()
+        self.module_fqn = module_fqn
+
+        self._visit_map = {
+            Import: self.visit_Import,
+            ImportFrom: self.visit_ImportFrom,
+        }
+```
+
+### lib/ansible/executor/module_common.py — _find_module_utils
+```
+def _find_module_utils(module_name, b_module_data, module_path, module_args, task_vars, templar, module_compression, async_timeout, become,
+                       become_method, become_user, become_password, become_flags, environment):
+    """
+    Given the source of the module, convert it to a Jinja2 template to insert
+    module code and return whether it's a new or old style module.
+    """
+    module_substyle = module_style = 'old'
+
+    # module_style is something important to calling code (ActionBase).  It
+    # determines how arguments are formatted (json vs k=v) and whether
+    # a separate arguments file needs to be sent over the wire.
+    # module_substyle is extra information that's useful internally.  It tells
+    # us what we have to look to substitute in the module files and whether
+    # we're using module replacer or ansiballz to format the module itself.
+    if _is_binary(b_module_data):
+        module_substyle = module_style = 'binary'
+    elif REPLACER in b_module_data:
+        # Do REPLACER before from ansible.module_utils because we need make sure
+        # we substitute "from ansible.module_utils basic" for REPLACER
+        module_style = 'new'
+        module_substyle = 'python'
+        b_module_data = b_module_data.replace(REPLACER, b'from ansible.module_utils.basic import *')
+    elif NEW_STYLE_PYTHON_MODULE_RE.search(b_module_data):
+        module_style = 'new'
+        module_substyle = 'python'
+    elif REPLACER_WINDOWS in b_module_data:
+        module_style = 'new'
+        module_substyle = 'powershell'
+        b_module_data = b_module_data.replace(REPLACER_WINDOWS, b'#Requires -Module Ansible.ModuleUtils.Legacy')
+    elif re.search(b'#Requires -Module', b_module_data, re.IGNORECASE) \
+            or re.search(b'#Requires -Version', b_module_data, re.IGNORECASE)\
+            or re.search(b'#AnsibleRequires -OSVersion', b_module_data, re.IGNORECASE) \
+            or re.search(b'#AnsibleRequires -Powershell', b_module_data, re.IGNORECASE) \
+            or re.search(b'#AnsibleRequires -CSharpUtil', b_module_data, re.IGNORECASE):
+        module_style = 'new'
+        module_substyle = 'powershell'
+    elif REPLACER_JSONARGS in b_module_data:
+        module_style = 'new'
+        module_substyle = 'jsonargs'
+    elif b'WANT_JSON' in b_module_data:
+        module_substyle = module_style = 'non_native_want_json'
+
+    shebang = None
+    # Neither old-style, non_native_want_json nor binary modules should be modified
+    # except for the shebang line (Done by modify_module)
+    if module_style in ('old', 'non_native_want_json', 'binary'):
+        return b_module_data, module_style, shebang
+
+    output = BytesIO()
+    py_module_names = set()
+
+    try:
+        remote_module_fqn = _get_ansible_module_fqn(module_path)
+    except ValueError:
+        # Modules in roles currently are not found by the fqn heuristic so we
+        # fallback to this.  This means that relative imports inside a module from
+        # a role may fail.  Absolute imports should be used for future-proofness.
+        # People should start writing collections instead of modules in roles so we
+        # may never fix this
+        display.debug('ANSIBALLZ: Could not determine module FQN')
+        remote_module_fqn = 'ansible.modules.%s' % module_name
+
+    if module_substyle == 'python':
+        params = dict(ANSIBLE_MODULE_ARGS=module_args,)
+        try:
+            python_repred_params = repr(json.dumps(params, cls=AnsibleJSONEncoder, vault_to_text=True))
+        except TypeError as e:
+            raise AnsibleError("Unable to pass options to module, they must be JSON serializable: %s" % to_native(e))
+
+        try:
+            compression_method = getattr(zipfile, module_compression)
+        except AttributeError:
+            display.warning(u'Bad module compression string specified: %s.  Using ZIP_STORED (no compression)' % module_compression)
+            compression_method = zipfile.ZIP_STORED
+
+        lookup_path = os.path.join(C.DEFAULT_LOCAL_TMP, 'ansiballz_cache')
+        cached_module_filename = os.path.join(lookup_path, "%s-%s" % (module_name, module_compression))
+
+        zipdata = None
+        # Optimization -- don't lock if the module has already been cached
+        if os.path.exists(cached_module_filename):
+            display.debug('ANSIBALLZ: using cached module: %s' % cached_module_filename)
+            with open(cached_module_filename, 'rb') as module_data:
+                zipdata = module_data.read()
+        else:
+            if module_name in action_write_locks.action_write_locks:
+                display.debug('ANSIBALLZ: Using lock for %s' % module_name)
+                lock = action_write_locks.action_write_locks[module_name]
+            else:
+                # If the action plugin directly invokes the module (instead of
+                # going through a strategy) then we don't have a cross-process
+                # Lock specifically for this module.  Use the "unexpected
+                # module" lock instead
+                display.debug('ANSIBALLZ: Using generic lock for %s' % module_name)
+                lock = action_write_locks.action_write_locks[None]
+
+            display.debug('ANSIBALLZ: Acquiring lock')
+            with lock:
+                display.debug('ANSIBALLZ: Lock acquired: %s' % id(lock))
+                # Check that no other process has created this while we were
+                # waiting for the lock
+                if not os.path.exists(cached_module_filename):
+                    display.debug('ANSIBALLZ: Creating module')
+                    # Create the module zip data
+                    zipoutput = BytesIO()
+                    zf = zipfile.ZipFile(zipoutput, mode='w', compression=compression_method)
+
+                    # py_module_cache maps python module names to a tuple of the code in the module
+                    # and the pathname to the module.  See the recursive_finder() documentation for
+                    # more info.
+                    # Here we pre-load it with modules which we create without bothering to
+                    # read from actual files (In some cases, these need to differ from what ansible
+                    # ships because they're namespace packages in the module)
+                    py_module_cache = {
+                        ('ansible', '__init__',): (
+                            b'from pkgutil import extend_path\n'
+                            b'__path__=extend_path(__path__,__name__)\n'
+                            b'__version__="' + to_bytes(__version__) +
+                            b'"\n__author__="' + to_bytes(__author__) + b'"\n',
+                            'ansible/__init__.py'),
+                        ('ansible', 'module_utils', '__init__',): (
+                            b'from pkgutil import extend_path\n'
+                            b'__path__=extend_path(__path__,__name__)\n',
+                            'ansible/module_utils/__init__.py')}
+
+                    for (py_module_name, (file_data, filename)) in py_module_cache.items():
+                        zf.writestr(filename, file_data)
+                        # py_module_names keeps track of which modules we've already scanned for
+                        # module_util dependencies
+                        py_module_names.add(py_module_name)
+
+                    # Returning the ast tree is a temporary hack.  We need to know if the module has
+                    # a main() function or not as we are deprecating new-style modules without
+                    # main().  Because parsing the ast is expensive, return it from recursive_finder
+                    # instead of reparsing.  Once the deprecation is over and we remove that code,
+                    # also remove returning of the ast tree.
+                    recursive_finder(module_name, remote_module_fqn, b_module_data, py_module_names,
+                                     py_module_cache, zf)
+
+                    display.debug('ANSIBALLZ: Writing module into payload')
+                    _add_module_to_zip(zf, remote_module_fqn, b_module_data)
+
+                    zf.close()
+                    zipdata = base64.b64encode(zipoutput.getvalue())
+
+                    # Write the assembled module to a temp file (write to temp
+                    # so that no one looking for the file reads a partially
+                    # written file)
+                    if not os.path.exists(lookup_path):
+                        # Note -- if we have a global function to setup, that would
+                        # be a better place to run this
+                        os.makedirs(lookup_path)
+                    display.debug('ANSIBALLZ: Writing module')
+                    with open(cached_module_filename + '-part', 'wb') as f:
+                        f.write(zipdata)
+
+                    # Rename the file into its final position in the cache so
+                    # future users of this module can read it off the
+                    # filesystem instead of constructing from scratch.
+                    display.debug('ANSIBALLZ: Renaming module')
+                    os.rename(cached_module_filename + '-part', cached_module_filename)
+                    display.debug('ANSIBALLZ: Done creating module')
+
+            if zipdata is None:
+                display.debug('ANSIBALLZ: Reading module after lock')
+                # Another process wrote the file while we were waiting for
+                # the write lock.  Go ahead and read the data from disk
+                # instead of re-creating it.
+                try:
+                    with open(cached_module_filename, 'rb') as f:
+                        zipdata = f.read()
+                except IOError:
+                    raise AnsibleError('A different worker process failed to create module file. '
+                                       'Look at traceback for that process for debugging information.')
+        zipdata = to_text(zipdata, errors='surrogate_or_strict')
+
+        shebang, interpreter = _get_shebang(u'/usr/bin/python', task_vars, templar)
+        if shebang is None:
+            shebang = u'#!/usr/bin/python'
+
+        # FUTURE: the module cache entry should be invalidated if we got this value from a host-dependent source
+        rlimit_nofile = C.config.get_config_value('PYTHON_MODULE_RLIMIT_NOFILE', variables=task_vars)
+
+        if not isinstance(rlimit_nofile, int):
+            rlimit_nofile = int(templar.template(rlimit_nofile))
+
+        if rlimit_nofile:
+            rlimit = ANSIBALLZ_RLIMIT_TEMPLATE % dict(
+                rlimit_nofile=rlimit_nofile,
+            )
+        else:
+            rlimit = ''
+
+        coverage_config = os.environ.get('_ANSIBLE_COVERAGE_CONFIG')
+
+        if coverage_config:
+            coverage_output = os.environ['_ANSIBLE_COVERAGE_OUTPUT']
+
+            if coverage_output:
+                # Enable code coverage analysis of the module.
+                # This feature is for internal testing and may change without notice.
+                coverage = ANSIBALLZ_COVERAGE_TEMPLATE % dict(
+                    coverage_config=coverage_config,
+                    coverage_output=coverage_output,
+                )
+            else:
+                # Verify coverage is available without importing it.
+                # This will detect when a module would fail with coverage enabled with minimal overhead.
+                coverage = ANSIBALLZ_COVERAGE_CHECK_TEMPLATE
+        else:
+            coverage = ''
+
+        now = datetime.datetime.utcnow()
+        output.write(to_bytes(ACTIVE_ANSIBALLZ_TEMPLATE % dict(
+            zipdata=zipdata,
+            ansible_module=module_name,
+            module_fqn=remote_module_fqn,
+            params=python_repred_params,
+            shebang=shebang,
+            coding=ENCODING_STRING,
+            year=now.year,
+            month=now.month,
+            day=now.day,
+            hour=now.hour,
+            minute=now.minute,
+            second=now.second,
+            coverage=coverage,
+            rlimit=rlimit,
+        )))
+        b_module_data = output.getvalue()
+
+    elif module_substyle == 'powershell':
+        # Powershell/winrm don't actually make use of shebang so we can
+        # safely set this here.  If we let the fallback code handle this
+        # it can fail in the presence of the UTF8 BOM commonly added by
+        # Windows text editors
+        shebang = u'#!powershell'
+        # create the common exec wrapper payload and set that as the module_data
+        # bytes
+        b_module_data = ps_manifest._create_powershell_wrapper(
+            b_module_data, module_path, module_args, environment,
+            async_timeout, become, become_method, become_user, become_password,
+            become_flags, module_substyle, task_vars, remote_module_fqn
+        )
+
+    elif module_substyle == 'jsonargs':
+        module_args_json = to_bytes(json.dumps(module_args, cls=AnsibleJSONEncoder, vault_to_text=True))
+
+        # these strings could be included in a third-party module but
+        # officially they were included in the 'basic' snippet for new-style
+        # python modules (which has been replaced with something else in
+        # ansiballz) If we remove them from jsonargs-style module replacer
+        # then we can remove them everywhere.
+        python_repred_args = to_bytes(repr(module_args_json))
+        b_module_data = b_module_data.replace(REPLACER_VERSION, to_bytes(repr(__version__)))
+        b_module_data = b_module_data.replace(REPLACER_COMPLEX, python_repred_args)
+        b_module_data = b_module_data.replace(REPLACER_SELINUX, to_bytes(','.join(C.DEFAULT_SELINUX_SPECIAL_FS)))
+
+        # The main event -- substitute the JSON args string into the module
+        b_module_data = b_module_data.replace(REPLACER_JSONARGS, module_args_json)
+
+        facility = b'syslog.' + to_bytes(task_vars.get('ansible_syslog_facility', C.DEFAULT_SYSLOG_FACILITY), errors='surrogate_or_strict')
+        b_module_data = b_module_data.replace(b'syslog.LOG_USER', facility)
+
+    return (b_module_data, module_style, shebang)
+```
+
+### test/lib/ansible_test/_internal/import_analysis.py — VIRTUAL_PACKAGES
+```
+VIRTUAL_PACKAGES = set([
+    'ansible.module_utils.six',
+])
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — test_module_utils_with_identation_error
+```
+def test_module_utils_with_identation_error(self, finder_containers):
+        name = 'fake_module'
+        data = b'#!/usr/bin/python\n    def something():\n    pass\n'
+        with pytest.raises(ansible.errors.AnsibleError) as exec_info:
+            recursive_finder(name, os.path.join(ANSIBLE_LIB, 'modules', 'system', 'fake_module.py'), data, *finder_containers)
+        assert 'Unable to import fake_module due to unexpected indent' in str(exec_info.value)
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — MODULE_UTILS_BASIC_IMPORTS
+```
+# These are the modules that are brought in by module_utils/basic.py  This may need to be updated
+# when basic.py gains new imports
+# We will remove these when we modify AnsiBallZ to store its args in a separate file instead of in
+# basic.py
+MODULE_UTILS_BASIC_IMPORTS = frozenset((('ansible', '__init__'),
+                                        ('ansible', 'module_utils', '__init__'),
+                                        ('ansible', 'module_utils', '_text'),
+                                        ('ansible', 'module_utils', 'basic'),
+                                        ('ansible', 'module_utils', 'common', '__init__'),
+                                        ('ansible', 'module_utils', 'common', '_collections_compat'),
+                                        ('ansible', 'module_utils', 'common', '_json_compat'),
+                                        ('ansible', 'module_utils', 'common', 'collections'),
+                                        ('ansible', 'module_utils', 'common', 'file'),
+                                        ('ansible', 'module_utils', 'common', 'parameters'),
+                                        ('ansible', 'module_utils', 'common', 'process'),
+                                        ('ansible', 'module_utils', 'common', 'sys_info'),
+                                        ('ansible', 'module_utils', 'common', 'warnings'),
+                                        ('ansible', 'module_utils', 'common', 'text', '__init__'),
+                                        ('ansible', 'module_utils', 'common', 'text', 'converters'),
+                                        ('ansible', 'module_utils', 'common', 'text', 'formatters'),
+                                        ('ansible', 'module_utils', 'common', 'validation'),
+                                        ('ansible', 'module_utils', 'common', '_utils'),
+                                        ('ansible', 'module_utils', 'compat', '__init__'),
+                                        ('ansible', 'module_utils', 'compat', '_selectors2'),
+                                        ('ansible', 'module_utils', 'compat', 'selectors'),
+                                        ('ansible', 'module_utils', 'distro', '__init__'),
+                                        ('ansible', 'module_utils', 'distro', '_distro'),
+                                        ('ansible', 'module_utils', 'parsing', '__init__'),
+                                        ('ansible', 'module_utils', 'parsing', 'convert_bool'),
+                                        ('ansible', 'module_utils', 'pycompat24',),
+                                        ('ansible', 'module_utils', 'six', '__init__'),
+                                        ))
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — test_no_module_utils
+```
+def test_no_module_utils(self, finder_containers):
+        name = 'ping'
+        data = b'#!/usr/bin/python\nreturn \'{\"changed\": false}\''
+        recursive_finder(name, os.path.join(ANSIBLE_LIB, 'modules', 'system', 'ping.py'), data, *finder_containers)
+        assert finder_containers.py_module_names == set(()).union(MODULE_UTILS_BASIC_IMPORTS)
+        assert finder_containers.py_module_cache == {}
+        assert frozenset(finder_containers.zf.namelist()) == MODULE_UTILS_BASIC_FILES
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — test_module_utils_with_syntax_error
+```
+def test_module_utils_with_syntax_error(self, finder_containers):
+        name = 'fake_module'
+        data = b'#!/usr/bin/python\ndef something(:\n   pass\n'
+        with pytest.raises(ansible.errors.AnsibleError) as exec_info:
+            recursive_finder(name, os.path.join(ANSIBLE_LIB, 'modules', 'system', 'fake_module.py'), data, *finder_containers)
+        assert 'Unable to import fake_module due to invalid syntax' in str(exec_info.value)
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — finder_containers
+```
+def finder_containers():
+    FinderContainers = namedtuple('FinderContainers', ['py_module_names', 'py_module_cache', 'zf'])
+
+    py_module_names = set((('ansible', '__init__'), ('ansible', 'module_utils', '__init__')))
+    # py_module_cache = {('__init__',): b''}
+    py_module_cache = {}
+
+    zipoutput = BytesIO()
+    zf = zipfile.ZipFile(zipoutput, mode='w', compression=zipfile.ZIP_STORED)
+    # zf.writestr('ansible/__init__.py', b'')
+
+    return FinderContainers(py_module_names, py_module_cache, zf)
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — TestRecursiveFinder
+```
+class TestRecursiveFinder(object):
+    def test_no_module_utils(self, finder_containers):
+        ...
+    def test_module_utils_with_syntax_error(self, finder_containers):
+        ...
+    def test_module_utils_with_identation_error(self, finder_containers):
+        ...
+    def test_from_import_toplevel_package(self, finder_containers, mocker):
+        ...
+    def test_from_import_toplevel_module(self, finder_containers, mocker):
+        ...
+    def test_from_import_six(self, finder_containers):
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### lib/ansible/executor/module_common.py — ModuleInfo
+```
+class ModuleInfo:
+    def __init__(self, name, paths):
+        self.py_src = False
+        self.pkg_dir = False
+        path = None
+
+        if imp is None:
+            # don't pretend this is a top-level module, prefix the rest of the namespace
+            self._info = info = importlib.machinery.PathFinder.find_spec('ansible.module_utils.' + name, paths)
+            if info is not None:
+                self.py_src = os.path.splitext(info.origin)[1] in importlib.machinery.SOURCE_SUFFIXES
+                self.pkg_dir = info.origin.endswith('/__init__.py')
+                path = info.origin
+            else:
+                raise ImportError("No module named '%s'" % name)
+        else:
+            self._info = info = imp.find_module(name, paths)
+            self.py_src = info[2][2] == imp.PY_SOURCE
+            self.pkg_dir = info[2][2] == imp.PKG_DIRECTORY
+            if self.pkg_dir:
+                path = os.path.join(info[1], '__init__.py')
+            else:
+                path = info[1]
+
+        self.path = path
+
+    def get_source(self):
+        if imp and self.py_src:
+            try:
+                return self._info[0].read()
+            finally:
+                self._info[0].close()
+        return _slurp(self.path)
+
+    def __repr__(self):
+        return 'ModuleInfo: py_src=%s, pkg_dir=%s, path=%s' % (self.py_src, self.pkg_dir, self.path)
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — <module>
+```
+# (c) 2017, Toshio Kuratomi <tkuratomi@ansible.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 20-21 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @20) …
+import os
+import pytest
+import zipfile
+
+from collections import namedtuple
+from io import BytesIO
+
+import ansible.errors
+
+from ansible.executor.module_common import recursive_finder
+from ansible.module_utils.six import PY2
+# … lines 33-105 elided by DevLoops (extracted as separate symbols: MODULE_UTILS_BASIC_IMPORTS [constant] @35, MODULE_UTILS_BASIC_FILES [constant] @68, ONLY_BASIC_IMPORT [constant] @98, ONLY_BASIC_FILE [constant] @101, ANSIBLE_LIB [constant] @103) …
+@pytest.fixture
+# … lines 107-208 elided by DevLoops (extracted as separate symbols: finder_containers [FunctionDef] @107, TestRecursiveFinder [ClassDef] @121, test_no_module_utils [FunctionDef] @122, test_module_utils_with_syntax_error [FunctionDef] @130, test_module_utils_with_identation_error [FunctionDef] @137, test_from_import_toplevel_package [FunctionDef] @144, test_from_import_toplevel_module [FunctionDef] @165, test_from_import_six [FunctionDef] @183, +2 more) …
+```
+
+### test/lib/ansible_test/_internal/import_analysis.py — __init__
+```
+def __init__(self, path, module_utils):
+        """Return a list of module_utils imports found in the specified source file.
+        :type path: str
+        :type module_utils: set[str]
+        """
+        self.path = path
+        self.module_utils = module_utils
+        self.imports = set()
+
+        # implicitly import parent package
+
+        if path.endswith('/__init__.py'):
+            path = os.path.split(path)[0]
+
+        if path.startswith('lib/ansible/module_utils/'):
+            package = os.path.split(path)[0].replace('/', '.')[4:]
+
+            if package != 'ansible.module_utils' and package not in VIRTUAL_PACKAGES:
+                self.add_import(package, 0)
+```
+
+### lib/ansible/executor/module_common.py — visit_Import
+```
+def visit_Import(self, node):
+        """
+        Handle import ansible.module_utils.MODLIB[.MODLIBn] [as asname]
+
+        We save these as interesting submodules when the imported library is in ansible.module_utils
+        or ansible.collections
+        """
+        for alias in node.names:
+            if (alias.name.startswith('ansible.module_utils.') or
+                    alias.name.startswith('ansible_collections.')):
+                py_mod = tuple(alias.name.split('.'))
+                self.submodules.add(py_mod)
+        self.generic_visit(node)
+```
+
+### lib/ansible/executor/module_common.py — _add_module_to_zip
+```
+def _add_module_to_zip(zf, remote_module_fqn, b_module_data):
+    """Add a module from ansible or from an ansible collection into the module zip"""
+    module_path_parts = remote_module_fqn.split('.')
+
+    # Write the module
+    module_path = '/'.join(module_path_parts) + '.py'
+    zf.writestr(module_path, b_module_data)
+
+    # Write the __init__.py's necessary to get there
+    if module_path_parts[0] == 'ansible':
+        # The ansible namespace is setup as part of the module_utils setup...
+        start = 2
+        existing_paths = frozenset()
+    else:
+        # ... but ansible_collections and other toplevels are not
+        start = 1
+        existing_paths = frozenset(zf.namelist())
+
+    for idx in range(start, len(module_path_parts)):
+        package_path = '/'.join(module_path_parts[:idx]) + '/__init__.py'
+        # If a collections module uses module_utils from a collection then most packages will have already been added by recursive_finder.
+        if package_path in existing_paths:
+            continue
+        # Note: We don't want to include more than one ansible module in a payload at this time
+        # so no need to fill the __init__.py with namespace code
+        zf.writestr(package_path, b'')
+```
+
+### test/lib/ansible_test/_internal/import_analysis.py — <module>
+```
+"""Analyze python import statements."""
+from __future__ import (absolute_import, division, print_function)
+# … lines 3-4 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @3) …
+import ast
+import os
+
+from . import types as t
+
+from .io import (
+    read_binary_file,
+)
+
+from .util import (
+    display,
+    ApplicationError,
+    is_subdir,
+)
+
+from .data import (
+    data_context,
+)
+# … lines 23-303 elided by DevLoops (extracted as separate symbols: VIRTUAL_PACKAGES [constant] @24, get_python_module_utils_imports [FunctionDef] @29, get_python_module_utils_name [FunctionDef] @130, enumerate_module_utils [FunctionDef] @150, extract_python_module_utils_imports [FunctionDef] @167, get_import_path [FunctionDef] @191, ModuleUtilFinder [ClassDef] @210, __init__ [FunctionDef] @212, +5 more) …
+```
+
+### lib/ansible/executor/module_common.py — <module>
+```
+# (c) 2013-2014, Michael DeHaan <michael.dehaan@gmail.com>
+# (c) 2015 Toshio Kuratomi <tkuratomi@ansible.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 21-22 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @21) …
+import ast
+import base64
+import datetime
+import json
+import os
+import shlex
+import zipfile
+import re
+import pkgutil
+from ast import AST, Import, ImportFrom
+from io import BytesIO
+
+from ansible.release import __version__, __author__
+from ansible import constants as C
+from ansible.errors import AnsibleError
+from ansible.executor.interpreter_discovery import InterpreterDiscoveryRequiredError
+from ansible.executor.powershell import module_manifest as ps_manifest
+from ansible.module_utils.common.json import AnsibleJSONEncoder
+from ansible.module_utils.common.text.converters import to_bytes, to_text, to_native
+from ansible.plugins.loader import module_utils_loader
+from ansible.utils.collection_loader._collection_finder import _get_collection_metadata, AnsibleCollectionRef
+
+# Must import strategy and use write_locks from there
+# If we import write_locks directly then we end up binding a
+# variable to the object and then it never gets updated.
+from ansible.executor import action_write_locks
+
+from ansible.utils.display import Display
+
+try:
+    import importlib.util
+    import importlib.machinery
+    imp = None
+except ImportError:
+    import imp
+
+# if we're on a Python that doesn't have FNFError, redefine it as IOError (since that's what we'll see)
+try:
+    FileNotFoundError
+except NameError:
+    FileNotFoundError = IOError
+# … lines 65-82 elided by DevLoops (extracted as separate symbols: display [variable] @66, REPLACER [constant] @68, REPLACER_VERSION [constant] @69, REPLACER_COMPLEX [constant] @70, REPLACER_WINDOWS [constant] @71, REPLACER_JSONARGS [constant] @72, REPLACER_SELINUX [constant] @73, ENCODING_STRING [constant] @75, +2 more) …
+# ******************************************************************************
+# … lines 84-406 elided by DevLoops (extracted as separate symbols: ANSIBALLZ_TEMPLATE [constant] @85, ANSIBALLZ_COVERAGE_TEMPLATE [constant] @336, ANSIBALLZ_COVERAGE_CHECK_TEMPLATE [constant] @365, ANSIBALLZ_RLIMIT_TEMPLATE [constant] @379, _strip_comments [FunctionDef] @396) …
+if C.DEFAULT_KEEP_REMOTE_FILES:
+    # Keep comments when KEEP_REMOTE_FILES is set.  That way users will see
+    # the comments with some nice usage instructions
+    ACTIVE_ANSIBALLZ_TEMPLATE = ANSIBALLZ_TEMPLATE
+else:
+    # ANSIBALLZ_TEMPLATE stripped of comments for smaller over the wire size
+    ACTIVE_ANSIBALLZ_TEMPLATE = _strip_comments(ANSIBALLZ_TEMPLATE)
+# … lines 414-1402 elided by DevLoops (extracted as separate symbols: site_packages [variable] @415, CORE_LIBRARY_PATH_RE [constant] @419, COLLECTION_PATH_RE [constant] @420, NEW_STYLE_PYTHON_MODULE_RE [constant] @422, ModuleDepFinder [ClassDef] @442, __init__ [FunctionDef] @444, generic_visit [FunctionDef] @474, visit [variable] @489, +21 more) …
+```
+
+### test/lib/ansible_test/_internal/import_analysis.py — is_module_util_name
+```
+def is_module_util_name(name):  # type: (str) -> bool
+        """Return True if the given name is a module_util name for the content under test. External module_utils are ignored."""
+        if data_context().content.is_ansible and name.startswith('ansible.module_utils.'):
+            return True
+
+        if data_context().content.collection and name.startswith('ansible_collections.%s.plugins.module_utils.' % data_context().content.collection.full_name):
+            return True
+
+        return False
+```
+
+### test/lib/ansible_test/_internal/import_analysis.py — add_import
+```
+def add_import(self, name, line_number):
+        """
+        :type name: str
+        :type line_number: int
+        """
+        import_name = name
+
+        while self.is_module_util_name(name):
+            if name in self.module_utils:
+                if name not in self.imports:
+                    display.info('%s:%d imports module_utils: %s' % (self.path, line_number, name), verbosity=5)
+                    self.imports.add(name)
+
+                return  # duplicate imports are ignored
+
+            name = '.'.join(name.split('.')[:-1])
+
+        if is_subdir(self.path, data_context().content.test_path):
+            return  # invalid imports in tests are ignored
+
+        # Treat this error as a warning so tests can be executed as best as possible.
+        # This error should be detected by unit or integration tests.
+        display.warning('%s:%d Invalid module_utils import: %s' % (self.path, line_number, import_name))
+```
+
+### lib/ansible/executor/module_common.py — generic_visit
+```
+def generic_visit(self, node):
+        """Overridden ``generic_visit`` that makes some assumptions about our
+        use case, and improves performance by calling visitors directly instead
+        of calling ``visit`` to offload calling visitors.
+        """
+        visit_map = self._visit_map
+        generic_visit = self.generic_visit
+        for field, value in ast.iter_fields(node):
+            if isinstance(value, list):
+                for item in value:
+                    if isinstance(item, (Import, ImportFrom)):
+                        visit_map[item.__class__](item)
+                    elif isinstance(item, AST):
+                        generic_visit(item)
+```
+
+### lib/ansible/executor/module_common.py — visit
+```
+visit = generic_visit
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- docs/docsite/rst/dev_guide/developing_program_flow_modules.rst `<module>`
+- test/lib/ansible_test/_internal/import_analysis.py `get_python_module_utils_imports`
+- test/lib/ansible_test/_internal/import_analysis.py `visit_ImportFrom`
+- test/lib/ansible_test/_internal/import_analysis.py `add_imports`
+- lib/ansible/module_utils/basic.py `<module>`
+- lib/ansible/executor/module_common.py `modify_module`
+- test/lib/ansible_test/_internal/import_analysis.py `visit_Import`
+
+## Your changes
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff:
+
+diff --git a/lib/ansible/executor/module_common.py b/lib/ansible/executor/module_common.py
+index 7f75e9a..203c582 100644
+--- a/lib/ansible/executor/module_common.py
++++ b/lib/ansible/executor/module_common.py
+@@ -717,7 +717,45 @@ sys.modules['{0}'] = mod
+         return self._shim_src
+ 
+ 
+-def recursive_finder(name, module_fqn, data, py_module_names, py_module_cache, zf):
++def recursive_finder(name, module_fqn, module_data, zf):
++    """
++    Using ModuleDepFinder, make sure we have all of the module_utils files that
++    the module and its module_utils files needs.
++    :arg name: Short name of the python module we're examining
++    :arg module_fqn: Fully qualified name of the python module we're scanning
++    :arg module_data: The source code (bytes) of the python module we're scanning
++    :arg zf: An open :python:class:`zipfile.ZipFile` object that holds the Ansible module payload
++        which we're assembling
++    """
++    # py_module_cache maps python module names to a tuple of the code in the module
++    # and the pathname to the module.
++    # Here we pre-load it with modules which we create without bothering to
++    # read from actual files (In some cases, these need to differ from what ansible
++    # ships because they're namespace packages in the module)
++    py_module_cache = {
++        ('ansible', '__init__',): (
++            b'from pkgutil import extend_path\n'
++            b'__path__=extend_path(__path__,__name__)\n'
++            b'__version__="' + to_bytes(__version__) +
++            b'"\n__author__="' + to_bytes(__author__) + b'"\n',
++            'ansible/__init__.py'),
++        ('ansible', 'module_utils', '__init__',): (
++            b'from pkgutil import extend_path\n'
++            b'__path__=extend_path(__path__,__name__)\n',
++            'ansible/module_utils/__init__.py')}
++
++    # py_module_names keeps track of which modules we've already scanned for
++    # module_util dependencies (and already written into the zipfile)
++    py_module_names = set()
++    for py_module_name in sorted(py_module_cache):
++        file_data, filename = py_module_cache[py_module_name]
++        zf.writestr(filename, file_data)
++        py_module_names.add(py_module_name)
++
++    _recursive_finder(name, module_fqn, module_data, py_module_names, py_module_cache, zf)
++
++
++def _recursive_finder(name, module_fqn, data, py_module_names, py_module_cache, zf):
+     """
+     Using ModuleDepFinder, make sure we have all of the module_utils files that
+     the module and its module_utils files needs.
+@@ -938,8 +976,8 @@ def recursive_finder(name, module_fqn, data, py_module_names, py_module_cache, z
+ 
+     for py_module_file in unprocessed_py_module_names:
+         next_fqn = '.'.join(py_module_file)
+-        recursive_finder(py_module_file[-1], next_fqn, py_module_cache[py_module_file][0],
+-                         py_module_names, py_module_cache, zf)
++        _recursive_finder(py_module_file[-1], next_fqn, py_module_cache[py_module_file][0],
++                          py_module_names, py_module_cache, zf)
+         # Save memory; the file won't have to be read again for this ansible module.
+         del py_module_cache[py_module_file]
+ 
+@@ -1060,7 +1098,6 @@ def _find_module_utils(module_name, b_module_data, module_path, module_args, tas
+         return b_module_data, module_style, shebang
+ 
+     output = BytesIO()
+-    py_module_names = set()
+ 
+     try:
+         remote_module_fqn = _get_ansible_module_fqn(module_path)
+@@ -1118,37 +1155,9 @@ def _find_module_utils(module_name, b_module_data, module_path, module_args, tas
+                     zipoutput = BytesIO()
+                     zf = zipfile.ZipFile(zipoutput, mode='w', compression=compression_method)
+ 
+-                    # py_module_cache maps python module names to a tuple of the code in the module
+-                    # and the pathname to the module.  See the recursive_finder() documentation for
+-                    # more info.
+-                    # Here we pre-load it with modules which we create without bothering to
+-                    # read from actual files (In some cases, these need to differ from what ansible
+-                    # ships because they're namespace packages in the module)
+-                    py_module_cache = {
+-                        ('ansible', '__init__',): (
+-                            b'from pkgutil import extend_path\n'
+-                            b'__path__=extend_path(__path__,__name__)\n'
+-                            b'__version__="' + to_bytes(__version__) +
+-                            b'"\n__author__="' + to_bytes(__author__) + b'"\n',
+-                            'ansible/__init__.py'),
+-                        ('ansible', 'module_utils', '__init__',): (
+-                            b'from pkgutil import extend_path\n'
+-                            b'__path__=extend_path(__path__,__name__)\n',
+-                            'ansible/module_utils/__init__.py')}
+-
+-                    for (py_module_name, (file_data, filename)) in py_module_cache.items():
+-                        zf.writestr(filename, file_data)
+-                        # py_module_names keeps track of which modules we've already scanned for
+-                        # module_util dependencies
+-                        py_module_names.add(py_module_name)
+-
+-                    # Returning the ast tree is a temporary hack.  We need to know if the module has
+-                    # a main() function or not as we are deprecating new-style modules without
+-                    # main().  Because parsing the ast is expensive, return it from recursive_finder
+-                    # instead of reparsing.  Once the deprecation is over and we remove that code,
+-                    # also remove returning of the ast tree.
+-                    recursive_finder(module_name, remote_module_fqn, b_module_data, py_module_names,
+-                                     py_module_cache, zf)
++                    # recursive_finder writes the base ansible package inits plus every
++                    # module_utils file the module needs into the zipfile
++                    recursive_finder(module_name, remote_module_fqn, b_module_data, zf)
+ 
+                     display.debug('ANSIBALLZ: Writing module into payload')
+                     _add_module_to_zip(zf, remote_module_fqn, b_module_data)
+
+
+## Tests and fixtures of the repository
+
+These pieces of the repository's own tests, fixtures and test helpers were gathered for what you changed. They show how this repository builds the objects its tests work on.
+
+### test/units/executor/module_common/test_recursive_finder.py — test_from_import_toplevel_module (starts at line 165)
+```
+def test_from_import_toplevel_module(self, finder_containers, mocker):
+        module_utils_data = b'# License\ndef do_something():\n    pass\n'
+        mi_mock = mocker.patch('ansible.executor.module_common.ModuleInfo')
+        mi_inst = mi_mock()
+        mi_inst.pkg_dir = False
+        mi_inst.py_src = True
+        mi_inst.path = '/path/to/ansible/module_utils/foo.py'
+        mi_inst.get_source.return_value = module_utils_data
+
+        name = 'ping'
+        data = b'#!/usr/bin/python\nfrom ansible.module_utils import foo'
+        recursive_finder(name, os.path.join(ANSIBLE_LIB, 'modules', 'system', 'ping.py'), data, *finder_containers)
+        mocker.stopall()
+
+        assert finder_containers.py_module_names == set((('ansible', 'module_utils', 'foo',),)).union(ONLY_BASIC_IMPORT)
+        assert finder_containers.py_module_cache == {}
+        assert frozenset(finder_containers.zf.namelist()) == frozenset(('ansible/module_utils/foo.py',)).union(ONLY_BASIC_FILE)
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — test_from_import_toplevel_package (starts at line 144)
+```
+def test_from_import_toplevel_package(self, finder_containers, mocker):
+        if PY2:
+            module_utils_data = b'# License\ndef do_something():\n    pass\n'
+        else:
+            module_utils_data = u'# License\ndef do_something():\n    pass\n'
+        mi_mock = mocker.patch('ansible.executor.module_common.ModuleInfo')
+        mi_inst = mi_mock()
+        mi_inst.pkg_dir = True
+        mi_inst.py_src = False
+        mi_inst.path = '/path/to/ansible/module_utils/foo/__init__.py'
+        mi_inst.get_source.return_value = module_utils_data
+
+        name = 'ping'
+        data = b'#!/usr/bin/python\nfrom ansible.module_utils import foo'
+        recursive_finder(name, os.path.join(ANSIBLE_LIB, 'modules', 'system', 'ping.py'), data, *finder_containers)
+        mocker.stopall()
+
+        assert finder_containers.py_module_names == set((('ansible', 'module_utils', 'foo', '__init__'),)).union(ONLY_BASIC_IMPORT)
+        assert finder_containers.py_module_cache == {}
+        assert frozenset(finder_containers.zf.namelist()) == frozenset(('ansible/module_utils/foo/__init__.py',)).union(ONLY_BASIC_FILE)
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — TestRecursiveFinder (starts at line 121)
+```
+class TestRecursiveFinder(object):
+    def test_no_module_utils(self, finder_containers):
+        ...
+    def test_module_utils_with_syntax_error(self, finder_containers):
+        ...
+    def test_module_utils_with_identation_error(self, finder_containers):
+        ...
+    def test_from_import_toplevel_package(self, finder_containers, mocker):
+        ...
+    def test_from_import_toplevel_module(self, finder_containers, mocker):
+        ...
+    def test_from_import_six(self, finder_containers):
+        ...
+    def test_import_six(self, finder_containers):
+        ...
+    def test_import_six_from_many_submodules(self, finder_containers):
+        ...
+```
+
+### test/integration/targets/win_module_utils/tasks/main.yml — <module> (starts at line 1)
+```
+- name: call old WANTS_JSON module
+  legacy_only_old_way:
+  register: old_way
+
+- assert:
+    that:
+    - old_way.data == 'success'
+
+- name: call module with only legacy requires
+  legacy_only_new_way:
+  register: new_way
+
+- assert:
+    that:
+    - new_way.data == 'success'
+
+- name: call old WANTS_JSON module with windows line endings
+  legacy_only_old_way_win_line_ending:
+  register: old_way_win
+
+- assert:
+    that:
+    - old_way_win.data == 'success'
+
+- name: call module with only legacy requires and windows line endings
+  legacy_only_new_way_win_line_ending:
+  register: new_way_win
+
+- assert:
+    that:
+    - new_way_win.data == 'success'
+
+- name: call module with local module_utils
+  uses_local_utils:
+  register: local_utils
+
+- assert:
+    that:
+    - local_utils.data == "ValueFromCustomFunction"
+
+- name: call module that imports bogus Ansible-named module_utils
+  uses_bogus_utils:
+  ignore_errors: true
+  register: bogus_utils
+
+- assert:
+    that:
+    - bogus_utils is failed
+    - bogus_utils.msg is search("Could not find")
+
+- name: call module that imports module_utils with further imports
+  recursive_requires:
+  register: recursive_requires
+  vars:
+    # Our coverage runner does not work with recursive required. This is a limitation on PowerShell so we need to
+    # disable coverage for this task
+    _ansible_coverage_remote_output: ''
+
+- assert:
+    that:
+    - 'recursive_requires.value == "Get-Test3: 2: Get-Test2, 1: Get-Test1, 3: Get-NewTest3"'
+
+- name: call module with C# reference
+  csharp_util:
+  register: csharp_res
+
+- name: assert call module with C# reference
+  assert:
+    that:
+    - not csharp_res is failed
+    - csharp_res.res == '{"a":"a","b":1}'
+```
+
+### test/integration/targets/win_module_utils/library/recursive_requires.ps1 — <module>
+```
+#!powershell
+
+#Requires -Module Ansible.ModuleUtils.Legacy
+#Requires -Module Ansible.ModuleUtils.Recursive3
+#Requires -Version 2
+
+$ErrorActionPreference = "Stop"
+
+$result = @{
+    changed = $false
+    value = Get-Test3
+}
+Exit-Json -obj $result
+
+```
+
+### lib/ansible/executor/module_common.py — recursive_finder
+```
+def recursive_finder(name, module_fqn, module_data, zf):
+    """
+    Using ModuleDepFinder, make sure we have all of the module_utils files that
+    the module and its module_utils files needs.
+    :arg name: Short name of the python module we're examining
+    :arg module_fqn: Fully qualified name of the python module we're scanning
+    :arg module_data: The source code (bytes) of the python module we're scanning
+    :arg zf: An open :python:class:`zipfile.ZipFile` object that holds the Ansible module payload
+        which we're assembling
+    """
+    # py_module_cache maps python module names to a tuple of the code in the module
+    # and the pathname to the module.
+    # Here we pre-load it with modules which we create without bothering to
+    # read from actual files (In some cases, these need to differ from what ansible
+    # ships because they're namespace packages in the module)
+    py_module_cache = {
+        ('ansible', '__init__',): (
+            b'from pkgutil import extend_path\n'
+            b'__path__=extend_path(__path__,__name__)\n'
+            b'__version__="' + to_bytes(__version__) +
+            b'"\n__author__="' + to_bytes(__author__) + b'"\n',
+            'ansible/__init__.py'),
+        ('ansible', 'module_utils', '__init__',): (
+            b'from pkgutil import extend_path\n'
+            b'__path__=extend_path(__path__,__name__)\n',
+            'ansible/module_utils/__init__.py')}
+
+    # py_module_names keeps track of which modules we've already scanned for
+    # module_util dependencies (and already written into the zipfile)
+    py_module_names = set()
+    for py_module_name in sorted(py_module_cache):
+        file_data, filename = py_module_cache[py_module_name]
+        zf.writestr(filename, file_data)
+        py_module_names.add(py_module_name)
+
+    _recursive_finder(name, module_fqn, module_data, py_module_names, py_module_cache, zf)
+```
+
+### lib/ansible/executor/module_common.py — _recursive_finder
+```
+def _recursive_finder(name, module_fqn, data, py_module_names, py_module_cache, zf):
+    """
+    Using ModuleDepFinder, make sure we have all of the module_utils files that
+    the module and its module_utils files needs.
+    :arg name: Name of the python module we're examining
+    :arg module_fqn: Fully qualified name of the python module we're scanning
+    :arg py_module_names: set of the fully qualified module names represented as a tuple of their
+        FQN with __init__ appended if the module is also a python package).  Presence of a FQN in
+        this set means that we've already examined it for module_util deps.
+    :arg py_module_cache: map python module names (represented as a tuple of their FQN with __init__
+        appended if the module is also a python package) to a tuple of the code in the module and
+        the pathname the module would have inside of a Python toplevel (like site-packages)
+    :arg zf: An open :python:class:`zipfile.ZipFile` object that holds the Ansible module payload
+        which we're assembling
+    """
+    # Parse the module and find the imports of ansible.module_utils
+    try:
+        tree = compile(data, '<unknown>', 'exec', ast.PyCF_ONLY_AST)
+    except (SyntaxError, IndentationError) as e:
+        raise AnsibleError("Unable to import %s due to %s" % (name, e.msg))
+
+    finder = ModuleDepFinder(module_fqn)
+    finder.visit(tree)
+
+    #
+    # Determine what imports that we've found are modules (vs class, function.
+    # variable names) for packages
+    #
+    module_utils_paths = [p for p in module_utils_loader._get_paths(subdirs=False) if os.path.isdir(p)]
+    # FIXME: Do we still need this?  It feels like module-utils_loader should include
+    # _MODULE_UTILS_PATH
+    module_utils_paths.append(_MODULE_UTILS_PATH)
+
+    normalized_modules = set()
+    # Loop through the imports that we've found to normalize them
+    # Exclude paths that match with paths we've already processed
+    # (Have to exclude them a second time once the paths are processed)
+
+    for py_module_name in finder.submodules.difference(py_module_names):
+        module_info = None
+
+        if py_module_name[0:3] == ('ansible', 'module_utils', 'six'):
+            # Special case the python six library because it messes with the
+            # import process in an incompatible way
+            module_info = ModuleInfo('six', module_utils_paths)
+            py_module_name = ('ansible', 'module_utils', 'six')
+            idx = 0
+        elif py_module_name[0:3] == ('ansible', 'module_utils', '_six'):
+            # Special case the python six library because it messes with the
+            # import process in an incompatible way
+            module_info = ModuleInfo('_six', [os.path.join(p, 'six') for p in module_utils_paths])
+            py_module_name = ('ansible', 'module_utils', 'six', '_six')
+            idx = 0
+        elif py_module_name[0] == 'ansible_collections':
+            # FIXME (nitz): replicate module name resolution like below for granular imports
+            for idx in (1, 2):
+                if len(py_module_name) < idx:
+                    break
+                try:
+                    # this is a collection-hosted MU; look it up with pkgutil.get_data()
+                    module_info = CollectionModuleInfo(py_module_name[-idx], '.'.join(py_module_name[:-idx]))
+                    break
+                except ImportError:
+                    continue
+        elif py_module_name[0:2] == ('ansible', 'module_utils'):
+            # Need to remove ansible.module_utils because PluginLoader may find different paths
+            # for us to look in
+            relative_module_utils_dir = py_module_name[2:]
+            # Check whether either the last or the second to last identifier is
+            # a module name
+            for idx in (1, 2):
+                if len(relative_module_utils_dir) < idx:
+                    break
+                try:
+                    module_info = ModuleInfo(py_module_name[-idx],
+                                             [os.path.join(p, *relative_module_utils_dir[:-idx]) for p in module_utils_paths])
+                    break
+                except ImportError:
+                    # check metadata for redirect, generate stub if present
+                    try:
+                        module_info = InternalRedirectModuleInfo(py_module_name[-idx],
+                                                                 '.'.join(py_module_name[:(None if idx == 1 else -1)]))
+                        break
+                    except ImportError:
+                        continue
+        else:
+            # If we get here, it's because of a bug in ModuleDepFinder.  If we get a reproducer we
+            # should then fix ModuleDepFinder
+            display.warning('ModuleDepFinder improperly found a non-module_utils import %s'
+                            % [py_module_name])
+            continue
+
+        # Could not find the module.  Construct a helpful error message.
+        if module_info is None:
+            msg = ['Could not find imported module support code for %s.  Looked for' % (name,)]
+            if idx == 2:
+                msg.append('either %s.py or %s.py' % (py_module_name[-1], py_module_name[-2]))
+            else:
+                msg.append(py_module_name[-1])
+            raise AnsibleError(' '.join(msg))
+
+        if isinstance(module_info, CollectionModuleInfo):
+            if idx == 2:
+                # We've determined that the last portion was an identifier and
+                # thus, not part of the module name
+                py_module_name = py_module_name[:-1]
+
+            # HACK: maybe surface collection dirs in here and use existing find_module code?
+            normalized_name = py_module_name
+            normalized_data = module_info.get_source()
+            normalized_path = os.path.join(*py_module_name)
+            py_module_cache[normalized_name] = (normalized_data, normalized_path)
+            normalized_modules.add(normalized_name)
+
+            # HACK: walk back up the package hierarchy to pick up package inits; this won't do the right thing
+            # for actual packages yet...
+            accumulated_pkg_name = []
+            for pkg in py_module_name[:-1]:
+                accumulated_pkg_name.append(pkg)  # we're accumulating this across iterations
+                normalized_name = tuple(accumulated_pkg_name[:] + ['__init__'])  # extra machinations to get a hashable type (list is not)
+                if normalized_name not in py_module_cache:
+                    normalized_path = os.path.join(*accumulated_pkg_name)
+                    # HACK: possibly preserve some of the actual package file contents; problematic for extend_paths and others though?
+                    normalized_data = ''
+                    py_module_cache[normalized_name] = (normalized_data, normalized_path)
+                    normalized_modules.add(normalized_name)
+
+        else:
+            # Found a byte compiled file rather than source.  We cannot send byte
+            # compiled over the wire as the python version might be different.
+            # imp.find_module seems to prefer to return source packages so we just
+            # error out if imp.find_module returns byte compiled files (This is
+            # fragile as it depends on undocumented imp.find_module behaviour)
+            if not module_info.pkg_dir and not module_info.py_src:
+                msg = ['Could not find python source for imported module support code for %s.  Looked for' % name]
+                if idx == 2:
+                    msg.append('either %s.py or %s.py' % (py_module_name[-1], py_module_name[-2]))
+                else:
+                    msg.append(py_module_name[-1])
+                raise AnsibleError(' '.join(msg))
+
+            if idx == 2:
+                # We've determined that the last portion was an identifier and
+                # thus, not part of the module name
+                py_module_name = py_module_name[:-1]
+
+            # If not already processed then we've got work to do
+            # If not in the cache, then read the file into the cache
+            # We already have a file handle for the module open so it makes
+            # sense to read it now
+            if py_module_name not in py_module_cache:
+                if module_info.pkg_dir:
+                    # Read the __init__.py instead of the module file as this is
+                    # a python package
+                    normalized_name = py_module_name + ('__init__',)
+                    if normalized_name not in py_module_names:
+                        normalized_data = module_info.get_source()
+                        py_module_cache[normalized_name] = (normalized_data, module_info.path)
+                        normalized_modules.add(normalized_name)
+                else:
+                    normalized_name = py_module_name
+                    if normalized_name not in py_module_names:
+                        normalized_data = module_info.get_source()
+                        py_module_cache[normalized_name] = (normalized_data, module_info.path)
+                        normalized_modules.add(normalized_name)
+
+                #
+                # Make sure that all the packages that this module is a part of
+                # are also added
+                #
+                for i in range(1, len(py_module_name)):
+                    py_pkg_name = py_module_name[:-i] + ('__init__',)
+                    if py_pkg_name not in py_module_names:
+                        # Need to remove ansible.module_utils because PluginLoader may find
+                        # different paths for us to look in
+                        relative_module_utils = py_pkg_name[2:]
+                        pkg_dir_info = ModuleInfo(relative_module_utils[-1],
+                                                  [os.path.join(p, *relative_module_utils[:-1]) for p in module_utils_paths])
+                        normalized_modules.add(py_pkg_name)
+                        py_module_cache[py_pkg_name] = (pkg_dir_info.get_source(), pkg_dir_info.path)
+
+    # FIXME: Currently the AnsiBallZ wrapper monkeypatches module args into a global
+    # variable in basic.py.  If a module doesn't import basic.py, then the AnsiBallZ wrapper will
+    # traceback when it tries to monkypatch.  So, for now, we have to unconditionally include
+    # basic.py.
+    #
+    # In the future we need to change the wrapper to monkeypatch the args into a global variable in
+    # their own, separate python module.  That way we won't require basic.py.  Modules which don't
+    # want basic.py can import that instead.  AnsibleModule will need to change to import the vars
+    # from the separate python module and mirror the args into its global variable for backwards
+    # compatibility.
+    if ('ansible', 'module_utils', 'basic',) not in py_module_names:
+        pkg_dir_info = ModuleInfo('basic', module_utils_paths)
+        normalized_modules.add(('ansible', 'module_utils', 'basic',))
+        py_module_cache[('ansible', 'module_utils', 'basic',)] = (pkg_dir_info.get_source(), pkg_dir_info.path)
+    # End of AnsiballZ hack
+
+    #
+    # iterate through all of the ansible.module_utils* imports that we haven't
+    # already checked for new imports
+    #
+
+    # set of modules that we haven't added to the zipfile
+    unprocessed_py_module_names = normalized_modules.difference(py_module_names)
+
+    for py_module_name in unprocessed_py_module_names:
+
+        py_module_path = os.path.join(*py_module_name)
+        py_module_file_name = '%s.py' % py_module_path
+
+        zf.writestr(py_module_file_name, py_module_cache[py_module_name][0])
+        mu_file = to_text(py_module_cache[py_module_name][1], errors='surrogate_or_strict')
+        display.vvvvv("Using module_utils file %s" % mu_file)
+
+    # Add the names of the files we're scheduling to examine in the loop to
+    # py_module_names so that we don't re-examine them in the next pass
+    # through recursive_finder()
+    py_module_names.update(unprocessed_py_module_names)
+
+    for py_module_file in unprocessed_py_module_names:
+        next_fqn = '.'.join(py_module_file)
+        _recursive_finder(py_module_file[-1], next_fqn, py_module_cache[py_module_file][0],
+                          py_module_names, py_module_cache, zf)
+        # Save memory; the file won't have to be read again for this ansible module.
+        del py_module_cache[py_module_file]
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — ONLY_BASIC_IMPORT
+```
+ONLY_BASIC_IMPORT = frozenset((('ansible', '__init__'),
+                               ('ansible', 'module_utils', '__init__'),
+                               ('ansible', 'module_utils', 'basic',),))
+```
+
+### test/units/executor/module_common/test_recursive_finder.py — ONLY_BASIC_FILE
+```
+ONLY_BASIC_FILE = frozenset(('ansible/module_utils/basic.py',))
+```
+
+### lib/ansible/executor/module_common.py — _find_module_utils
+```
+def _find_module_utils(module_name, b_module_data, module_path, module_args, task_vars, templar, module_compression, async_timeout, become,
+                       become_method, become_user, become_password, become_flags, environment):
+    """
+    Given the source of the module, convert it to a Jinja2 template to insert
+    module code and return whether it's a new or old style module.
+    """
+    module_substyle = module_style = 'old'
+
+    # module_style is something important to calling code (ActionBase).  It
+    # determines how arguments are formatted (json vs k=v) and whether
+    # a separate arguments file needs to be sent over the wire.
+    # module_substyle is extra information that's useful internally.  It tells
+    # us what we have to look to substitute in the module files and whether
+    # we're using module replacer or ansiballz to format the module itself.
+    if _is_binary(b_module_data):
+        module_substyle = module_style = 'binary'
+    elif REPLACER in b_module_data:
+        # Do REPLACER before from ansible.module_utils because we need make sure
+        # we substitute "from ansible.module_utils basic" for REPLACER
+        module_style = 'new'
+        module_substyle = 'python'
+        b_module_data = b_module_data.replace(REPLACER, b'from ansible.module_utils.basic import *')
+    elif NEW_STYLE_PYTHON_MODULE_RE.search(b_module_data):
+        module_style = 'new'
+        module_substyle = 'python'
+    elif REPLACER_WINDOWS in b_module_data:
+        module_style = 'new'
+        module_substyle = 'powershell'
+        b_module_data = b_module_data.replace(REPLACER_WINDOWS, b'#Requires -Module Ansible.ModuleUtils.Legacy')
+    elif re.search(b'#Requires -Module', b_module_data, re.IGNORECASE) \
+            or re.search(b'#Requires -Version', b_module_data, re.IGNORECASE)\
+            or re.search(b'#AnsibleRequires -OSVersion', b_module_data, re.IGNORECASE) \
+            or re.search(b'#AnsibleRequires -Powershell', b_module_data, re.IGNORECASE) \
+            or re.search(b'#AnsibleRequires -CSharpUtil', b_module_data, re.IGNORECASE):
+        module_style = 'new'
+        module_substyle = 'powershell'
+    elif REPLACER_JSONARGS in b_module_data:
+        module_style = 'new'
+        module_substyle = 'jsonargs'
+    elif b'WANT_JSON' in b_module_data:
+        module_substyle = module_style = 'non_native_want_json'
+
+    shebang = None
+    # Neither old-style, non_native_want_json nor binary modules should be modified
+    # except for the shebang line (Done by modify_module)
+    if module_style in ('old', 'non_native_want_json', 'binary'):
+        return b_module_data, module_style, shebang
+
+    output = BytesIO()
+
+    try:
+        remote_module_fqn = _get_ansible_module_fqn(module_path)
+    except ValueError:
+        # Modules in roles currently are not found by the fqn heuristic so we
+        # fallback to this.  This means that relative imports inside a module from
+        # a role may fail.  Absolute imports should be used for future-proofness.
+        # People should start writing collections instead of modules in roles so we
+        # may never fix this
+        display.debug('ANSIBALLZ: Could not determine module FQN')
+        remote_module_fqn = 'ansible.modules.%s' % module_name
+
+    if module_substyle == 'python':
+        params = dict(ANSIBLE_MODULE_ARGS=module_args,)
+        try:
+            python_repred_params = repr(json.dumps(params, cls=AnsibleJSONEncoder, vault_to_text=True))
+        except TypeError as e:
+            raise AnsibleError("Unable to pass options to module, they must be JSON serializable: %s" % to_native(e))
+
+        try:
+            compression_method = getattr(zipfile, module_compression)
+        except AttributeError:
+            display.warning(u'Bad module compression string specified: %s.  Using ZIP_STORED (no compression)' % module_compression)
+            compression_method = zipfile.ZIP_STORED
+
+        lookup_path = os.path.join(C.DEFAULT_LOCAL_TMP, 'ansiballz_cache')
+        cached_module_filename = os.path.join(lookup_path, "%s-%s" % (module_name, module_compression))
+
+        zipdata = None
+        # Optimization -- don't lock if the module has already been cached
+        if os.path.exists(cached_module_filename):
+            display.debug('ANSIBALLZ: using cached module: %s' % cached_module_filename)
+            with open(cached_module_filename, 'rb') as module_data:
+                zipdata = module_data.read()
+        else:
+            if module_name in action_write_locks.action_write_locks:
+                display.debug('ANSIBALLZ: Using lock for %s' % module_name)
+                lock = action_write_locks.action_write_locks[module_name]
+            else:
+                # If the action plugin directly invokes the module (instead of
+                # going through a strategy) then we don't have a cross-process
+                # Lock specifically for this module.  Use the "unexpected
+                # module" lock instead
+                display.debug('ANSIBALLZ: Using generic lock for %s' % module_name)
+                lock = action_write_locks.action_write_locks[None]
+
+            display.debug('ANSIBALLZ: Acquiring lock')
+            with lock:
+                display.debug('ANSIBALLZ: Lock acquired: %s' % id(lock))
+                # Check that no other process has created this while we were
+                # waiting for the lock
+                if not os.path.exists(cached_module_filename):
+                    display.debug('ANSIBALLZ: Creating module')
+                    # Create the module zip data
+                    zipoutput = BytesIO()
+                    zf = zipfile.ZipFile(zipoutput, mode='w', compression=compression_method)
+
+                    # recursive_finder writes the base ansible package inits plus every
+                    # module_utils file the module needs into the zipfile
+                    recursive_finder(module_name, remote_module_fqn, b_module_data, zf)
+
+                    display.debug('ANSIBALLZ: Writing module into payload')
+                    _add_module_to_zip(zf, remote_module_fqn, b_module_data)
+
+                    zf.close()
+                    zipdata = base64.b64encode(zipoutput.getvalue())
+
+                    # Write the assembled module to a temp file (write to temp
+                    # so that no one looking for the file reads a partially
+                    # written file)
+                    if not os.path.exists(lookup_path):
+                        # Note -- if we have a global function to setup, that would
+                        # be a better place to run this
+                        os.makedirs(lookup_path)
+                    display.debug('ANSIBALLZ: Writing module')
+                    with open(cached_module_filename + '-part', 'wb') as f:
+                        f.write(zipdata)
+
+                    # Rename the file into its final position in the cache so
+                    # future users of this module can read it off the
+                    # filesystem instead of constructing from scratch.
+                    display.debug('ANSIBALLZ: Renaming module')
+                    os.rename(cached_module_filename + '-part', cached_module_filename)
+                    display.debug('ANSIBALLZ: Done creating module')
+
+            if zipdata is None:
+                display.debug('ANSIBALLZ: Reading module after lock')
+                # Another process wrote the file while we were waiting for
+                # the write lock.  Go ahead and read the data from disk
+                # instead of re-creating it.
+                try:
+                    with open(cached_module_filename, 'rb') as f:
+                        zipdata = f.read()
+                except IOError:
+                    raise AnsibleError('A different worker process failed to create module file. '
+                                       'Look at traceback for that process for debugging information.')
+        zipdata = to_text(zipdata, errors='surrogate_or_strict')
+
+        shebang, interpreter = _get_shebang(u'/usr/bin/python', task_vars, templar)
+        if shebang is None:
+            shebang = u'#!/usr/bin/python'
+
+        # FUTURE: the module cache entry should be invalidated if we got this value from a host-dependent source
+        rlimit_nofile = C.config.get_config_value('PYTHON_MODULE_RLIMIT_NOFILE', variables=task_vars)
+
+        if not isinstance(rlimit_nofile, int):
+            rlimit_nofile = int(templar.template(rlimit_nofile))
+
+        if rlimit_nofile:
+            rlimit = ANSIBALLZ_RLIMIT_TEMPLATE % dict(
+                rlimit_nofile=rlimit_nofile,
+            )
+        else:
+            rlimit = ''
+
+        coverage_config = os.environ.get('_ANSIBLE_COVERAGE_CONFIG')
+
+        if coverage_config:
+            coverage_output = os.environ['_ANSIBLE_COVERAGE_OUTPUT']
+
+            if coverage_output:
+                # Enable code coverage analysis of the module.
+                # This feature is for internal testing and may change without notice.
+                coverage = ANSIBALLZ_COVERAGE_TEMPLATE % dict(
+                    coverage_config=coverage_config,
+                    coverage_output=coverage_output,
+                )
+            else:
+                # Verify coverage is available without importing it.
+                # This will detect when a module would fail with coverage enabled with minimal overhead.
+                coverage = ANSIBALLZ_COVERAGE_CHECK_TEMPLATE
+        else:
+            coverage = ''
+
+        now = datetime.datetime.utcnow()
+        output.write(to_bytes(ACTIVE_ANSIBALLZ_TEMPLATE % dict(
+            zipdata=zipdata,
+            ansible_module=module_name,
+            module_fqn=remote_module_fqn,
+            params=python_repred_params,
+            shebang=shebang,
+            coding=ENCODING_STRING,
+            year=now.year,
+            month=now.month,
+            day=now.day,
+            hour=now.hour,
+            minute=now.minute,
+            second=now.second,
+            coverage=coverage,
+            rlimit=rlimit,
+        )))
+        b_module_data = output.getvalue()
+
+    elif module_substyle == 'powershell':
+        # Powershell/winrm don't actually make use of shebang so we can
+        # safely set this here.  If we let the fallback code handle this
+        # it can fail in the presence of the UTF8 BOM commonly added by
+        # Windows text editors
+        shebang = u'#!powershell'
+        # create the common exec wrapper payload and set that as the module_data
+        # bytes
+        b_module_data = ps_manifest._create_powershell_wrapper(
+            b_module_data, module_path, module_args, environment,
+            async_timeout, become, become_method, become_user, become_password,
+            become_flags, module_substyle, task_vars, remote_module_fqn
+        )
+
+    elif module_substyle == 'jsonargs':
+        module_args_json = to_bytes(json.dumps(module_args, cls=AnsibleJSONEncoder, vault_to_text=True))
+
+        # these strings could be included in a third-party module but
+        # officially they were included in the 'basic' snippet for new-style
+        # python modules (which has been replaced with something else in
+        # ansiballz) If we remove them from jsonargs-style module replacer
+        # then we can remove them everywhere.
+        python_repred_args = to_bytes(repr(module_args_json))
+        b_module_data = b_module_data.replace(REPLACER_VERSION, to_bytes(repr(__version__)))
+        b_module_data = b_module_data.replace(REPLACER_COMPLEX, python_repred_args)
+        b_module_data = b_module_data.replace(REPLACER_SELINUX, to_bytes(','.join(C.DEFAULT_SELINUX_SPECIAL_FS)))
+
+        # The main event -- substitute the JSON args string into the module
+        b_module_data = b_module_data.replace(REPLACER_JSONARGS, module_args_json)
+
+        facility = b'syslog.' + to_bytes(task_vars.get('ansible_syslog_facility', C.DEFAULT_SYSLOG_FACILITY), errors='surrogate_or_strict')
+        b_module_data = b_module_data.replace(b'syslog.LOG_USER', facility)
+
+    return (b_module_data, module_style, shebang)
+```
+
+### test/integration/targets/win_module_utils/module_utils/Ansible.ModuleUtils.Recursive2.psm1 — <module>
+```
+#Requires -Module Ansible.ModuleUtils.Recursive1
+#Requires -Module Ansible.ModuleUtils.Recursive3
+
+Function Get-Test2 {
+    <#
+    .SYNOPSIS
+    Test function
+    #>
+    return "Get-Test2, 1: $(Get-Test1), 3: $(Get-NewTest3)"
+}
+
+Export-ModuleMember -Function Get-Test2
+
+```
+
+### test/units/executor/module_common/test_module_common.py — <module>
+```
+# (c) 2017, Toshio Kuratomi <tkuratomi@ansible.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 20-21 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @20) …
+import os.path
+
+import pytest
+
+import ansible.errors
+
+from ansible.executor import module_common as amc
+from ansible.executor.interpreter_discovery import InterpreterDiscoveryRequiredError
+from ansible.module_utils.six import PY2
+# … lines 31-98 elided by DevLoops (extracted as separate symbols: TestStripComments [ClassDef] @33, test_no_changes [FunctionDef] @34, test_all_comments [FunctionDef] @39, test_all_whitespace [FunctionDef] @46, test_somewhat_normal [FunctionDef] @58, TestSlurp [ClassDef] @74, test_slurp_nonexistent [FunctionDef] @75, test_slurp_file [FunctionDef] @80, +1 more) …
+@pytest.fixture
+# … lines 100-197 elided by DevLoops (extracted as separate symbols: templar [FunctionDef] @100, TestGetShebang [ClassDef] @108, test_no_interpreter_set [FunctionDef] @110, test_non_python_interpreter [FunctionDef] @116, test_interpreter_set_in_task_vars [FunctionDef] @119, test_non_python_interpreter_in_task_vars [FunctionDef] @123, test_with_args [FunctionDef] @127, test_python_via_env [FunctionDef] @131, +12 more) …
+```
+
+### lib/ansible/executor/module_common.py — modify_module
+```
+def modify_module(module_name, module_path, module_args, templar, task_vars=None, module_compression='ZIP_STORED', async_timeout=0, become=False,
+                  become_method=None, become_user=None, become_password=None, become_flags=None, environment=None):
+    """
+    Used to insert chunks of code into modules before transfer rather than
+    doing regular python imports.  This allows for more efficient transfer in
+    a non-bootstrapping scenario by not moving extra files over the wire and
+    also takes care of embedding arguments in the transferred modules.
+
+    This version is done in such a way that local imports can still be
+    used in the module code, so IDEs don't have to be aware of what is going on.
+
+    Example:
+
+    from ansible.module_utils.basic import *
+
+       ... will result in the insertion of basic.py into the module
+       from the module_utils/ directory in the source tree.
+
+    For powershell, this code effectively no-ops, as the exec wrapper requires access to a number of
+    properties not available here.
+
+    """
+    task_vars = {} if task_vars is None else task_vars
+    environment = {} if environment is None else environment
+
+    with open(module_path, 'rb') as f:
+
+        # read in the module source
+        b_module_data = f.read()
+
+    (b_module_data, module_style, shebang) = _find_module_utils(module_name, b_module_data, module_path, module_args, task_vars, templar, module_compression,
+                                                                async_timeout=async_timeout, become=become, become_method=become_method,
+                                                                become_user=become_user, become_password=become_password, become_flags=become_flags,
+                                                                environment=environment)
+
+    if module_style == 'binary':
+        return (b_module_data, module_style, to_text(shebang, nonstring='passthru'))
+    elif shebang is None:
+        b_lines = b_module_data.split(b"\n", 1)
+        if b_lines[0].startswith(b"#!"):
+            b_shebang = b_lines[0].strip()
+            # shlex.split on python-2.6 needs bytes.  On python-3.x it needs text
+            args = shlex.split(to_native(b_shebang[2:], errors='surrogate_or_strict'))
+
+            # _get_shebang() takes text strings
+            args = [to_text(a, errors='surrogate_or_strict') for a in args]
+            interpreter = args[0]
+            b_new_shebang = to_bytes(_get_shebang(interpreter, task_vars, templar, args[1:])[0],
+                                     errors='surrogate_or_strict', nonstring='passthru')
+
+            if b_new_shebang:
+                b_lines[0] = b_shebang = b_new_shebang
+
+            if os.path.basename(interpreter).startswith(u'python'):
+                b_lines.insert(1, b_ENCODING_STRING)
+
+            shebang = to_text(b_shebang, nonstring='passthru', errors='surrogate_or_strict')
+        else:
+            # No shebang, assume a binary module?
+            pass
+
+        b_module_data = b"\n".join(b_lines)
+
+    return (b_module_data, module_style, shebang)
+```
+
+### lib/ansible/executor/module_common.py — <module>
+```
+# (c) 2013-2014, Michael DeHaan <michael.dehaan@gmail.com>
+# (c) 2015 Toshio Kuratomi <tkuratomi@ansible.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 21-22 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @21) …
+import ast
+import base64
+import datetime
+import json
+import os
+import shlex
+import zipfile
+import re
+import pkgutil
+from ast import AST, Import, ImportFrom
+from io import BytesIO
+
+from ansible.release import __version__, __author__
+from ansible import constants as C
+from ansible.errors import AnsibleError
+from ansible.executor.interpreter_discovery import InterpreterDiscoveryRequiredError
+from ansible.executor.powershell import module_manifest as ps_manifest
+from ansible.module_utils.common.json import AnsibleJSONEncoder
+from ansible.module_utils.common.text.converters import to_bytes, to_text, to_native
+from ansible.plugins.loader import module_utils_loader
+from ansible.utils.collection_loader._collection_finder import _get_collection_metadata, AnsibleCollectionRef
+
+# Must import strategy and use write_locks from there
+# If we import write_locks directly then we end up binding a
+# variable to the object and then it never gets updated.
+from ansible.executor import action_write_locks
+
+from ansible.utils.display import Display
+
+try:
+    import importlib.util
+    import importlib.machinery
+    imp = None
+except ImportError:
+    import imp
+
+# if we're on a Python that doesn't have FNFError, redefine it as IOError (since that's what we'll see)
+try:
+    FileNotFoundError
+except NameError:
+    FileNotFoundError = IOError
+# … lines 65-82 elided by DevLoops (extracted as separate symbols: display [variable] @66, REPLACER [constant] @68, REPLACER_VERSION [constant] @69, REPLACER_COMPLEX [constant] @70, REPLACER_WINDOWS [constant] @71, REPLACER_JSONARGS [constant] @72, REPLACER_SELINUX [constant] @73, ENCODING_STRING [constant] @75, +2 more) …
+# ******************************************************************************
+# … lines 84-406 elided by DevLoops (extracted as separate symbols: ANSIBALLZ_TEMPLATE [constant] @85, ANSIBALLZ_COVERAGE_TEMPLATE [constant] @336, ANSIBALLZ_COVERAGE_CHECK_TEMPLATE [constant] @365, ANSIBALLZ_RLIMIT_TEMPLATE [constant] @379, _strip_comments [FunctionDef] @396) …
+if C.DEFAULT_KEEP_REMOTE_FILES:
+    # Keep comments when KEEP_REMOTE_FILES is set.  That way users will see
+    # the comments with some nice usage instructions
+    ACTIVE_ANSIBALLZ_TEMPLATE = ANSIBALLZ_TEMPLATE
+else:
+    # ANSIBALLZ_TEMPLATE stripped of comments for smaller over the wire size
+    ACTIVE_ANSIBALLZ_TEMPLATE = _strip_comments(ANSIBALLZ_TEMPLATE)
+# … lines 414-1411 elided by DevLoops (extracted as separate symbols: site_packages [variable] @415, CORE_LIBRARY_PATH_RE [constant] @419, COLLECTION_PATH_RE [constant] @420, NEW_STYLE_PYTHON_MODULE_RE [constant] @422, ModuleDepFinder [ClassDef] @442, __init__ [FunctionDef] @444, generic_visit [FunctionDef] @474, visit [variable] @489, +22 more) …
+```
+
+## Now write a test of your own
+
+For this one answer the rule "Do not write or change tests" does not apply. Write one new test file that checks what the task asks for. It will be run now, with the repository's own test runner, on the code as it is with your changes.
+
+- Put the file where the repository keeps its tests and name it the way they are named, so the runner finds it. Follow the tests shown above: the same imports, fixtures and helpers. Use nothing that is not in the repository.
+- Build the test on the fixtures and helpers of the repository that you were shown. Do not make a stand-in of your own for an object that the repository's fixtures give you: a stand-in behaves the way you expect, and the real object may not.
+- Take every expected result from the text of the task, not from your diff. The diff only tells you where things are and what they are called.
+- Check each thing the task demands, and each example the task gives.
+- Keep it small and quick: no network, no waiting.
+
+You have no tools here: you cannot run commands, list folders or open files, and a request to do so is not carried out. Everything you can see of the repository is above. Write the test from that, in this answer.
+
+Answer with one edit block that makes the file: its FILE line, an empty SEARCH part, and the whole file as the new text. Change no other file.

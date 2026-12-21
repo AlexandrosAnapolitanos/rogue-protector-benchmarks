@@ -1,0 +1,313 @@
+diff --git a/public/src/client/category/tools.js b/public/src/client/category/tools.js
+index 0a10cec..e348454 100644
+--- a/public/src/client/category/tools.js
++++ b/public/src/client/category/tools.js
+@@ -291,15 +291,20 @@ define('forum/category/tools', [
+ 			topicListEl.sortable({
+ 				handle: '[component="topic/pinned"]',
+ 				items: '[component="category/topic"].pinned',
+-				update: function () {
+-					var data = [];
+-
++				update: function (ev, ui) {
++					if (!ui || !ui.item) {
++						return;
++					}
+ 					var pinnedTopics = topicListEl.find('[component="category/topic"].pinned');
+-					pinnedTopics.each(function (index, element) {
+-						data.push({ tid: $(element).attr('data-tid'), order: pinnedTopics.length - index - 1 });
+-					});
++					var order = pinnedTopics.index(ui.item);
++					if (order < 0) {
++						return;
++					}
+ 
+-					socket.emit('topics.orderPinnedTopics', data, function (err) {
++					socket.emit('topics.orderPinnedTopics', {
++						tid: ui.item.attr('data-tid'),
++						order: order,
++					}, function (err) {
+ 						if (err) {
+ 							return app.alertError(err.message);
+ 						}
+diff --git a/src/socket.io/topics/tools.js b/src/socket.io/topics/tools.js
+index a4b6804..30f7e6f 100644
+--- a/src/socket.io/topics/tools.js
++++ b/src/socket.io/topics/tools.js
+@@ -68,10 +68,13 @@ module.exports = function (SocketTopics) {
+ 	};
+ 
+ 	SocketTopics.orderPinnedTopics = async function (socket, data) {
+-		if (!Array.isArray(data)) {
++		if (!data || typeof data !== 'object' || Array.isArray(data)) {
+ 			throw new Error('[[error:invalid-data]]');
+ 		}
+ 
+-		await topics.tools.orderPinnedTopics(socket.uid, data);
++		await topics.tools.orderPinnedTopics(socket.uid, {
++			tid: data.tid,
++			order: data.order,
++		});
+ 	};
+ };
+diff --git a/src/topics/tools.js b/src/topics/tools.js
+index e296b2d..42a12b8 100644
+--- a/src/topics/tools.js
++++ b/src/topics/tools.js
+@@ -196,26 +196,62 @@ module.exports = function (Topics) {
+ 		return topicData;
+ 	}
+ 
+-	topicTools.orderPinnedTopics = async function (uid, data) {
+-		const tids = data.map(topic => topic && topic.tid);
+-		const topicData = await Topics.getTopicsFields(tids, ['cid']);
++	function parseOrder(order) {
++		if (order === null || order === undefined || order === '' || typeof order === 'boolean') {
++			return null;
++		}
++		if (typeof order !== 'number' && typeof order !== 'string') {
++			return null;
++		}
++		const num = Number(order);
++		if (!Number.isInteger(num) || num < 0) {
++			return null;
++		}
++		return num;
++	}
+ 
+-		const uniqueCids = _.uniq(topicData.map(topicData => topicData && topicData.cid));
+-		if (uniqueCids.length > 1 || !uniqueCids.length || !uniqueCids[0]) {
++	topicTools.orderPinnedTopics = async function (uid, data) {
++		if (!data || typeof data !== 'object' || Array.isArray(data)) {
++			throw new Error('[[error:invalid-data]]');
++		}
++		const { tid } = data;
++		if (!tid || (typeof tid !== 'number' && typeof tid !== 'string')) {
+ 			throw new Error('[[error:invalid-data]]');
+ 		}
+ 
+-		const cid = uniqueCids[0];
++		const cid = await Topics.getTopicField(tid, 'cid');
++		if (!cid) {
++			throw new Error('[[error:invalid-data]]');
++		}
+ 
+ 		const isAdminOrMod = await privileges.categories.isAdminOrMod(cid, uid);
+ 		if (!isAdminOrMod) {
+ 			throw new Error('[[error:no-privileges]]');
+ 		}
+ 
+-		const isPinned = await db.isSortedSetMembers(`cid:${cid}:tids:pinned`, tids);
+-		data = data.filter((topicData, index) => isPinned[index]);
+-		const bulk = data.map(topicData => [`cid:${cid}:tids:pinned`, topicData.order, topicData.tid]);
+-		await db.sortedSetAddBulk(bulk);
++		const key = `cid:${cid}:tids:pinned`;
++		// displayed order, top first
++		const pinnedTids = (await db.getSortedSetRevRange(key, 0, -1)).map(String);
++		const currentIndex = pinnedTids.indexOf(String(tid));
++		if (currentIndex === -1) {
++			return;
++		}
++
++		const order = parseOrder(data.order);
++		if (order === null) {
++			throw new Error('[[error:invalid-data]]');
++		}
++
++		if (pinnedTids.length < 2) {
++			return;
++		}
++
++		pinnedTids.splice(currentIndex, 1);
++		pinnedTids.splice(Math.min(order, pinnedTids.length), 0, String(tid));
++
++		const total = pinnedTids.length;
++		const scores = pinnedTids.map((t, index) => total - index - 1);
++		await db.sortedSetAdd(key, scores, pinnedTids);
+ 	};
+ 
+ 	topicTools.move = async function (tid, data) {
+diff --git a/test/topics-pinned-order.js b/test/topics-pinned-order.js
+new file mode 100644
+index 0000000..0805ddd
+--- /dev/null
++++ b/test/topics-pinned-order.js
+@@ -0,0 +1,178 @@
++'use strict';
++
++const assert = require('assert');
++
++const db = require('./mocks/databasemock');
++const topics = require('../src/topics');
++const categories = require('../src/categories');
++const User = require('../src/user');
++const groups = require('../src/groups');
++const socketTopics = require('../src/socket.io/topics');
++
++describe('Pinned topic ordering (single { tid, order } payload)', () => {
++	let adminUid;
++	let regularUid;
++	let cid;
++	let pinnedKey;
++	let tidA;
++	let tidB;
++	let tidC;
++	let unpinnedTid;
++
++	async function getDisplayed() {
++		const tids = await db.getSortedSetRevRange(pinnedKey, 0, -1);
++		return tids.map(String);
++	}
++
++	async function expectError(promise, message) {
++		let err = null;
++		try {
++			await promise;
++		} catch (_err) {
++			err = _err;
++		}
++		assert(err, `expected error ${message}`);
++		assert.strictEqual(err.message, message);
++	}
++
++	before(async () => {
++		adminUid = await User.create({ username: 'pinorderadmin' });
++		regularUid = await User.create({ username: 'pinorderregular' });
++		await groups.join('administrators', adminUid);
++
++		const category = await categories.create({
++			name: 'Pinned order category',
++			description: 'Category for pinned order tests',
++		});
++		cid = category.cid;
++		pinnedKey = `cid:${cid}:tids:pinned`;
++
++		async function createTopic(title) {
++			const result = await topics.post({
++				uid: adminUid,
++				cid: cid,
++				title: title,
++				content: 'pinned order topic content',
++			});
++			return result.topicData.tid;
++		}
++
++		tidA = await createTopic('pinned order topic A');
++		tidB = await createTopic('pinned order topic B');
++		tidC = await createTopic('pinned order topic C');
++		unpinnedTid = await createTopic('pinned order topic unpinned');
++
++		await topics.tools.pin(tidA, adminUid);
++		await topics.tools.pin(tidB, adminUid);
++		await topics.tools.pin(tidC, adminUid);
++
++		const displayed = await getDisplayed();
++		assert.strictEqual(displayed.length, 3);
++	});
++
++	it('should reject a null payload with invalid-data', async () => {
++		await expectError(socketTopics.orderPinnedTopics({ uid: adminUid }, null), '[[error:invalid-data]]');
++	});
++
++	it('should reject non-object payloads with invalid-data', async () => {
++		await expectError(socketTopics.orderPinnedTopics({ uid: adminUid }, 'abc'), '[[error:invalid-data]]');
++		await expectError(socketTopics.orderPinnedTopics({ uid: adminUid }, 123), '[[error:invalid-data]]');
++		await expectError(socketTopics.orderPinnedTopics({ uid: adminUid }, true), '[[error:invalid-data]]');
++		await expectError(socketTopics.orderPinnedTopics({ uid: adminUid }, undefined), '[[error:invalid-data]]');
++	});
++
++	it('should reject array payloads, including arrays of objects, and leave order unchanged', async () => {
++		const before = await getDisplayed();
++		await expectError(socketTopics.orderPinnedTopics({ uid: adminUid }, []), '[[error:invalid-data]]');
++		await expectError(socketTopics.orderPinnedTopics({ uid: adminUid }, [null, null]), '[[error:invalid-data]]');
++		await expectError(
++			socketTopics.orderPinnedTopics({ uid: adminUid }, [{ tid: before[2], order: 0 }]),
++			'[[error:invalid-data]]'
++		);
++		await expectError(
++			socketTopics.orderPinnedTopics({ uid: adminUid }, [
++				{ tid: before[0], order: 1 },
++				{ tid: before[1], order: 0 },
++			]),
++			'[[error:invalid-data]]'
++		);
++		const after = await getDisplayed();
++		assert.deepStrictEqual(after, before);
++	});
++
++	it('should reject users without moderator/admin privileges with no-privileges', async () => {
++		const before = await getDisplayed();
++		const bottomTid = parseInt(before[2], 10);
++		await expectError(
++			socketTopics.orderPinnedTopics({ uid: 0 }, { tid: bottomTid, order: 0 }),
++			'[[error:no-privileges]]'
++		);
++		await expectError(
++			socketTopics.orderPinnedTopics({ uid: regularUid }, { tid: bottomTid, order: 0 }),
++			'[[error:no-privileges]]'
++		);
++		const after = await getDisplayed();
++		assert.deepStrictEqual(after, before);
++	});
++
++	it('should not error and not change anything if the topic is not pinned', async () => {
++		const before = await getDisplayed();
++		await socketTopics.orderPinnedTopics({ uid: adminUid }, { tid: unpinnedTid, order: 0 });
++		const after = await getDisplayed();
++		assert.deepStrictEqual(after, before);
++		const isMember = await db.isSortedSetMember(pinnedKey, unpinnedTid);
++		assert.strictEqual(isMember, false);
++	});
++
++	it('should move a topic to the top of the pinned list with order 0', async () => {
++		const before = await getDisplayed();
++		const moving = parseInt(before[2], 10);
++		await socketTopics.orderPinnedTopics({ uid: adminUid }, { tid: moving, order: 0 });
++		const expected = [before[2], before[0], before[1]];
++		const after = await getDisplayed();
++		assert.deepStrictEqual(after, expected);
++
++		const pinnedTids = await categories.getPinnedTids({ cid: cid, start: 0, stop: -1, uid: adminUid });
++		assert.deepStrictEqual(pinnedTids.map(String), expected);
++	});
++
++	it('should move the top topic to the second position with order 1', async () => {
++		const before = await getDisplayed();
++		const moving = parseInt(before[0], 10);
++		await socketTopics.orderPinnedTopics({ uid: adminUid }, { tid: moving, order: 1 });
++		const after = await getDisplayed();
++		assert.deepStrictEqual(after, [before[1], before[0], before[2]]);
++	});
++
++	it('should move the top topic to the last position with order 2', async () => {
++		const before = await getDisplayed();
++		const moving = parseInt(before[0], 10);
++		await socketTopics.orderPinnedTopics({ uid: adminUid }, { tid: moving, order: 2 });
++		const after = await getDisplayed();
++		assert.deepStrictEqual(after, [before[1], before[2], before[0]]);
++	});
++
++	it('should move the bottom topic to the middle with order 1 keeping others relative order', async () => {
++		const before = await getDisplayed();
++		const moving = parseInt(before[2], 10);
++		await socketTopics.orderPinnedTopics({ uid: adminUid }, { tid: moving, order: 1 });
++		const after = await getDisplayed();
++		assert.deepStrictEqual(after, [before[0], before[2], before[1]]);
++	});
++
++	it('should keep the order when a topic is moved to its current position', async () => {
++		const before = await getDisplayed();
++		const moving = parseInt(before[1], 10);
++		await socketTopics.orderPinnedTopics({ uid: adminUid }, { tid: moving, order: 1 });
++		const after = await getDisplayed();
++		assert.deepStrictEqual(after, before);
++	});
++
++	it('should keep all pinned topics pinned after reordering', async () => {
++		const after = await getDisplayed();
++		assert.deepStrictEqual(
++			after.slice().sort(),
++			[tidA, tidB, tidC].map(String).sort()
++		);
++	});
++});

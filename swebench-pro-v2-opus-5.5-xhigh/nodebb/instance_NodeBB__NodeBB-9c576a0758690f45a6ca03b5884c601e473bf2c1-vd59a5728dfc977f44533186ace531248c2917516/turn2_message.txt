@@ -1,0 +1,638 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# Title: Email Confirmation Expiry and Resend Not Working Consistently
+
+
+## Description
+The email confirmation process does not behave consistently when users request, resend, or expire confirmation emails. The pending status of a confirmation is not reported as a clear yes or no, there is no way to read how long a pending confirmation link remains valid, that validity is not bounded by a configurable expiry, and resend attempts are blocked or allowed at the wrong moments: a resend can still be refused right after a pending confirmation is explicitly expired, and the wait imposed before a resend does not follow the configured interval.
+
+## Requirements
+- `user.email.isValidationPending(uid)` and `user.email.isValidationPending(uid, email)` must return a strict boolean: `false` (never `null` or `undefined`) when no validation has been requested for the user, and `true` when one is active (with `email` given, only when it matches the pending email).
+
+- `emailConfirmExpiry` must be available as a registered default configuration value, expressed as a number of days, so that `meta.config.emailConfirmExpiry` is defined and greater than zero at runtime.
+
+- When a confirmation email is sent, the pending confirmation must remain valid for the configured expiry duration, `emailConfirmExpiry * 24 * 60 * 60 * 1000` milliseconds, counted from the moment it is sent.
+
+- When a confirmation is pending, `user.email.getValidationExpiry(uid)` must return its remaining lifetime in milliseconds as a finite number satisfying `0 < value <= emailConfirmExpiry * 24 * 60 * 60 * 1000`; when no confirmation is pending it must return `null`.
+
+- The remaining lifetime of a pending confirmation is the time-to-live of the existing per-user confirmation record stored under the key `confirm:byUid:<uid>`: when that record's time-to-live is shortened, the value returned by `getValidationExpiry(uid)` and the resend eligibility derived from it must reflect the shorter remaining lifetime.
+
+- After `user.email.expireValidation(uid)` is called, `isValidationPending(uid)` and `isValidationPending(uid, email)` must return `false` and `user.email.canSendValidation(uid, email)` must return `true`.
+
+- When no confirmation is pending for the user, `user.email.canSendValidation(uid, email)` must return `true`.
+
+- While a confirmation is pending and less than the configured resend interval (`emailConfirmInterval`, in minutes) of its lifetime has elapsed, `canSendValidation(uid, email)` must return `false`, regardless of whether `email` matches the email address of the pending confirmation.
+
+- While a confirmation is pending and at least the configured resend interval of its lifetime has elapsed, as measured from its remaining lifetime, `canSendValidation(uid, email)` must return `true`.
+
+- `user.email.isValidationPending(uid)` must return a strict boolean: `false` when no validation has been requested, `true` when one is active.
+
+- For a pending confirmation, `user.email.getValidationExpiry(uid)` must return its remaining lifetime in milliseconds, never exceeding the configured expiry duration.
+
+- Calling `user.email.expireValidation(uid)` must fully clear all related data and immediately allow a new confirmation to be requested.
+
+- `user.email.canSendValidation(uid, email)` must enforce rate-limiting so that a confirmation cannot be resent until the configured interval has passed.
+
+- Resend attempts must succeed once the configured interval has elapsed or once the pending confirmation has been explicitly expired.
+
+- `isValidationPending(uid, email)` must accept an optional `email` argument; when provided, it must return `true` only when the email matches the stored pending email for that user.
+
+- `getValidationExpiry(uid)` must return a value in milliseconds satisfying `0 < TTL ≤ (emailConfirmExpiry * 24 * 60 * 60 * 1000)` when a confirmation is pending, and `null` when none is pending.
+
+- `expireValidation(uid)` must clear both the per-user marker and any confirmation record, enabling immediate resend eligibility.
+
+- While a confirmation is pending, `canSendValidation` must determine resend eligibility based on the configured resend interval in relation to the current remaining lifetime, blocking resends until the condition is satisfied.
+
+- Resend eligibility must become `true` once the remaining lifetime condition is met or after the pending confirmation has been explicitly expired.
+
+- `canSendValidation(uid, email)` must return `false` when any validation is pending for the user and the resend interval has not elapsed, regardless of whether `email` matches the email address of the pending validation. A recent validation sent for one email address must block resend eligibility even when `canSendValidation` is called with a different email address.
+
+- `emailConfirmExpiry` must be registered as a default configuration value (with default `1`) so that `meta.config.emailConfirmExpiry` is defined at runtime.
+
+- Store/refresh the expiry on the existing `confirm:byUid:<uid>` key itself, so that the remaining lifetime is observable as that key's TTL; do not track expiry on a different key.
+
+## New Interfaces
+- Path: `src/user/email.js`
+- Name: `UserEmail.getValidationExpiry`
+- Type: method
+- Input: uid
+- Output: Promise<number | null>
+- Description: Returns remaining TTL in milliseconds for pending email confirmation, or null if none is active.
+
+- Path: `src/user/email.js`
+- Name: `UserEmail.canSendValidation`
+- Type: method
+- Input: uid, email
+- Output: Promise<boolean>
+- Description: Determines if a new confirmation email can be sent based on pending status and configured interval.
+</pr_description>
+
+Constraints:
+
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### src/user/email.js — UserEmail.isValidationPending (starts at line 47)
+```
+UserEmail.isValidationPending = async (uid, email) => {
+	const code = await db.get(`confirm:byUid:${uid}`);
+
+	if (email) {
+		const confirmObj = await db.getObject(`confirm:${code}`);
+		return confirmObj && email === confirmObj.email;
+	}
+
+	return !!code;
+};
+```
+
+### src/user/email.js — UserEmail.expireValidation (starts at line 58)
+```
+UserEmail.expireValidation = async (uid) => {
+	const code = await db.get(`confirm:byUid:${uid}`);
+	await db.deleteAll([
+		`confirm:byUid:${uid}`,
+		`confirm:${code}`,
+	]);
+};
+```
+
+### src/user/email.js — UserEmail.sendValidationEmail (starts at line 66)
+```
+UserEmail.sendValidationEmail = async function (uid, options) {
+	/*
+	 * Options:
+	 * - email, overrides email retrieval
+	 * - force, sends email even if it is too soon to send another
+	 * - template, changes the template used for email sending
+	 */
+
+	if (meta.config.sendValidationEmail !== 1) {
+		winston.verbose(`[user/email] Validation email for uid ${uid} not sent due to config settings`);
+		return;
+	}
+
+	options = options || {};
+
+	// Fallback behaviour (email passed in as second argument)
+	if (typeof options === 'string') {
+		options = {
+			email: options,
+		};
+	}
+
+	const confirm_code = utils.generateUUID();
+	const confirm_link = `${nconf.get('url')}/confirm/${confirm_code}`;
+
+	const emailInterval = meta.config.emailConfirmInterval;
+
+	// If no email passed in (default), retrieve email from uid
+	if (!options.email || !options.email.length) {
+		options.email = await user.getUserField(uid, 'email');
+	}
+	if (!options.email) {
+		return;
+	}
+	let sent = false;
+	if (!options.force) {
+		sent = await UserEmail.isValidationPending(uid, options.email);
+	}
+	if (sent) {
+		throw new Error(`[[error:confirm-email-already-sent, ${emailInterval}]]`);
+	}
+
+	const username = await user.getUserField(uid, 'username');
+	const data = await plugins.hooks.fire('filter:user.verify', {
+		uid,
+		username,
+		confirm_link,
+		confirm_code: await plugins.hooks.fire('filter:user.verify.code', confirm_code),
+		email: options.email,
+
+		subject: options.subject || '[[email:email.verify-your-email.subject]]',
+		template: options.template || 'verify-email',
+	});
+
+	await UserEmail.expireValidation(uid);
+	await db.set(`confirm:byUid:${uid}`, confirm_code);
+	await db.pexpireAt(`confirm:byUid:${uid}`, Date.now() + (emailInterval * 60 * 1000));
+
+	await db.setObject(`confirm:${confirm_code}`, {
+		email: options.email.toLowerCase(),
+		uid: uid,
+	});
+	await db.expireAt(`confirm:${confirm_code}`, Math.floor((Date.now() / 1000) + (60 * 60 * 24)));
+
+	winston.verbose(`[user/email] Validation email for uid ${uid} sent to ${options.email}`);
+	events.log({
+		type: 'email-confirmation-sent',
+		uid,
+		confirm_code,
+		...options,
+	});
+
+	if (plugins.hooks.hasListeners('action:user.verify')) {
+		plugins.hooks.fire('action:user.verify', { uid: uid, data: data });
+	} else {
+		await emailer.send(data.template, uid, data);
+	}
+	return confirm_code;
+};
+```
+
+### src/user/email.js — UserEmail.confirmByUid (starts at line 174)
+```
+// confirm uid's email via ACP
+UserEmail.confirmByUid = async function (uid) {
+	if (!(parseInt(uid, 10) > 0)) {
+		throw new Error('[[error:invalid-uid]]');
+	}
+	const currentEmail = await user.getUserField(uid, 'email');
+	if (!currentEmail) {
+		throw new Error('[[error:invalid-email]]');
+	}
+
+	await Promise.all([
+		db.sortedSetAddBulk([
+			['email:uid', uid, currentEmail.toLowerCase()],
+			['email:sorted', 0, `${currentEmail.toLowerCase()}:${uid}`],
+			[`user:${uid}:emails`, Date.now(), `${currentEmail}:${Date.now()}`],
+		]),
+		user.setUserField(uid, 'email:confirmed', 1),
+		groups.join('verified-users', uid),
+		groups.leave('unverified-users', uid),
+		user.email.expireValidation(uid),
+		user.reset.cleanByUid(uid),
+	]);
+	await plugins.hooks.fire('action:user.email.confirmed', { uid: uid, email: currentEmail });
+};
+```
+
+### src/user/email.js — UserEmail.remove (starts at line 28)
+```
+UserEmail.remove = async function (uid, sessionId) {
+	const email = await user.getUserField(uid, 'email');
+	if (!email) {
+		return;
+	}
+
+	await Promise.all([
+		user.setUserFields(uid, {
+			email: '',
+			'email:confirmed': 0,
+		}),
+		db.sortedSetRemove('email:uid', email.toLowerCase()),
+		db.sortedSetRemove('email:sorted', `${email.toLowerCase()}:${uid}`),
+		user.email.expireValidation(uid),
+		user.auth.revokeAllSessions(uid, sessionId),
+		events.log({ type: 'email-change', email, newEmail: '' }),
+	]);
+};
+```
+
+### install/data/defaults.json — <module>
+```
+{
+    "title": "NodeBB",
+    "showSiteTitle": 1,
+    "defaultLang": "en-GB",
+    "loginDays": 14,
+    "loginSeconds": 0,
+    "loginAttempts": 5,
+    "lockoutDuration": 60,
+    "adminReloginDuration": 60,
+    "postDelay": 10,
+    "initialPostDelay": 10,
+    "newbiePostDelay": 120,
+    "postEditDuration": 0,
+    "newbiePostEditDuration": 3600,
+    "postDeleteDuration": 0,
+    "enablePostHistory": 1,
+    "topicBacklinks": 1,
+    "postCacheSize": 10485760,
+    "disableChat": 0,
+    "chatEditDuration": 0,
+    "chatDeleteDuration": 0,
+    "chatMessageDelay": 200,
+    "notificationSendDelay": 60,
+    "newbiePostDelayThreshold": 3,
+    "postQueue": 0,
+    "postQueueReputationThreshold": 0,
+    "groupsExemptFromPostQueue": ["administrators", "Global Moderators"],
+    "minimumPostLength": 8,
+    "maximumPostLength": 32767,
+    "systemTags": "",
+    "minimumTagsPerTopic": 0,
+    "maximumTagsPerTopic": 5,
+    "minimumTagLength": 3,
+    "maximumTagLength": 15,
+    "undoTimeout": 10000,
+    "allowTopicsThumbnail": 1,
+    "registrationType": "normal",
+    "registrationApprovalType": "normal",
+    "allowAccountDelete": 1,
+    "privateUploads": 0,
+    "allowedFileExtensions": "png,jpg,bmp,txt",
+    "uploadRateLimitThreshold": 10,
+    "uploadRateLimitCooldown": 60,
+    "allowUserHomePage": 1,
+    "allowMultipleBadges": 0,
+    "maximumFileSize": 2048,
+    "stripEXIFData": 1,
+    "orphanExpiryDays": 0,
+    "resizeImageWidthThreshold": 2000,
+    "resizeImageWidth": 760,
+    "rejectImageWidth": 5000,
+    "rejectImageHeight": 5000,
+    "resizeImageQuality": 80,
+    "topicThumbSize": 512,
+    "minimumTitleLength": 3,
+    "maximumTitleLength": 255,
+    "minimumUsernameLength": 2,
+    "maximumUsernameLength": 16,
+    "minimumPasswordLength": 6,
+    "minimumPasswordStrength": 1,
+    "maximumSignatureLength": 255,
+    "maximumAboutMeLength": 1000,
+    "maximumUsersInChatRoom": 0,
+    "maximumChatMessageLength": 1000,
+    "maximumProfileImageSize": 256,
+    "maximumCoverImageSize": 2048,
+    "profileImageDimension": 200,
+    "profile:convertProfileImageToPNG": 0,
+    "profile:keepAllUserImages": 0,
+    "gdpr_enabled": 1,
+    "allowProfileImageUploads": 1,
+    "teaserPost": "last-reply",
+    "showPostPreviewsOnHover": 1,
+    "allowPrivateGroups": 1,
+    "unreadCutoff": 2,
+    "bookmarkThreshold": 5,
+    "autoDetectLang": 1,
+    "reputation:disabled": 0,
+    "downvote:disabled": 0,
+    "disableSignatures": 0,
+    "signatures:hideDuplicates": 0,
+    "upvotesPerDay": 20,
+    "upvotesPerUserPerDay": 6,
+    "downvotesPerDay": 10,
+    "downvotesPerUserPerDay": 3,
+    "min:rep:chat": 0,
+    "min:rep:downvote": 0,
+    "min:rep:upvote": 0,
+    "min:rep:flag": 0,
+    "min:rep:profile-picture": 0,
+    "min:rep:cover-picture": 0,
+    "min:rep:website": 0,
+    "min:rep:aboutme": 0,
+    "min:rep:signature": 0,
+    "flags:limitPerTarget": 0,
+    "flags:autoFlagOnDownvoteThreshold": 0,
+    "flags:actionOnResolve": "rescind",
+    "flags:actionOnReject": "rescind",
+    "notificationType_upvote": "notification",
+    "notificationType_new-topic": "notification",
+    "notificationType_new-reply": "notification",
+    "notificationType_post-edit": "notification",
+    "notificationType_follow": "notification",
+    "notificationType_new-chat": "notification",
+    "notificationType_new-group-chat": "notification",
+    "notificationType_group-invite": "notification",
+    "notificationType_group-leave": "notification",
+    "notificationType_group-request-membership": "notification",
+    "notificationType_mention": "notification",
+    "notificationType_new-register": "notification",
+    "notificationType_post-queue": "notification",
+    "notificationType_new-post-flag": "notification",
+    "notificationType_new-user-flag": "notification",
+    "topicStaleDays": 60,
+    "maxTopicsPerPage": 20,
+    "maxPostsPerPage": 20,
+    "topicsPerPage": 20,
+    "postsPerPage": 20,
+    "categoriesPerPage": 50,
+    "userSearchResultsPerPage": 50,
+    "searchDefaultSortBy": "relevance",
+    "searchDefaultIn": "titlesposts",
+    "searchDefaultInQuick": "titles",
+    "maximumGroupNameLength": 255,
+    "maximumGroupTitleLength": 40,
+    "preventTopicDeleteAfterReplies": 0,
+    "feeds:disableSitemap": 0,
+    "feeds:disableRSS": 0,
+    "sitemapTopics": 500,
+    "maintenanceMode": 0,
+    "maintenanceModeStatus": 503,
+    "votesArePublic": 0,
+    "maximumInvites": 0,
+    "username:disableEdit": 0,
+    "email:disableEdit": 0,
+    "email:smtpTransport:pool": 0,
+    "hideFullname": 0,
+    "hideEmail": 0,
+    "showFullnameAsDisplayName": 0,
+    "allowGuestHandles": 0,
+    "guestsIncrementTopicViews": 1,
+    "allowGuestReplyNotifications": 1,
+    "incrementTopicViewsInterval": 60,
+    "recentMaxTopics": 200,
+    "disableRecentCategoryFilter": 0,
+    "maximumRelatedTopics": 0,
+    "disableEmailSubscriptions": 0,
+    "emailConfirmInterval": 10,
+    "removeEmailNotificationImages": 0,
+    "sendValidationEmail": 1,
+    "includeUnverifiedEmails": 0,
+    "emailPrompt": 1,
+    "sendEmailToBanned": 0,
+    "requireEmailAddress": 0,
+    "inviteExpiration": 7,
+    "dailyDigestFreq": "off",
+    "digestHour": 17,
+    "passwordExpiryDays": 0,
+    "cross-origin-embedder-policy": 0,
+    "cross-origin-opener-policy": "same-origin",
+    "cross-origin-resource-policy": "same-origin",
+    "hsts-maxage": 31536000,
+    "hsts-subdomains": 0,
+    "hsts-preload": 0,
+    "hsts-enabled": 0,
+    "eventLoopCheckEnabled": 1,
+    "eventLoopLagThreshold": 100,
+    "eventLoopInterval": 500,
+    "onlineCutoff": 30,
+    "timeagoCutoff": 30,
+    "necroThreshold": 7,
+    "categoryWatchState": "watching",
+    "submitPluginUsage": 1,
+    "showAverageApprovalTime": 1,
+    "autoApproveTime": 0,
+    "maxUserSessions": 10,
+    "useCompression": 0,
+    "updateUrlWithPostIndex": 1,
+    "composer:showHelpTab": 1,
+    "composer:allowPluginHelp": 1,
+    "maxReconnectionAttempts": 5,
+    "reconnectionDelay": 1500
+}
+```
+
+### src/user/email.js — UserEmail
+```
+const UserEmail = module.exports;
+```
+
+### src/user/email.js — UserEmail.confirmByCode
+```
+// confirm email by code sent by confirmation email
+UserEmail.confirmByCode = async function (code, sessionId) {
+	const confirmObj = await db.getObject(`confirm:${code}`);
+	if (!confirmObj || !confirmObj.uid || !confirmObj.email) {
+		throw new Error('[[error:invalid-data]]');
+	}
+
+	// If another uid has the same email, remove it
+	const oldUid = await db.sortedSetScore('email:uid', confirmObj.email.toLowerCase());
+	if (oldUid) {
+		await UserEmail.remove(oldUid, sessionId);
+	}
+
+	const oldEmail = await user.getUserField(confirmObj.uid, 'email');
+	if (oldEmail && confirmObj.email !== oldEmail) {
+		await UserEmail.remove(confirmObj.uid, sessionId);
+	} else {
+		await user.auth.revokeAllSessions(confirmObj.uid, sessionId);
+	}
+
+	await user.setUserField(confirmObj.uid, 'email', confirmObj.email);
+	await Promise.all([
+		UserEmail.confirmByUid(confirmObj.uid),
+		db.delete(`confirm:${code}`),
+		events.log({ type: 'email-change', oldEmail, newEmail: confirmObj.email }),
+	]);
+};
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- src/user/profile.js `updateEmail`
+- test/user/emails.js `<module>`
+- src/user/create.js `<module>`
+- src/user/email.js `<module>`
+- src/socket.io/admin/user.js `User.sendValidationEmail`
+- src/user/create.js `create`
+- test/user.js `<module>`
+- src/user/interstitials.js `Interstitials.email`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/install/data/defaults.json b/install/data/defaults.json
+index f3859d2..b8f05b5 100644
+--- a/install/data/defaults.json
++++ b/install/data/defaults.json
+@@ -146,6 +146,7 @@
+     "maximumRelatedTopics": 0,
+     "disableEmailSubscriptions": 0,
+     "emailConfirmInterval": 10,
++    "emailConfirmExpiry": 1,
+     "removeEmailNotificationImages": 0,
+     "sendValidationEmail": 1,
+     "includeUnverifiedEmails": 0,
+diff --git a/src/user/email.js b/src/user/email.js
+index 60ed9b5..b394d24 100644
+--- a/src/user/email.js
++++ b/src/user/email.js
+@@ -44,23 +44,78 @@ UserEmail.remove = async function (uid, sessionId) {
+ 	]);
+ };
+ 
++function getExpiryMs() {
++	let days = parseFloat(meta.config.emailConfirmExpiry);
++	if (!Number.isFinite(days) || days <= 0) {
++		days = 1;
++	}
++	return days * 24 * 60 * 60 * 1000;
++}
++
++function getIntervalMs() {
++	let minutes = parseFloat(meta.config.emailConfirmInterval);
++	if (!Number.isFinite(minutes) || minutes < 0) {
++		minutes = 0;
++	}
++	return minutes * 60 * 1000;
++}
++
+ UserEmail.isValidationPending = async (uid, email) => {
+ 	const code = await db.get(`confirm:byUid:${uid}`);
++	if (!code) {
++		return false;
++	}
+ 
+ 	if (email) {
+ 		const confirmObj = await db.getObject(`confirm:${code}`);
+-		return confirmObj && email === confirmObj.email;
++		return !!(confirmObj && confirmObj.email &&
++			String(email).toLowerCase() === String(confirmObj.email).toLowerCase());
++	}
++
++	return true;
++};
++
++UserEmail.getValidationExpiry = async (uid) => {
++	const pending = await UserEmail.isValidationPending(uid);
++	if (!pending) {
++		return null;
++	}
++	const ttl = await db.pttl(`confirm:byUid:${uid}`);
++	const parsed = parseInt(ttl, 10);
++	if (!Number.isFinite(parsed)) {
++		return null;
++	}
++	return parsed;
++};
++
++// eslint-disable-next-line no-unused-vars
++UserEmail.canSendValidation = async (uid, email) => {
++	// Any pending validation (regardless of email) is subject to the resend interval
++	const pending = await UserEmail.isValidationPending(uid);
++	if (!pending) {
++		return true;
++	}
++
++	const ttl = await UserEmail.getValidationExpiry(uid);
++	if (ttl === null || !Number.isFinite(ttl) || ttl < 0) {
++		// No meaningful expiry information, allow resend
++		return true;
+ 	}
+ 
+-	return !!code;
++	const max = getExpiryMs();
++	const interval = getIntervalMs();
++
++	// elapsed lifetime = max - ttl; allowed once elapsed >= interval
++	return ttl + interval <= max;
+ };
+ 
+ UserEmail.expireValidation = async (uid) => {
+ 	const code = await db.get(`confirm:byUid:${uid}`);
+-	await db.deleteAll([
+-		`confirm:byUid:${uid}`,
+-		`confirm:${code}`,
+-	]);
++	const keys = [`confirm:byUid:${uid}`];
++	if (code) {
++		keys.push(`confirm:${code}`);
++	}
++	await db.deleteAll(keys);
+ };
+ 
+ UserEmail.sendValidationEmail = async function (uid, options) {
+@@ -97,12 +152,11 @@ UserEmail.sendValidationEmail = async function (uid, options) {
+ 	if (!options.email) {
+ 		return;
+ 	}
+-	let sent = false;
+ 	if (!options.force) {
+-		sent = await UserEmail.isValidationPending(uid, options.email);
+-	}
+-	if (sent) {
+-		throw new Error(`[[error:confirm-email-already-sent, ${emailInterval}]]`);
++		const canSend = await UserEmail.canSendValidation(uid, options.email);
++		if (!canSend) {
++			throw new Error(`[[error:confirm-email-already-sent, ${emailInterval}]]`);
++		}
+ 	}
+ 
+ 	const username = await user.getUserField(uid, 'username');
+@@ -118,14 +172,17 @@ UserEmail.sendValidationEmail = async function (uid, options) {
+ 	});
+ 
+ 	await UserEmail.expireValidation(uid);
++	const expiryMs = getExpiryMs();
++	const expireAt = Date.now() + expiryMs;
++
+ 	await db.set(`confirm:byUid:${uid}`, confirm_code);
+-	await db.pexpireAt(`confirm:byUid:${uid}`, Date.now() + (emailInterval * 60 * 1000));
++	await db.pexpireAt(`confirm:byUid:${uid}`, expireAt);
+ 
+ 	await db.setObject(`confirm:${confirm_code}`, {
+ 		email: options.email.toLowerCase(),
+ 		uid: uid,
+ 	});
+-	await db.expireAt(`confirm:${confirm_code}`, Math.floor((Date.now() / 1000) + (60 * 60 * 24)));
++	await db.pexpireAt(`confirm:${confirm_code}`, expireAt);
+ 
+ 	winston.verbose(`[user/email] Validation email for uid ${uid} sent to ${options.email}`);
+ 	events.log({
+
+
+## What a check of these changes found
+
+Every file you changed still parses. The tests that were already in the repository and touch those files still pass.
+
+The test you wrote for this task (test/email-confirm.js) was run on the code as it is now: all 9 of its checks pass.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

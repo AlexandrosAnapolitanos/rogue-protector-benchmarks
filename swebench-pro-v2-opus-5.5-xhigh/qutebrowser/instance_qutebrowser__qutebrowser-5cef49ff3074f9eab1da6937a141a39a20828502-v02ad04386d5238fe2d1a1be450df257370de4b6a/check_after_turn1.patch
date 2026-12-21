@@ -1,0 +1,284 @@
+diff --git a/qutebrowser/misc/guiprocess.py b/qutebrowser/misc/guiprocess.py
+index 00e8e21..9c8f44a 100644
+--- a/qutebrowser/misc/guiprocess.py
++++ b/qutebrowser/misc/guiprocess.py
+@@ -23,6 +23,7 @@ import dataclasses
+ import locale
+ import shlex
+ import shutil
++import signal
+ from typing import Mapping, Sequence, Dict, Optional
+ 
+ from qutebrowser.qt.core import (pyqtSlot, pyqtSignal, QObject, QProcess,
+@@ -96,6 +97,30 @@ class ProcessOutcome:
+         assert self.code is not None
+         return self.status == QProcess.ExitStatus.NormalExit and self.code == 0
+ 
++    def was_sigterm(self) -> bool:
++        """Whether the process was terminated by a SIGTERM signal.
++
++        This must not be called if the process didn't exit yet.
++        """
++        assert self.status is not None, "Process didn't finish yet"
++        assert self.code is not None
++        return (self.status == QProcess.ExitStatus.CrashExit and
++                self.code == signal.SIGTERM.value)
++
++    def _crash_signal(self) -> Optional[signal.Signals]:
++        """Get the Python signal which caused a crashed process to end.
++
++        Returns None if the signal is unknown.
++        """
++        if self.status != QProcess.ExitStatus.CrashExit:
++            return None
++        if self.code is None:
++            return None
++        try:
++            return signal.Signals(self.code)
++        except ValueError:
++            return None
++
+     def __str__(self) -> str:
+         if self.running:
+             return f"{self.what.capitalize()} is running."
+@@ -106,7 +131,12 @@ class ProcessOutcome:
+         assert self.code is not None
+ 
+         if self.status == QProcess.ExitStatus.CrashExit:
+-            return f"{self.what.capitalize()} crashed."
++            kind = 'terminated' if self.was_sigterm() else 'crashed'
++            msg = f"{self.what.capitalize()} {kind} with status {self.code}"
++            sig = self._crash_signal()
++            if sig is not None:
++                msg += f" ({sig.name})"
++            return msg + "."
+         elif self.was_successful():
+             return f"{self.what.capitalize()} exited successfully."
+ 
+@@ -124,6 +154,8 @@ class ProcessOutcome:
+             return 'running'
+         elif self.status is None:
+             return 'not started'
++        elif self.was_sigterm():
++            return 'terminated'
+         elif self.status == QProcess.ExitStatus.CrashExit:
+             return 'crashed'
+         elif self.was_successful():
+@@ -319,9 +351,10 @@ class GUIProcess(QObject):
+                 message.error(
+                     self._elide_output(self.stderr), replace=f"stderr-{self.pid}")
+ 
+-        if self.outcome.was_successful():
++        if self.outcome.was_successful() or self.outcome.was_sigterm():
+             if self.verbose:
+-                message.info(str(self.outcome))
++                message.info(
++                    f"{self.outcome} See :process {self.pid} for details.")
+             self._cleanup_timer.start()
+         else:
+             if self.stdout:
+diff --git a/tests/unit/misc/test_guiprocess_signals.py b/tests/unit/misc/test_guiprocess_signals.py
+new file mode 100644
+index 0000000..1ba5427
+--- /dev/null
++++ b/tests/unit/misc/test_guiprocess_signals.py
+@@ -0,0 +1,199 @@
++# vim: ft=python fileencoding=utf-8 sts=4 sw=4 et:
++
++# This file is part of qutebrowser.
++#
++# qutebrowser is free software: you can redistribute it and/or modify
++# it under the terms of the GNU General Public License as published by
++# the Free Software Foundation, either version 3 of the License, or
++# (at your option) any later version.
++#
++# qutebrowser is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++# GNU General Public License for more details.
++#
++# You should have received a copy of the GNU General Public License
++# along with qutebrowser.  If not, see <https://www.gnu.org/licenses/>.
++
++"""Tests for signal handling in qutebrowser.misc.guiprocess."""
++
++import signal
++import logging
++
++import pytest
++from qutebrowser.qt.core import QProcess
++
++from qutebrowser.misc import guiprocess
++from qutebrowser.utils import usertypes
++from qutebrowser.qt import sip
++
++
++CRASH = QProcess.ExitStatus.CrashExit
++NORMAL = QProcess.ExitStatus.NormalExit
++
++
++@pytest.fixture
++def proc(qtbot, caplog, monkeypatch):
++    """A fixture providing a GUIProcess and cleaning it up after the test."""
++    p = guiprocess.GUIProcess('testprocess')
++    monkeypatch.setattr(p._proc, 'processId', lambda: 1234)
++    yield p
++    if (not sip.isdeleted(p._proc) and
++            p._proc.state() != QProcess.ProcessState.NotRunning):
++        with caplog.at_level(logging.ERROR):
++            with qtbot.wait_signal(p.finished, timeout=10000,
++                                   raising=False) as blocker:
++                p._proc.terminate()
++            if not blocker.signal_triggered:
++                p._proc.kill()
++            p._proc.waitForFinished()
++
++
++@pytest.fixture
++def fake_proc(qtbot, monkeypatch, stubs):
++    """A fixture providing a GUIProcess with a mocked QProcess."""
++    p = guiprocess.GUIProcess('testprocess')
++    monkeypatch.setattr(p, '_proc', stubs.FakeProcess())
++    p.pid = 1234
++    return p
++
++
++@pytest.mark.parametrize('status, code, expected_str, expected_state, sigterm', [
++    (CRASH, 11, 'Testprocess crashed with status 11 (SIGSEGV).',
++     'crashed', False),
++    (CRASH, 15, 'Testprocess terminated with status 15 (SIGTERM).',
++     'terminated', True),
++    (NORMAL, 0, 'Testprocess exited successfully.', 'successful', False),
++    (NORMAL, 1, 'Testprocess exited with status 1.', 'unsuccessful', False),
++    (NORMAL, 15, 'Testprocess exited with status 15.', 'unsuccessful', False),
++])
++def test_outcome_finished(status, code, expected_str, expected_state, sigterm):
++    outcome = guiprocess.ProcessOutcome(
++        what='testprocess', running=False, status=status, code=code)
++    assert str(outcome) == expected_str
++    assert outcome.state_str() == expected_state
++    assert outcome.was_sigterm() == sigterm
++    assert outcome.was_successful() == (status == NORMAL and code == 0)
++
++
++def test_outcome_running_and_not_started():
++    running = guiprocess.ProcessOutcome(what='testprocess', running=True)
++    assert running.state_str() == 'running'
++    assert str(running) == 'Testprocess is running.'
++
++    not_started = guiprocess.ProcessOutcome(what='testprocess')
++    assert not_started.state_str() == 'not started'
++    assert str(not_started) == 'Testprocess did not start.'
++
++
++def test_crash_signal_known():
++    segv = guiprocess.ProcessOutcome(what='testprocess', status=CRASH, code=11)
++    assert segv._crash_signal() == signal.SIGSEGV
++
++    term = guiprocess.ProcessOutcome(what='testprocess', status=CRASH, code=15)
++    assert term._crash_signal() == signal.SIGTERM
++
++
++def test_crash_signal_unknown():
++    outcome = guiprocess.ProcessOutcome(what='testprocess', status=CRASH, code=200)
++    assert outcome._crash_signal() is None
++    assert outcome.state_str() == 'crashed'
++    assert not outcome.was_sigterm()
++    assert str(outcome) == 'Testprocess crashed with status 200.'
++
++
++@pytest.mark.parametrize('verbose', [True, False])
++def test_on_finished_sigterm(fake_proc, message_mock, caplog, verbose):
++    fake_proc.verbose = verbose
++    with caplog.at_level(logging.ERROR):
++        fake_proc._on_finished(15, CRASH)
++
++    if verbose:
++        msg = message_mock.getmsg(usertypes.MessageLevel.info)
++        assert msg.text == ("Testprocess terminated with status 15 (SIGTERM). "
++                            "See :process 1234 for details.")
++    else:
++        assert not message_mock.messages
++
++    assert fake_proc.outcome.state_str() == 'terminated'
++    assert fake_proc.outcome.was_sigterm()
++
++
++@pytest.mark.parametrize('verbose', [True, False])
++def test_on_finished_success(fake_proc, message_mock, caplog, verbose):
++    fake_proc.verbose = verbose
++    with caplog.at_level(logging.ERROR):
++        fake_proc._on_finished(0, NORMAL)
++
++    if verbose:
++        msg = message_mock.getmsg(usertypes.MessageLevel.info)
++        assert msg.text == ("Testprocess exited successfully. "
++                            "See :process 1234 for details.")
++    else:
++        assert not message_mock.messages
++
++    assert fake_proc.outcome.state_str() == 'successful'
++
++
++@pytest.mark.parametrize('verbose', [True, False])
++def test_on_finished_sigsegv(fake_proc, message_mock, caplog, verbose):
++    fake_proc.verbose = verbose
++    with caplog.at_level(logging.ERROR):
++        fake_proc._on_finished(11, CRASH)
++
++    msg = message_mock.getmsg(usertypes.MessageLevel.error)
++    assert msg.text == ("Testprocess crashed with status 11 (SIGSEGV). "
++                        "See :process 1234 for details.")
++    assert fake_proc.outcome.state_str() == 'crashed'
++    assert not fake_proc.outcome.was_sigterm()
++
++
++@pytest.mark.posix
++def test_real_process_sigsegv(qtbot, proc, message_mock, py_proc, caplog):
++    with caplog.at_level(logging.ERROR):
++        with qtbot.wait_signal(proc.finished, timeout=10000):
++            proc.start(*py_proc(
++                "import os, signal; os.kill(os.getpid(), signal.SIGSEGV)"))
++
++    msg = message_mock.getmsg(usertypes.MessageLevel.error)
++    assert msg.text == ("Testprocess crashed with status 11 (SIGSEGV). "
++                        "See :process 1234 for details.")
++
++    assert not proc.outcome.running
++    assert proc.outcome.status == CRASH
++    assert str(proc.outcome) == 'Testprocess crashed with status 11 (SIGSEGV).'
++    assert proc.outcome.state_str() == 'crashed'
++    assert not proc.outcome.was_successful()
++    assert not proc.outcome.was_sigterm()
++
++
++@pytest.mark.posix
++@pytest.mark.parametrize('verbose', [True, False])
++def test_real_process_sigterm(qtbot, proc, message_mock, py_proc, caplog,
++                              verbose):
++    proc.verbose = verbose
++    with caplog.at_level(logging.ERROR):
++        with qtbot.wait_signal(proc.finished, timeout=10000):
++            proc.start(*py_proc(
++                "import os, signal; os.kill(os.getpid(), signal.SIGTERM)"))
++
++    msgs = message_mock.messages
++    if verbose:
++        assert len(msgs) == 2
++        assert msgs[0].level == usertypes.MessageLevel.info
++        assert msgs[0].text.startswith("Executing:")
++        assert msgs[1].level == usertypes.MessageLevel.info
++        assert msgs[1].text == (
++            "Testprocess terminated with status 15 (SIGTERM). "
++            "See :process 1234 for details.")
++    else:
++        assert not msgs
++
++    assert not proc.outcome.running
++    assert proc.outcome.status == CRASH
++    assert proc.outcome.code == 15
++    assert str(proc.outcome) == (
++        'Testprocess terminated with status 15 (SIGTERM).')
++    assert proc.outcome.state_str() == 'terminated'
++    assert proc.outcome.was_sigterm()
++    assert not proc.outcome.was_successful()

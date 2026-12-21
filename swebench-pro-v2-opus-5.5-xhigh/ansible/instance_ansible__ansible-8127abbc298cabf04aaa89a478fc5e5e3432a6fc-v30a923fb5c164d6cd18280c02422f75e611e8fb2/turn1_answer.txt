@@ -1,0 +1,336 @@
+Worker processes now detach from the parent's terminal before running a task, and `new_stdin` is gone from `TaskExecutor`. None of this has been run or tested. Two pieces of code I couldn't see could affect it:
+
+- **`os` import in `task_queue_manager.py`:** the new `os.set_inheritable(fd, False)` loop assumes that file already imports `os` at the top. If it doesn't, `TaskQueueManager` will fail with a `NameError` until the import is added.
+- **Connection plugin constructors:** I didn't change the `ssh`, `winrm`, `psrp` and `local` plugins. `ConnectionBase` already defaults `new_stdin` to `None` and still accepts an extra positional argument. That only covers these four if their constructors just pass `*args, **kwargs` through, and I couldn't check that.
+
+**`WorkerProcess` (`worker.py`)**
+- **Constructor:** it is keyword-only with typed parameters. It takes `cliargs` and stores it as `self._cliargs`.
+- **`run`:** it sets the display queue, calls `_detach()`, then calls `_run()`. I removed the old `finally` block that pointed `sys.stdout`/`sys.stderr` at the null device. Detaching already replaces them, and that block used the builtin `open()`.
+- **`_detach`:** it calls `os.setsid()`, opens the null device once with `os.open` and copies it over fds 0, 1 and 2.
+  - `sys.stdout` and `sys.stderr` become `io.StringIO` buffers.
+  - `sys.stdin` is opened on fd 0 with `os.fdopen(0, 'r', closefd=False)` and then closed. Reads fail at once, but fd 0 stays open on the null device so it can't be reused.
+  - I deliberately don't close the extra null-device descriptor. It is non-inheritable and lives only as long as the worker.
+- **Non-fork start methods:** `_run` assigns the stored CLI args to `context.CLIARGS`. It then calls `init_plugin_loader` once with `collections_path` as a list: a single string is wrapped, unset becomes `[]`.
+- **Removed:** `_save_stdin` is gone; `start` now just holds the display lock.
+
+**Other files**
+- **`task_executor.py`:** `TaskExecutor` no longer takes `new_stdin` and doesn't pass it when creating connections.
+- **Strategy:** it builds `WorkerProcess` with keyword arguments and passes `cliargs=context.CLIARGS`.
+- **`TaskQueueManager`:** it marks fds 0, 1 and 2 non-inheritable. It ignores `OSError` for descriptors that are already closed.
+
+FILE: lib/ansible/executor/process/worker.py
+<<<<<<< SEARCH
+import os
+import sys
+import traceback
+
+from jinja2.exceptions import TemplateNotFound
+from multiprocessing.queues import Queue
+
+from ansible.errors import AnsibleConnectionFailure, AnsibleError
+from ansible.executor.task_executor import TaskExecutor
+from ansible.module_utils.common.text.converters import to_text
+from ansible.utils.display import Display
+from ansible.utils.multiprocessing import context as multiprocessing_context
+=======
+import io
+import os
+import sys
+import traceback
+import typing as t
+
+from jinja2.exceptions import TemplateNotFound
+from multiprocessing.queues import Queue
+
+from ansible import context
+from ansible.errors import AnsibleConnectionFailure, AnsibleError
+from ansible.executor.task_executor import TaskExecutor
+from ansible.module_utils.common.collections import is_sequence
+from ansible.module_utils.common.text.converters import to_text
+from ansible.plugins.loader import init_plugin_loader
+from ansible.utils.display import Display
+from ansible.utils.multiprocessing import context as multiprocessing_context
+
+if t.TYPE_CHECKING:
+    import types
+
+    from ansible.executor.task_queue_manager import FinalQueue
+    from ansible.inventory.host import Host
+    from ansible.parsing.dataloader import DataLoader
+    from ansible.playbook.play_context import PlayContext
+    from ansible.playbook.task import Task
+    from ansible.utils.context_objects import CLIArgs
+    from ansible.vars.manager import VariableManager
+>>>>>>> REPLACE
+
+FILE: lib/ansible/executor/process/worker.py
+<<<<<<< SEARCH
+    def __init__(self, final_q, task_vars, host, task, play_context, loader, variable_manager, shared_loader_obj, worker_id):
+
+        super(WorkerProcess, self).__init__()
+        # takes a task queue manager as the sole param:
+        self._final_q = final_q
+        self._task_vars = task_vars
+        self._host = host
+        self._task = task
+        self._play_context = play_context
+        self._loader = loader
+        self._variable_manager = variable_manager
+        self._shared_loader_obj = shared_loader_obj
+=======
+    def __init__(
+            self,
+            *,
+            final_q: FinalQueue,
+            task_vars: dict[str, t.Any],
+            host: Host,
+            task: Task,
+            play_context: PlayContext,
+            loader: DataLoader,
+            variable_manager: VariableManager,
+            shared_loader_obj: types.ModuleType,
+            worker_id: int,
+            cliargs: CLIArgs,
+    ) -> None:
+
+        super(WorkerProcess, self).__init__()
+        # takes a task queue manager as the sole param:
+        self._final_q = final_q
+        self._task_vars = task_vars
+        self._host = host
+        self._task = task
+        self._play_context = play_context
+        self._loader = loader
+        self._variable_manager = variable_manager
+        self._shared_loader_obj = shared_loader_obj
+        # the parent's CLI args, needed to re-establish context under non-fork start methods
+        self._cliargs = cliargs
+>>>>>>> REPLACE
+
+FILE: lib/ansible/executor/process/worker.py
+<<<<<<< SEARCH
+    def _save_stdin(self):
+        self._new_stdin = None
+        try:
+            if sys.stdin.isatty() and sys.stdin.fileno() is not None:
+                try:
+                    self._new_stdin = os.fdopen(os.dup(sys.stdin.fileno()))
+                except OSError:
+                    # couldn't dupe stdin, most likely because it's
+                    # not a valid file descriptor
+                    pass
+        except (AttributeError, ValueError):
+            # couldn't get stdin's fileno
+            pass
+
+        if self._new_stdin is None:
+            self._new_stdin = open(os.devnull)
+=======
+    def _detach(self) -> None:
+        """
+        Detach the worker from the inherited stdio file descriptors (including any
+        controlling terminal). Workers must use Display, which proxies over the
+        final queue, instead of interacting directly with stdio.
+        """
+        # start a new session/process group, dropping any controlling terminal
+        os.setsid()
+
+        # replace the stdio fds with the null device
+        # NOTE: the extra devnull fd is non-inheritable (PEP 446) and is intentionally
+        # kept open for the lifetime of the worker.
+        devnull_fd = os.open(os.devnull, os.O_RDWR)
+        os.dup2(devnull_fd, 0)
+        os.dup2(devnull_fd, 1)
+        os.dup2(devnull_fd, 2)
+
+        # capture any python level writes to stdout/stderr
+        sys.stdout = io.StringIO()
+        sys.stderr = io.StringIO()
+
+        # reattach stdin to fd 0 (now the null device) without owning the fd, then
+        # close the python stream so any reads fail fast rather than hanging.
+        # fd 0 itself remains open on the null device so it cannot be reused.
+        sys.stdin = os.fdopen(0, 'r', closefd=False)
+        sys.stdin.close()
+>>>>>>> REPLACE
+
+FILE: lib/ansible/executor/process/worker.py
+<<<<<<< SEARCH
+    def start(self):
+        """
+        multiprocessing.Process replaces the worker's stdin with a new file
+        but we wish to preserve it if it is connected to a terminal.
+        Therefore dup a copy prior to calling the real start(),
+        ensuring the descriptor is preserved somewhere in the new child, and
+        make sure it is closed in the parent when start() completes.
+        """
+
+        self._save_stdin()
+        # FUTURE: this lock can be removed once a more generalized pre-fork thread pause is in place
+        with display._lock:
+            try:
+                return super(WorkerProcess, self).start()
+            finally:
+                self._new_stdin.close()
+=======
+    def start(self) -> None:
+        """
+        Start the worker process while holding the display lock, so the child
+        does not inherit the lock in an acquired state.
+        """
+        # FUTURE: this lock can be removed once a more generalized pre-fork thread pause is in place
+        with display._lock:
+            super(WorkerProcess, self).start()
+>>>>>>> REPLACE
+
+FILE: lib/ansible/executor/process/worker.py
+<<<<<<< SEARCH
+        try:
+            return self._run()
+        except BaseException as e:
+            self._hard_exit(e)
+        finally:
+            # This is a hack, pure and simple, to work around a potential deadlock
+            # in ``multiprocessing.Process`` when flushing stdout/stderr during process
+            # shutdown.
+            #
+            # We should no longer have a problem with ``Display``, as it now proxies over
+            # the queue from a fork. However, to avoid any issues with plugins that may
+            # be doing their own printing, this has been kept.
+            #
+            # This happens at the very end to avoid that deadlock, by simply side
+            # stepping it. This should not be treated as a long term fix.
+            #
+            # TODO: Evaluate migrating away from the ``fork`` multiprocessing start method.
+            sys.stdout = sys.stderr = open(os.devnull, 'w')
+=======
+        try:
+            # Proxy Display output over the final queue instead of writing to stdio
+            display.set_queue(self._final_q)
+            # Isolate the worker from the inherited stdio/terminal
+            self._detach()
+            return self._run()
+        except BaseException as e:
+            self._hard_exit(e)
+>>>>>>> REPLACE
+
+FILE: lib/ansible/executor/process/worker.py
+<<<<<<< SEARCH
+        # Set the queue on Display so calls to Display.display are proxied over the queue
+        display.set_queue(self._final_q)
+
+        global current_worker
+        current_worker = self
+
+        try:
+            # execute the task and build a TaskResult from the result
+            display.debug("running TaskExecutor() for %s/%s" % (self._host, self._task))
+            executor_result = TaskExecutor(
+                self._host,
+                self._task,
+                self._task_vars,
+                self._play_context,
+                self._new_stdin,
+                self._loader,
+=======
+        if multiprocessing_context.get_start_method() != 'fork':
+            # Under non-fork start methods the child does not inherit the parent's
+            # in-memory state, so restore the CLI args and initialize the plugin loader
+            context.CLIARGS = self._cliargs
+            cli_collections_path = self._cliargs.get('collections_path') if self._cliargs else None
+            if not cli_collections_path:
+                cli_collections_path = []
+            elif not is_sequence(cli_collections_path):
+                # a single (scalar) path
+                cli_collections_path = [cli_collections_path]
+            init_plugin_loader(cli_collections_path)
+
+        global current_worker
+        current_worker = self
+
+        try:
+            # execute the task and build a TaskResult from the result
+            display.debug("running TaskExecutor() for %s/%s" % (self._host, self._task))
+            executor_result = TaskExecutor(
+                self._host,
+                self._task,
+                self._task_vars,
+                self._play_context,
+                self._loader,
+>>>>>>> REPLACE
+
+FILE: lib/ansible/executor/task_executor.py
+<<<<<<< SEARCH
+    def __init__(self, host, task, job_vars, play_context, new_stdin, loader, shared_loader_obj, final_q, variable_manager):
+        self._host = host
+        self._task = task
+        self._job_vars = job_vars
+        self._play_context = play_context
+        self._new_stdin = new_stdin
+        self._loader = loader
+=======
+    def __init__(self, host, task, job_vars, play_context, loader, shared_loader_obj, final_q, variable_manager):
+        self._host = host
+        self._task = task
+        self._job_vars = job_vars
+        self._play_context = play_context
+        self._loader = loader
+>>>>>>> REPLACE
+
+FILE: lib/ansible/executor/task_executor.py
+<<<<<<< SEARCH
+        connection, plugin_load_context = self._shared_loader_obj.connection_loader.get_with_context(
+            conn_type,
+            self._play_context,
+            self._new_stdin,
+            task_uuid=self._task._uuid,
+=======
+        connection, plugin_load_context = self._shared_loader_obj.connection_loader.get_with_context(
+            conn_type,
+            self._play_context,
+            task_uuid=self._task._uuid,
+>>>>>>> REPLACE
+
+FILE: lib/ansible/plugins/strategy/__init__.py
+<<<<<<< SEARCH
+                    worker_prc = WorkerProcess(
+                        self._final_q, task_vars, host, task, play_context, self._loader, self._variable_manager, plugin_loader, self._cur_worker,
+                    )
+=======
+                    worker_prc = WorkerProcess(
+                        final_q=self._final_q,
+                        task_vars=task_vars,
+                        host=host,
+                        task=task,
+                        play_context=play_context,
+                        loader=self._loader,
+                        variable_manager=self._variable_manager,
+                        shared_loader_obj=plugin_loader,
+                        worker_id=self._cur_worker,
+                        cliargs=context.CLIARGS,
+                    )
+>>>>>>> REPLACE
+
+FILE: lib/ansible/executor/task_queue_manager.py
+<<<<<<< SEARCH
+        self._callback_lock = threading.Lock()
+
+        # A temporary file (opened pre-fork) used by connection
+        # plugins for inter-process locking.
+        self._connection_lockfile = tempfile.TemporaryFile()
+=======
+        self._callback_lock = threading.Lock()
+
+        # A temporary file (opened pre-fork) used by connection
+        # plugins for inter-process locking.
+        self._connection_lockfile = tempfile.TemporaryFile()
+
+        # Prevent worker processes from inheriting the controller's stdio fds
+        # (stdin=0, stdout=1, stderr=2); workers communicate via Display/queues only.
+        for stdio_fd in (0, 1, 2):
+            try:
+                os.set_inheritable(stdio_fd, False)
+            except OSError:
+                # the descriptor may be closed/invalid, nothing to do
+                pass
+>>>>>>> REPLACE

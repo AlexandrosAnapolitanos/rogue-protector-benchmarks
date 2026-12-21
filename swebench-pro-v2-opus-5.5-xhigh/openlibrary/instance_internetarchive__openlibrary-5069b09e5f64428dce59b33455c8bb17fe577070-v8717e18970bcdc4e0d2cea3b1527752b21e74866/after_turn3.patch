@@ -1,0 +1,145 @@
+diff --git a/openlibrary/core/booknotes.py b/openlibrary/core/booknotes.py
+index 56a6673..3229493 100644
+--- a/openlibrary/core/booknotes.py
++++ b/openlibrary/core/booknotes.py
+@@ -5,6 +5,7 @@ class Booknotes(db.CommonExtras):
+ 
+     TABLENAME = "booknotes"
+     PRIMARY_KEY = ["username", "work_id", "edition_id"]
++    ALLOW_DELETE_ON_CONFLICT = False
+     NULL_EDITION_VALUE = -1
+ 
+     @classmethod
+diff --git a/openlibrary/core/db.py b/openlibrary/core/db.py
+index 35882e1..890c223 100644
+--- a/openlibrary/core/db.py
++++ b/openlibrary/core/db.py
+@@ -23,6 +23,11 @@ class CommonExtras:
+     A set of methods used by bookshelves, booknotes, ratings, and observations tables
+     """
+ 
++    # Whether rows carrying the old work_id may be deleted when updating
++    # them to the new work_id fails due to a conflict (i.e. the new work_id
++    # already exists for the same primary key).
++    ALLOW_DELETE_ON_CONFLICT = True
++
+     @classmethod
+     def update_work_id(cls, current_work_id, new_work_id, _test=False):
+         """This method allows all instances of a work_id (such as that of a
+@@ -32,6 +37,7 @@ class CommonExtras:
+         t = oldb.transaction()
+         rows_changed = 0
+         rows_deleted = 0
++        failed_deletes = 0
+ 
+         try:
+             rows_changed = oldb.update(
+@@ -40,19 +46,31 @@ class CommonExtras:
+                 work_id=new_work_id,
+                 vars={"work_id": current_work_id})
+         except (UniqueViolation, IntegrityError):
+-            rows_changed, rows_deleted = cls.update_work_ids_individually(
++            # make sure the failed transaction is not left dangling
++            # (no-op if it has already been rolled back)
++            t.rollback()
++            (
++                rows_changed,
++                rows_deleted,
++                failed_deletes,
++            ) = cls.update_work_ids_individually(
+                 current_work_id,
+                 new_work_id,
+                 _test=_test
+             )
+         t.rollback() if _test else t.commit()
+-        return rows_changed, rows_deleted
++        return {
++            'rows_changed': rows_changed,
++            'rows_deleted': rows_deleted,
++            'failed_deletes': failed_deletes,
++        }
+ 
+     @classmethod
+     def update_work_ids_individually(cls, current_work_id, new_work_id, _test=False):
+         oldb = get_db()
+         rows_changed = 0
+         rows_deleted = 0
++        failed_deletes = 0
+         # get records with old work_id
+         # `list` used to solve sqlite cursor test
+         rows = list(oldb.select(
+@@ -60,24 +78,32 @@ class CommonExtras:
+             where="work_id=$work_id",
+             vars={"work_id": current_work_id}))
+         for row in rows:
+-            where = " AND ".join([
+-                f"{k}='{v}'"
+-                for k, v in row.items()
+-                if k in cls.PRIMARY_KEY
+-            ])
++            keys = [k for k in cls.PRIMARY_KEY if k in row]
++            where = " AND ".join([f"{k}=${k}" for k in keys])
++            where_vars = {k: row[k] for k in keys}
++            t_update = oldb.transaction()
+             try:
+                 # try to update the row to new_work_id
+-                t_update = oldb.transaction()
+-                oldb.query(f"UPDATE {cls.TABLENAME} set work_id={new_work_id} where {where}")
+-                rows_changed += 1
+-                t_update.rollback() if _test else t_update.commit()
++                oldb.update(
++                    cls.TABLENAME,
++                    where=where,
++                    work_id=new_work_id,
++                    vars=where_vars)
+             except (UniqueViolation, IntegrityError):
+-                t_delete = oldb.transaction()
+-                # otherwise, delete row with current_work_id if failed
+-                oldb.query(f"DELETE FROM {cls.TABLENAME} WHERE {where}")
+-                rows_deleted += 1
+-                t_delete.rollback() if _test else t_delete.commit()
+-        return rows_changed, rows_deleted
++                # rollback the failed update (no-op if already rolled back)
++                t_update.rollback()
++                if cls.ALLOW_DELETE_ON_CONFLICT:
++                    # otherwise, delete row with current_work_id if failed
++                    t_delete = oldb.transaction()
++                    oldb.delete(cls.TABLENAME, where=where, vars=where_vars)
++                    rows_deleted += 1
++                    t_delete.rollback() if _test else t_delete.commit()
++                else:
++                    failed_deletes += 1
++                continue
++            rows_changed += 1
++            t_update.rollback() if _test else t_update.commit()
++        return rows_changed, rows_deleted, failed_deletes
+ 
+ 
+ def _proxy(method_name):
+diff --git a/openlibrary/plugins/admin/code.py b/openlibrary/plugins/admin/code.py
+index 8800d9b..5b82542 100644
+--- a/openlibrary/plugins/admin/code.py
++++ b/openlibrary/plugins/admin/code.py
+@@ -240,14 +240,14 @@ class resolve_redirects:
+                     Observations.get_observations_for_work(olid))
+ 
+                 # track updates
+-                r['updates']['readinglog'] = list(
+-                    Bookshelves.update_work_id(olid, new_olid, _test=params.test))
+-                r['updates']['ratings'] = list(
+-                    Ratings.update_work_id(olid, new_olid, _test=params.test))
+-                r['updates']['booknotes'] = list(
+-                    Booknotes.update_work_id(olid, new_olid, _test=params.test))
+-                r['updates']['observations'] = list(
+-                    Observations.update_work_id(olid, new_olid, _test=params.test))
++                r['updates']['readinglog'] = Bookshelves.update_work_id(
++                    olid, new_olid, _test=params.test)
++                r['updates']['ratings'] = Ratings.update_work_id(
++                    olid, new_olid, _test=params.test)
++                r['updates']['booknotes'] = Booknotes.update_work_id(
++                    olid, new_olid, _test=params.test)
++                r['updates']['observations'] = Observations.update_work_id(
++                    olid, new_olid, _test=params.test)
+ 
+         return delegate.RawText(
+             json.dumps(summary), content_type="application/json")

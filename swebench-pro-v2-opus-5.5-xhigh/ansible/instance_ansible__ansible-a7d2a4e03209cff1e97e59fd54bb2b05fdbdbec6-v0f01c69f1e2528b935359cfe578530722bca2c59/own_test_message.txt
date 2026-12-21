@@ -1,0 +1,2027 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+## Title
+
+Display methods in forked worker processes are not deduplicated globally
+
+## Summary
+
+When warnings or deprecation messages are triggered inside worker processes, they are displayed directly by the fork rather than routed through the main process. This bypasses the global deduplication mechanism and causes duplicate or inconsistent output when multiple forks emit the same warnings.
+
+## Current behavior
+
+- display and warning messages called from a fork are written directly.
+
+- Each forked process can emit its own copy of the same message.
+
+- Deduplication only happens per-process, so duplicates appear when multiple workers are active.
+
+## Expected behavior
+
+- Display-related calls (display, warning) in worker processes should be proxied to the main process via `_final_q`, preserving the method name and the caller-supplied arguments.
+
+- The proxying must forward exactly the caller-supplied arguments without synthesizing any default keyword arguments.
+
+## Requirements
+- The `Display` class should ensure that calls to the `display` and `warning` methods from a forked worker process are routed to the main process via `_final_q`, preserving the specific method name and the caller-supplied arguments.
+
+- In a child process (i.e., when `self._final_q` is set), proxying must be performed by the `@proxy_display` decorator, which must forward exactly the caller-supplied `*args` and `**kwargs` (no synthesized/default kwargs). If the caller passed no kwargs, the proxied call must contain none.
+
+- A call to `Display.display(msg, …)` inside a child process with `_final_q` defined must result in exactly one invocation of `_final_q.send_display('display', msg, *args, **kwargs)`, using the literal `'display'` as the first argument.
+
+- A call to `Display.warning(msg, …)` inside a child process with `_final_q` defined must result in exactly one invocation of `_final_q.send_display('warning', msg, *args, **kwargs)`, using the literal `'warning'` as the first argument.
+
+## New Interfaces
+- Path: `lib/ansible/utils/display.py`
+- Name: `proxy_display`
+- Type: function
+- Input: method (callable)
+- Output: callable
+- Description: Decorator that intercepts calls to Display methods and proxies them through the queue when running in a forked worker process.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/utils/display.py — display (starts at line 340)
+```
+def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+        """ Display a message to the user
+
+        Note: msg *must* be a unicode string to prevent UnicodeError tracebacks.
+        """
+
+        if not isinstance(msg, str):
+            raise TypeError(f'Display message must be str, not: {msg.__class__.__name__}')
+
+        if self._final_q:
+            # If _final_q is set, that means we are in a WorkerProcess
+            # and instead of displaying messages directly from the fork
+            # we will proxy them through the queue
+            return self._final_q.send_display(msg, color=color, stderr=stderr,
+                                              screen_only=screen_only, log_only=log_only, newline=newline)
+
+        nocolor = msg
+
+        if not log_only:
+
+            has_newline = msg.endswith(u'\n')
+            if has_newline:
+                msg2 = msg[:-1]
+            else:
+                msg2 = msg
+
+            if color:
+                msg2 = stringc(msg2, color)
+
+            if has_newline or newline:
+                msg2 = msg2 + u'\n'
+
+            # Note: After Display() class is refactored need to update the log capture
+            # code in 'bin/ansible-connection' (and other relevant places).
+            if not stderr:
+                fileobj = sys.stdout
+            else:
+                fileobj = sys.stderr
+
+            with self._lock:
+                fileobj.write(msg2)
+
+            # With locks, and the fact that we aren't printing from forks
+            # just write, and let the system flush. Everything should come out peachy
+            # I've left this code for historical purposes, or in case we need to add this
+            # back at a later date. For now ``TaskQueueManager.cleanup`` will perform a
+            # final flush at shutdown.
+            # try:
+            #     fileobj.flush()
+            # except IOError as e:
+            #     # Ignore EPIPE in case fileobj has been prematurely closed, eg.
+            #     # when piping to "head -n1"
+            #     if e.errno != errno.EPIPE:
+            #         raise
+
+        if logger and not screen_only:
+            msg2 = nocolor.lstrip('\n')
+
+            lvl = logging.INFO
+            if color:
+                # set logger level based on color (not great)
+                try:
+                    lvl = color_to_log_level[color]
+                except KeyError:
+                    # this should not happen, but JIC
+                    raise AnsibleAssertionError('Invalid color supplied to display: %s' % color)
+            # actually log
+            logger.log(lvl, msg2)
+```
+
+### lib/ansible/executor/task_queue_manager.py — FinalQueue (starts at line 79)
+```
+class FinalQueue(multiprocessing.queues.SimpleQueue):
+    def __init__(self, *args, **kwargs):
+        kwargs['ctx'] = multiprocessing_context
+        super().__init__(*args, **kwargs)
+
+    def send_callback(self, method_name, *args, **kwargs):
+        self.put(
+            CallbackSend(method_name, *args, **kwargs),
+        )
+
+    def send_task_result(self, *args, **kwargs):
+        if isinstance(args[0], TaskResult):
+            tr = args[0]
+        else:
+            tr = TaskResult(*args, **kwargs)
+        self.put(
+            tr,
+        )
+
+    def send_display(self, *args, **kwargs):
+        self.put(
+            DisplaySend(*args, **kwargs),
+        )
+
+    def send_prompt(self, **kwargs):
+        self.put(
+            PromptSend(**kwargs),
+        )
+```
+
+### test/units/utils/test_display.py — test_Display_display_fork (starts at line 105)
+```
+def test_Display_display_fork():
+    def test():
+        queue = MagicMock()
+        display = Display()
+        display.set_queue(queue)
+        display.display('foo')
+        queue.send_display.assert_called_once_with(
+            'foo', color=None, stderr=False, screen_only=False, log_only=False, newline=True
+        )
+
+    p = multiprocessing_context.Process(target=test)
+    p.start()
+    p.join()
+    assert p.exitcode == 0
+```
+
+### lib/ansible/plugins/strategy/__init__.py — results_thread_main (starts at line 113)
+```
+def results_thread_main(strategy):
+    while True:
+        try:
+            result = strategy._final_q.get()
+            if isinstance(result, StrategySentinel):
+                break
+            elif isinstance(result, DisplaySend):
+                display.display(*result.args, **result.kwargs)
+            elif isinstance(result, CallbackSend):
+                for arg in result.args:
+                    if isinstance(arg, TaskResult):
+                        strategy.normalize_task_result(arg)
+                        break
+                strategy._tqm.send_callback(result.method_name, *result.args, **result.kwargs)
+            elif isinstance(result, TaskResult):
+                strategy.normalize_task_result(result)
+                with strategy._results_lock:
+                    strategy._results.append(result)
+            elif isinstance(result, PromptSend):
+                try:
+                    value = display.prompt_until(
+                        result.prompt,
+                        private=result.private,
+                        seconds=result.seconds,
+                        complete_input=result.complete_input,
+                        interrupt_input=result.interrupt_input,
+                    )
+                except AnsibleError as e:
+                    value = e
+                except BaseException as e:
+                    # relay unexpected errors so bugs in display are reported and don't cause workers to hang
+                    try:
+                        raise AnsibleError(f"{e}") from e
+                    except AnsibleError as e:
+                        value = e
+                strategy._workers[result.worker_id].worker_queue.put(value)
+            else:
+                display.warning('Received an invalid object (%s) in the result queue: %r' % (type(result), result))
+        except (IOError, EOFError):
+            break
+        except queue.Empty:
+            pass
+```
+
+### lib/ansible/executor/process/worker.py — _run (starts at line 159)
+```
+def _run(self):
+        '''
+        Called when the process is started.  Pushes the result onto the
+        results queue. We also remove the host from the blocked hosts list, to
+        signify that they are ready for their next task.
+        '''
+
+        # import cProfile, pstats, StringIO
+        # pr = cProfile.Profile()
+        # pr.enable()
+
+        # Set the queue on Display so calls to Display.display are proxied over the queue
+        display.set_queue(self._final_q)
+
+        global current_worker
+        current_worker = self
+
+        try:
+            # execute the task and build a TaskResult from the result
+            display.debug("running TaskExecutor() for %s/%s" % (self._host, self._task))
+            executor_result = TaskExecutor(
+                self._host,
+                self._task,
+                self._task_vars,
+                self._play_context,
+                self._new_stdin,
+                self._loader,
+                self._shared_loader_obj,
+                self._final_q,
+                self._variable_manager,
+            ).run()
+
+            display.debug("done running TaskExecutor() for %s/%s [%s]" % (self._host, self._task, self._task._uuid))
+            self._host.vars = dict()
+            self._host.groups = []
+
+            # put the result on the result queue
+            display.debug("sending task result for task %s" % self._task._uuid)
+            try:
+                self._final_q.send_task_result(
+                    self._host.name,
+                    self._task._uuid,
+                    executor_result,
+                    task_fields=self._task.dump_attrs(),
+                )
+            except Exception as e:
+                display.debug(f'failed to send task result ({e}), sending surrogate result')
+                self._final_q.send_task_result(
+                    self._host.name,
+                    self._task._uuid,
+                    # Overriding the task result, to represent the failure
+                    {
+                        'failed': True,
+                        'msg': f'{e}',
+                        'exception': traceback.format_exc(),
+                    },
+                    # The failure pickling may have been caused by the task attrs, omit for safety
+                    {},
+                )
+            display.debug("done sending task result for task %s" % self._task._uuid)
+
+        except AnsibleConnectionFailure:
+            self._host.vars = dict()
+            self._host.groups = []
+            self._final_q.send_task_result(
+                self._host.name,
+                self._task._uuid,
+                dict(unreachable=True),
+                task_fields=self._task.dump_attrs(),
+            )
+
+        except Exception as e:
+            if not isinstance(e, (IOError, EOFError, KeyboardInterrupt, SystemExit)) or isinstance(e, TemplateNotFound):
+                try:
+                    self._host.vars = dict()
+                    self._host.groups = []
+                    self._final_q.send_task_result(
+                        self._host.name,
+                        self._task._uuid,
+                        dict(failed=True, exception=to_text(traceback.format_exc()), stdout=''),
+                        task_fields=self._task.dump_attrs(),
+                    )
+                except Exception:
+                    display.debug(u"WORKER EXCEPTION: %s" % to_text(e))
+                    display.debug(u"WORKER TRACEBACK: %s" % to_text(traceback.format_exc()))
+                finally:
+                    self._clean_up()
+
+        display.debug("WORKER PROCESS EXITING")
+
+        # pr.disable()
+        # s = StringIO.StringIO()
+        # sortby = 'time'
+        # ps = pstats.Stats(pr, stream=s).sort_stats(sortby)
+        # ps.print_stats()
+        # with open('worker_%06d.stats' % os.getpid(), 'w') as f:
+        #     f.write(s.getvalue())
+```
+
+### test/units/utils/test_display.py — test_Display_display_lock_fork (starts at line 129)
+```
+def test_Display_display_lock_fork(monkeypatch):
+    lock = MagicMock()
+    display = Display()
+    monkeypatch.setattr(display, '_lock', lock)
+    monkeypatch.setattr(display, '_final_q', MagicMock())
+    display.display('foo')
+    lock.__enter__.assert_not_called()
+```
+
+### lib/ansible/executor/task_queue_manager.py — send_display (starts at line 98)
+```
+def send_display(self, *args, **kwargs):
+        self.put(
+            DisplaySend(*args, **kwargs),
+        )
+```
+
+### lib/ansible/utils/display.py — Display (starts at line 256)
+```
+class Display(metaclass=Singleton):
+    def __init__(self, verbosity=0):
+
+        self._final_q = None
+
+        # NB: this lock is used to both prevent intermingled output between threads and to block writes during forks.
+        # Do not change the type of this lock or upgrade to a shared lock (eg multiprocessing.RLock).
+        self._lock = threading.RLock()
+
+        self.columns = None
+        self.verbosity = verbosity
+
+        # list of all deprecation messages to prevent duplicate display
+        self._deprecations = {}
+        self._warns = {}
+        self._errors = {}
+
+        self.b_cowsay = None
+        self.noncow = C.ANSIBLE_COW_SELECTION
+
+        self.set_cowsay_info()
+
+        if self.b_cowsay:
+            try:
+                cmd = subprocess.Popen([self.b_cowsay, "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                (out, err) = cmd.communicate()
+                if cmd.returncode:
+                    raise Exception
+                self.cows_available = {to_text(c) for c in out.split()}  # set comprehension
+                if C.ANSIBLE_COW_ACCEPTLIST and any(C.ANSIBLE_COW_ACCEPTLIST):
+                    self.cows_available = set(C.ANSIBLE_COW_ACCEPTLIST).intersection(self.cows_available)
+            except Exception:
+                # could not execute cowsay for some reason
+                self.b_cowsay = False
+
+        self._set_column_width()
+
+        try:
+            # NB: we're relying on the display singleton behavior to ensure this only runs once
+            _synchronize_textiowrapper(sys.stdout, self._lock)
+            _synchronize_textiowrapper(sys.stderr, self._lock)
+        except Exception as ex:
+            self.warning(f"failed to patch stdout/stderr for fork-safety: {ex}")
+
+        codecs.register_error('_replacing_warning_handler', self._replacing_warning_handler)
+        try:
+            sys.stdout.reconfigure(errors='_replacing_warning_handler')
+            sys.stderr.reconfigure(errors='_replacing_warning_handler')
+        except Exception as ex:
+            self.warning(f"failed to reconfigure stdout/stderr with custom encoding error handler: {ex}")
+
+        self.setup_curses = False
+    def _replacing_warning_handler(self, exception):
+        ...
+    def set_queue(self, queue):
+        ...
+    def set_cowsay_info(self):
+        ...
+    def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+        ...
+    def v(self, msg, host=None):
+        ...
+    def vv(self, msg, host=None):
+        ...
+    def vvv(self, msg, host=None):
+        ...
+    def vvvv(self, msg, host=None):
+        ...
+    def vvvvv(self, msg, host=None):
+        ...
+    def vvvvvv(self, msg, host=None):
+        ...
+    def debug(self, msg, host=None):
+        ...
+    def verbose(self, msg, host=None, caplevel=2):
+        ...
+    def get_deprecation_message(self, msg, version=None, removed=False, date=None, collection_name=None):
+        ...
+    def deprecated(self, msg, version=None, removed=False, date=None, collection_name=None):
+        ...
+    def warning(self, msg, formatted=False):
+        ...
+    def system_warning(self, msg):
+        ...
+    def banner(self, msg, color=None, cows=True):
+        ...
+    def banner_cowsay(self, msg, color=None):
+        ...
+    def error(self, msg, wrap_text=True):
+        ...
+    @staticmethod
+    def prompt(msg, private=False):
+        ...
+    def do_var_prompt(self, varname, private=True, prompt=None, encrypt=None, confirm=False, salt_size=None, salt=None, default=None, unsafe=None):
+        ...
+    def _set_column_width(self):
+        ...
+    def prompt_until(self, msg, private=False, seconds=None, interrupt_input=None, complete_input=None):
+        ...
+    def _read_non_blocking_stdin(
+        ...
+    @property
+    def _stdin(self):
+        ...
+    @property
+    def _stdin_fd(self):
+        ...
+    @property
+    def _stdout(self):
+        ...
+    @property
+    def _stdout_fd(self):
+        ...
+```
+
+### lib/ansible/utils/display.py — deprecated
+```
+def deprecated(self, msg, version=None, removed=False, date=None, collection_name=None):
+        if not removed and not C.DEPRECATION_WARNINGS:
+            return
+
+        message_text = self.get_deprecation_message(msg, version=version, removed=removed, date=date, collection_name=collection_name)
+
+        if removed:
+            raise AnsibleError(message_text)
+
+        wrapped = textwrap.wrap(message_text, self.columns, drop_whitespace=False)
+        message_text = "\n".join(wrapped) + "\n"
+
+        if message_text not in self._deprecations:
+            self.display(message_text.strip(), color=C.COLOR_DEPRECATE, stderr=True)
+            self._deprecations[message_text] = 1
+```
+
+### lib/ansible/utils/display.py — debug
+```
+def debug(self, msg, host=None):
+        if C.DEFAULT_DEBUG:
+            if host is None:
+                self.display("%6d %0.5f: %s" % (os.getpid(), time.time(), msg), color=C.COLOR_DEBUG)
+            else:
+                self.display("%6d %0.5f [%s]: %s" % (os.getpid(), time.time(), host, msg), color=C.COLOR_DEBUG)
+```
+
+### lib/ansible/utils/display.py — set_queue
+```
+def set_queue(self, queue):
+        """Set the _final_q on Display, so that we know to proxy display over the queue
+        instead of directly writing to stdout/stderr from forks
+
+        This is only needed in ansible.executor.process.worker:WorkerProcess._run
+        """
+        if multiprocessing_context.parent_process() is None:
+            raise RuntimeError('queue cannot be set in parent process')
+        self._final_q = queue
+```
+
+### lib/ansible/executor/task_queue_manager.py — <module>
+```
+# (c) 2012-2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 20-21 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @20) …
+import os
+import sys
+import tempfile
+import threading
+import time
+import typing as t
+import multiprocessing.queues
+
+from ansible import constants as C
+from ansible import context
+from ansible.errors import AnsibleError
+from ansible.executor.play_iterator import PlayIterator
+from ansible.executor.stats import AggregateStats
+from ansible.executor.task_result import TaskResult
+from ansible.module_utils.six import string_types
+from ansible.module_utils.common.text.converters import to_text, to_native
+from ansible.playbook.play_context import PlayContext
+from ansible.playbook.task import Task
+from ansible.plugins.loader import callback_loader, strategy_loader, module_loader
+from ansible.plugins.callback import CallbackBase
+from ansible.template import Templar
+from ansible.vars.hostvars import HostVars
+from ansible.vars.reserved import warn_if_reserved
+from ansible.utils.display import Display
+from ansible.utils.lock import lock_decorator
+from ansible.utils.multiprocessing import context as multiprocessing_context
+
+from dataclasses import dataclass
+# … lines 50-68 elided by DevLoops (extracted as separate symbols: __all__ [variable] @51, display [variable] @53, CallbackSend [ClassDef] @56, __init__ [FunctionDef] @57, DisplaySend [ClassDef] @63, __init__ [FunctionDef] @64) …
+@dataclass
+# … lines 70-470 elided by DevLoops (extracted as separate symbols: PromptSend [ClassDef] @70, private [variable] @73, seconds [variable] @74, interrupt_input [variable] @75, complete_input [variable] @76, FinalQueue [ClassDef] @79, __init__ [FunctionDef] @80, send_callback [FunctionDef] @84, +26 more) …
+```
+
+### lib/ansible/executor/task_queue_manager.py — CallbackSend
+```
+class CallbackSend:
+    def __init__(self, method_name, *args, **kwargs):
+        self.method_name = method_name
+        self.args = args
+        self.kwargs = kwargs
+```
+
+### lib/ansible/utils/display.py — <module>
+```
+# (c) 2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+from __future__ import (absolute_import, division, print_function)
+# … lines 19-20 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @19) …
+try:
+    import curses
+except ImportError:
+    HAS_CURSES = False
+else:
+    # this will be set to False if curses.setupterm() fails
+    HAS_CURSES = True
+
+import codecs
+import ctypes.util
+import fcntl
+import getpass
+import io
+import logging
+import os
+import random
+import subprocess
+import sys
+import termios
+import textwrap
+import threading
+import time
+import tty
+import typing as t
+
+from functools import wraps
+from struct import unpack, pack
+
+from ansible import constants as C
+from ansible.errors import AnsibleError, AnsibleAssertionError, AnsiblePromptInterrupt, AnsiblePromptNoninteractive
+from ansible.module_utils.common.text.converters import to_bytes, to_text
+from ansible.module_utils.six import text_type
+from ansible.utils.color import stringc
+from ansible.utils.multiprocessing import context as multiprocessing_context
+from ansible.utils.singleton import Singleton
+from ansible.utils.unsafe_proxy import wrap_var
+# … lines 57-146 elided by DevLoops (extracted as separate symbols: _LIBC [constant] @58, _LIBC.wcwidth.argtypes [variable] @59, _LIBC.wcswidth.argtypes [variable] @62, _MAX_INT [constant] @63, MOVE_TO_BOL [constant] @66, CLEAR_TO_EOL [constant] @67, get_text_width [FunctionDef] @70, FilterBlackList [ClassDef] @121, +5 more) …
+# TODO: make this a callback event instead
+if getattr(C, 'DEFAULT_LOG_PATH'):
+    path = C.DEFAULT_LOG_PATH
+    if path and (os.path.exists(path) and os.access(path, os.W_OK)) or os.access(os.path.dirname(path), os.W_OK):
+        # NOTE: level is kept at INFO to avoid security disclosures caused by certain libraries when using DEBUG
+        logging.basicConfig(filename=path, level=logging.INFO,  # DO NOT set to logging.DEBUG
+                            format='%(asctime)s p=%(process)d u=%(user)s n=%(name)s | %(message)s')
+
+        logger = logging.getLogger('ansible')
+        for handler in logging.root.handlers:
+            handler.addFilter(FilterBlackList(getattr(C, 'DEFAULT_LOG_FILTER', [])))
+            handler.addFilter(FilterUserInjector())
+    else:
+        print("[WARNING]: log file at %s is not writeable and we cannot create it, aborting\n" % path, file=sys.stderr)
+# … lines 161-749 elided by DevLoops (extracted as separate symbols: color_to_log_level [variable] @162, b_COW_PATHS [variable] @173, _synchronize_textiowrapper [FunctionDef] @181, setraw [FunctionDef] @200, clear_line [FunctionDef] @221, setup_prompt [FunctionDef] @226, setupterm [FunctionDef] @241, Display [ClassDef] @256, +29 more) …
+```
+
+### lib/ansible/utils/display.py — warning
+```
+def warning(self, msg, formatted=False):
+
+        if not formatted:
+            new_msg = "[WARNING]: %s" % msg
+            wrapped = textwrap.wrap(new_msg, self.columns)
+            new_msg = "\n".join(wrapped) + "\n"
+        else:
+            new_msg = "\n[WARNING]: \n%s" % msg
+
+        if new_msg not in self._warns:
+            self.display(new_msg, color=C.COLOR_WARN, stderr=True)
+            self._warns[new_msg] = 1
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- lib/ansible/utils/display.py `verbose`
+- lib/ansible/utils/display.py `do_var_prompt`
+- lib/ansible/utils/display.py `system_warning`
+- lib/ansible/utils/display.py `_stdout`
+- lib/ansible/executor/playbook_executor.py `run`
+
+## Your changes
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff:
+
+diff --git a/lib/ansible/executor/task_queue_manager.py b/lib/ansible/executor/task_queue_manager.py
+index 670a14b..3bbf3d5 100644
+--- a/lib/ansible/executor/task_queue_manager.py
++++ b/lib/ansible/executor/task_queue_manager.py
+@@ -61,7 +61,8 @@ class CallbackSend:
+ 
+ 
+ class DisplaySend:
+-    def __init__(self, *args, **kwargs):
++    def __init__(self, method, *args, **kwargs):
++        self.method = method
+         self.args = args
+         self.kwargs = kwargs
+ 
+@@ -95,9 +96,9 @@ class FinalQueue(multiprocessing.queues.SimpleQueue):
+             tr,
+         )
+ 
+-    def send_display(self, *args, **kwargs):
++    def send_display(self, method, *args, **kwargs):
+         self.put(
+-            DisplaySend(*args, **kwargs),
++            DisplaySend(method, *args, **kwargs),
+         )
+ 
+     def send_prompt(self, **kwargs):
+diff --git a/lib/ansible/plugins/strategy/__init__.py b/lib/ansible/plugins/strategy/__init__.py
+index dde7f9f..b86d5aa 100644
+--- a/lib/ansible/plugins/strategy/__init__.py
++++ b/lib/ansible/plugins/strategy/__init__.py
+@@ -117,7 +117,8 @@ def results_thread_main(strategy):
+             if isinstance(result, StrategySentinel):
+                 break
+             elif isinstance(result, DisplaySend):
+-                display.display(*result.args, **result.kwargs)
++                dmethod = getattr(display, result.method)
++                dmethod(*result.args, **result.kwargs)
+             elif isinstance(result, CallbackSend):
+                 for arg in result.args:
+                     if isinstance(arg, TaskResult):
+diff --git a/lib/ansible/utils/display.py b/lib/ansible/utils/display.py
+index 2311120..a28de84 100644
+--- a/lib/ansible/utils/display.py
++++ b/lib/ansible/utils/display.py
+@@ -337,6 +337,7 @@ class Display(metaclass=Singleton):
+                 if os.path.exists(b_cow_path):
+                     self.b_cowsay = b_cow_path
+ 
++    @proxy_display
+     def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+         """ Display a message to the user
+ 
+@@ -346,13 +347,6 @@ class Display(metaclass=Singleton):
+         if not isinstance(msg, str):
+             raise TypeError(f'Display message must be str, not: {msg.__class__.__name__}')
+ 
+-        if self._final_q:
+-            # If _final_q is set, that means we are in a WorkerProcess
+-            # and instead of displaying messages directly from the fork
+-            # we will proxy them through the queue
+-            return self._final_q.send_display(msg, color=color, stderr=stderr,
+-                                              screen_only=screen_only, log_only=log_only, newline=newline)
+-
+         nocolor = msg
+ 
+         if not log_only:
+@@ -491,6 +485,7 @@ class Display(metaclass=Singleton):
+             self.display(message_text.strip(), color=C.COLOR_DEPRECATE, stderr=True)
+             self._deprecations[message_text] = 1
+ 
++    @proxy_display
+     def warning(self, msg, formatted=False):
+ 
+         if not formatted:
+
+
+## Tests and fixtures of the repository
+
+These pieces of the repository's own tests, fixtures and test helpers were gathered for what you changed. They show how this repository builds the objects its tests work on.
+
+### lib/ansible/executor/task_queue_manager.py — FinalQueue (starts at line 80)
+```
+class FinalQueue(multiprocessing.queues.SimpleQueue):
+    def __init__(self, *args, **kwargs):
+        kwargs['ctx'] = multiprocessing_context
+        super().__init__(*args, **kwargs)
+
+    def send_callback(self, method_name, *args, **kwargs):
+        self.put(
+            CallbackSend(method_name, *args, **kwargs),
+        )
+
+    def send_task_result(self, *args, **kwargs):
+        if isinstance(args[0], TaskResult):
+            tr = args[0]
+        else:
+            tr = TaskResult(*args, **kwargs)
+        self.put(
+            tr,
+        )
+
+    def send_display(self, method, *args, **kwargs):
+        self.put(
+            DisplaySend(method, *args, **kwargs),
+        )
+
+    def send_prompt(self, **kwargs):
+        self.put(
+            PromptSend(**kwargs),
+        )
+```
+
+### lib/ansible/executor/task_queue_manager.py — send_display (starts at line 99)
+```
+def send_display(self, method, *args, **kwargs):
+        self.put(
+            DisplaySend(method, *args, **kwargs),
+        )
+```
+
+### lib/ansible/executor/task_queue_manager.py — DisplaySend (starts at line 63)
+```
+class DisplaySend:
+    def __init__(self, method, *args, **kwargs):
+        self.method = method
+        self.args = args
+        self.kwargs = kwargs
+```
+
+### lib/ansible/executor/task_queue_manager.py — send_task_result (starts at line 90)
+```
+def send_task_result(self, *args, **kwargs):
+        if isinstance(args[0], TaskResult):
+            tr = args[0]
+        else:
+            tr = TaskResult(*args, **kwargs)
+        self.put(
+            tr,
+        )
+```
+
+### lib/ansible/executor/task_queue_manager.py — __init__ (starts at line 64)
+```
+def __init__(self, method, *args, **kwargs):
+        self.method = method
+        self.args = args
+        self.kwargs = kwargs
+```
+
+### lib/ansible/executor/task_queue_manager.py — __init__
+```
+def __init__(self, inventory, variable_manager, loader, passwords, stdout_callback=None, run_additional_callbacks=True, run_tree=False, forks=None):
+
+        self._inventory = inventory
+        self._variable_manager = variable_manager
+        self._loader = loader
+        self._stats = AggregateStats()
+        self.passwords = passwords
+        self._stdout_callback = stdout_callback
+        self._run_additional_callbacks = run_additional_callbacks
+        self._run_tree = run_tree
+        self._forks = forks or 5
+
+        self._callbacks_loaded = False
+        self._callback_plugins = []
+        self._start_at_done = False
+
+        # make sure any module paths (if specified) are added to the module_loader
+        if context.CLIARGS.get('module_path', False):
+            for path in context.CLIARGS['module_path']:
+                if path:
+                    module_loader.add_directory(path)
+
+        # a special flag to help us exit cleanly
+        self._terminated = False
+
+        # dictionaries to keep track of failed/unreachable hosts
+        self._failed_hosts = dict()
+        self._unreachable_hosts = dict()
+
+        try:
+            self._final_q = FinalQueue()
+        except OSError as e:
+            raise AnsibleError("Unable to use multiprocessing, this is normally caused by lack of access to /dev/shm: %s" % to_native(e))
+
+        self._callback_lock = threading.Lock()
+
+        # A temporary file (opened pre-fork) used by connection
+        # plugins for inter-process locking.
+        self._connection_lockfile = tempfile.TemporaryFile()
+```
+
+### lib/ansible/executor/task_queue_manager.py — TaskQueueManager
+```
+class TaskQueueManager:
+    '''
+    This class handles the multiprocessing requirements of Ansible by
+    creating a pool of worker forks, a result handler fork, and a
+    manager object with shared datastructures/queues for coordinating
+    work between all processes.
+
+    The queue manager is responsible for loading the play strategy plugin,
+    which dispatches the Play's tasks to hosts.
+    '''
+    RUN_OK = 0
+    RUN_ERROR = 1
+    RUN_FAILED_HOSTS = 2
+    RUN_UNREACHABLE_HOSTS = 4
+    RUN_FAILED_BREAK_PLAY = 8
+    RUN_UNKNOWN_ERROR = 255
+    def __init__(self, inventory, variable_manager, loader, passwords, stdout_callback=None, run_additional_callbacks=True, run_tree=False, forks=None):
+
+        self._inventory = inventory
+        self._variable_manager = variable_manager
+        self._loader = loader
+        self._stats = AggregateStats()
+        self.passwords = passwords
+        self._stdout_callback = stdout_callback
+        self._run_additional_callbacks = run_additional_callbacks
+        self._run_tree = run_tree
+        self._forks = forks or 5
+
+        self._callbacks_loaded = False
+        self._callback_plugins = []
+        self._start_at_done = False
+
+        # make sure any module paths (if specified) are added to the module_loader
+        if context.CLIARGS.get('module_path', False):
+            for path in context.CLIARGS['module_path']:
+                if path:
+                    module_loader.add_directory(path)
+
+        # a special flag to help us exit cleanly
+        self._terminated = False
+
+        # dictionaries to keep track of failed/unreachable hosts
+        self._failed_hosts = dict()
+        self._unreachable_hosts = dict()
+
+        try:
+            self._final_q = FinalQueue()
+        except OSError as e:
+            raise AnsibleError("Unable to use multiprocessing, this is normally caused by lack of access to /dev/shm: %s" % to_native(e))
+
+        self._callback_lock = threading.Lock()
+
+        # A temporary file (opened pre-fork) used by connection
+        # plugins for inter-process locking.
+        self._connection_lockfile = tempfile.TemporaryFile()
+    def _initialize_processes(self, num):
+        ...
+    def load_callbacks(self):
+        ...
+    def run(self, play):
+        ...
+    def cleanup(self):
+        ...
+    def _cleanup_processes(self):
+        ...
+    def clear_failed_hosts(self):
+        ...
+    def get_inventory(self):
+        ...
+    def get_variable_manager(self):
+        ...
+    def get_loader(self):
+        ...
+    def get_workers(self):
+        ...
+    def terminate(self):
+        ...
+    def has_dead_workers(self):
+        ...
+    @lock_decorator(attr='_callback_lock')
+    def send_callback(self, method_name, *args, **kwargs):
+        ...
+```
+
+### test/units/utils/test_display.py — <module>
+```
+# -*- coding: utf-8 -*-
+# (c) 2020 Matt Martz <matt@sivel.net>
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import absolute_import, division, print_function
+# … lines 6-7 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @6) …
+import locale
+import sys
+import unicodedata
+from unittest.mock import MagicMock
+
+import pytest
+
+from ansible.utils.display import _LIBC, _MAX_INT, Display, get_text_width
+from ansible.utils.multiprocessing import context as multiprocessing_context
+
+@pytest.fixture
+# … lines 20-135 elided by DevLoops (extracted as separate symbols: problematic_wcswidth_chars [FunctionDef] @20, test_get_text_width [FunctionDef] @35, test_get_text_width_no_locale [FunctionDef] @56, test_Display_banner_get_text_width [FunctionDef] @63, test_Display_banner_get_text_width_fallback [FunctionDef] @76, test_Display_set_queue_parent [FunctionDef] @89, test_Display_set_queue_fork [FunctionDef] @94, test_Display_display_fork [FunctionDef] @105, +2 more) …
+```
+
+### test/units/executor/test_task_queue_manager_callbacks.py — TestTaskQueueManagerCallbacks
+```
+class TestTaskQueueManagerCallbacks(unittest.TestCase):
+    def setUp(self):
+        inventory = MagicMock()
+        variable_manager = MagicMock()
+        loader = MagicMock()
+        passwords = []
+
+        # Reset the stored command line args
+        co.GlobalCLIArgs._Singleton__instance = None
+        self._tqm = TaskQueueManager(inventory, variable_manager, loader, passwords)
+        self._playbook = Playbook(loader)
+
+        # we use a MagicMock to register the result of the call we
+        # expect to `v2_playbook_on_call`. We don't mock out the
+        # method since we're testing code that uses `inspect` to
+        # look at that method's argspec and we want to ensure this
+        # test is easy to reason about.
+        self._register = MagicMock()
+
+    def tearDown(self):
+        # Reset the stored command line args
+        co.GlobalCLIArgs._Singleton__instance = None
+
+    def test_task_queue_manager_callbacks_v2_playbook_on_start(self):
+        """
+        Assert that no exceptions are raised when sending a Playbook
+        start callback to a current callback module plugin.
+        """
+        register = self._register
+
+        class CallbackModule(CallbackBase):
+            """
+            This is a callback module with the current
+            method signature for `v2_playbook_on_start`.
+            """
+            CALLBACK_VERSION = 2.0
+            CALLBACK_TYPE = 'notification'
+            CALLBACK_NAME = 'current_module'
+
+            def v2_playbook_on_start(self, playbook):
+                register(self, playbook)
+
+        callback_module = CallbackModule()
+        self._tqm._callback_plugins.append(callback_module)
+        self._tqm.send_callback('v2_playbook_on_start', self._playbook)
+        register.assert_called_once_with(callback_module, self._playbook)
+
+    def test_task_queue_manager_callbacks_v2_playbook_on_start_wrapped(self):
+        """
+        Assert that no exceptions are raised when sending a Playbook
+        start callback to a wrapped current callback module plugin.
+        """
+        register = self._register
+
+        def wrap_callback(func):
+            """
+            This wrapper changes the exposed argument
+            names for a method from the original names
+            to (*args, **kwargs). This is used in order
+            to validate that wrappers which change par-
+            ameter names do not break the TQM callback
+            system.
+
+            :param func: function to decorate
+            :return: decorated function
+            """
+
+            def wrapper(*args, **kwargs):
+                return func(*args, **kwargs)
+
+            return wrapper
+
+        class WrappedCallbackModule(CallbackBase):
+            """
+            This is a callback module with the current
+            method signature for `v2_playbook_on_start`
+            wrapped in order to change the signature.
+            """
+            CALLBACK_VERSION = 2.0
+            CALLBACK_TYPE = 'notification'
+            CALLBACK_NAME = 'current_module'
+
+            @wrap_callback
+            def v2_playbook_on_start(self, playbook):
+                register(self, playbook)
+
+        callback_module = WrappedCallbackModule()
+        self._tqm._callback_plugins.append(callback_module)
+        self._tqm.send_callback('v2_playbook_on_start', self._playbook)
+        register.assert_called_once_with(callback_module, self._playbook)
+```
+
+### test/units/executor/test_task_queue_manager_callbacks.py — test_task_queue_manager_callbacks_v2_playbook_on_start_wrapped
+```
+def test_task_queue_manager_callbacks_v2_playbook_on_start_wrapped(self):
+        """
+        Assert that no exceptions are raised when sending a Playbook
+        start callback to a wrapped current callback module plugin.
+        """
+        register = self._register
+
+        def wrap_callback(func):
+            """
+            This wrapper changes the exposed argument
+            names for a method from the original names
+            to (*args, **kwargs). This is used in order
+            to validate that wrappers which change par-
+            ameter names do not break the TQM callback
+            system.
+
+            :param func: function to decorate
+            :return: decorated function
+            """
+
+            def wrapper(*args, **kwargs):
+                return func(*args, **kwargs)
+
+            return wrapper
+
+        class WrappedCallbackModule(CallbackBase):
+            """
+            This is a callback module with the current
+            method signature for `v2_playbook_on_start`
+            wrapped in order to change the signature.
+            """
+            CALLBACK_VERSION = 2.0
+            CALLBACK_TYPE = 'notification'
+            CALLBACK_NAME = 'current_module'
+
+            @wrap_callback
+            def v2_playbook_on_start(self, playbook):
+                register(self, playbook)
+
+        callback_module = WrappedCallbackModule()
+        self._tqm._callback_plugins.append(callback_module)
+        self._tqm.send_callback('v2_playbook_on_start', self._playbook)
+        register.assert_called_once_with(callback_module, self._playbook)
+```
+
+### test/units/executor/test_task_queue_manager_callbacks.py — test_task_queue_manager_callbacks_v2_playbook_on_start
+```
+def test_task_queue_manager_callbacks_v2_playbook_on_start(self):
+        """
+        Assert that no exceptions are raised when sending a Playbook
+        start callback to a current callback module plugin.
+        """
+        register = self._register
+
+        class CallbackModule(CallbackBase):
+            """
+            This is a callback module with the current
+            method signature for `v2_playbook_on_start`.
+            """
+            CALLBACK_VERSION = 2.0
+            CALLBACK_TYPE = 'notification'
+            CALLBACK_NAME = 'current_module'
+
+            def v2_playbook_on_start(self, playbook):
+                register(self, playbook)
+
+        callback_module = CallbackModule()
+        self._tqm._callback_plugins.append(callback_module)
+        self._tqm.send_callback('v2_playbook_on_start', self._playbook)
+        register.assert_called_once_with(callback_module, self._playbook)
+```
+
+### test/units/plugins/strategy/test_strategy.py — test_strategy_base_run
+```
+def test_strategy_base_run(self):
+        queue_items = []
+
+        def _queue_empty(*args, **kwargs):
+            return len(queue_items) == 0
+
+        def _queue_get(*args, **kwargs):
+            if len(queue_items) == 0:
+                raise Queue.Empty
+            else:
+                return queue_items.pop()
+
+        def _queue_put(item, *args, **kwargs):
+            queue_items.append(item)
+
+        mock_queue = MagicMock()
+        mock_queue.empty.side_effect = _queue_empty
+        mock_queue.get.side_effect = _queue_get
+        mock_queue.put.side_effect = _queue_put
+
+        mock_tqm = MagicMock(TaskQueueManager)
+        mock_tqm._final_q = mock_queue
+        mock_tqm._stats = MagicMock()
+        mock_tqm.send_callback.return_value = None
+
+        for attr in ('RUN_OK', 'RUN_ERROR', 'RUN_FAILED_HOSTS', 'RUN_UNREACHABLE_HOSTS'):
+            setattr(mock_tqm, attr, getattr(TaskQueueManager, attr))
+
+        mock_iterator = MagicMock()
+        mock_iterator._play = MagicMock()
+        mock_iterator._play.handlers = []
+
+        mock_play_context = MagicMock()
+
+        mock_tqm._failed_hosts = dict()
+        mock_tqm._unreachable_hosts = dict()
+        mock_tqm._workers = []
+        strategy_base = StrategyBase(tqm=mock_tqm)
+
+        mock_host = MagicMock()
+        mock_host.name = 'host1'
+
+        self.assertEqual(strategy_base.run(iterator=mock_iterator, play_context=mock_play_context), mock_tqm.RUN_OK)
+        self.assertEqual(strategy_base.run(iterator=mock_iterator, play_context=mock_play_context, result=TaskQueueManager.RUN_ERROR), mock_tqm.RUN_ERROR)
+        mock_tqm._failed_hosts = dict(host1=True)
+        mock_iterator.get_failed_hosts.return_value = [mock_host]
+        self.assertEqual(strategy_base.run(iterator=mock_iterator, play_context=mock_play_context, result=False), mock_tqm.RUN_FAILED_HOSTS)
+        mock_tqm._unreachable_hosts = dict(host1=True)
+        mock_iterator.get_failed_hosts.return_value = []
+        self.assertEqual(strategy_base.run(iterator=mock_iterator, play_context=mock_play_context, result=False), mock_tqm.RUN_UNREACHABLE_HOSTS)
+        strategy_base.cleanup()
+```
+
+### test/units/plugins/strategy/test_strategy.py — test_strategy_base_process_pending_results
+```
+def test_strategy_base_process_pending_results(self):
+        mock_tqm = MagicMock()
+        mock_tqm._terminated = False
+        mock_tqm._failed_hosts = dict()
+        mock_tqm._unreachable_hosts = dict()
+        mock_tqm.send_callback.return_value = None
+
+        queue_items = []
+
+        def _queue_empty(*args, **kwargs):
+            return len(queue_items) == 0
+
+        def _queue_get(*args, **kwargs):
+            if len(queue_items) == 0:
+                raise Queue.Empty
+            else:
+                return queue_items.pop()
+
+        def _queue_put(item, *args, **kwargs):
+            queue_items.append(item)
+
+        mock_queue = MagicMock()
+        mock_queue.empty.side_effect = _queue_empty
+        mock_queue.get.side_effect = _queue_get
+        mock_queue.put.side_effect = _queue_put
+        mock_tqm._final_q = mock_queue
+
+        mock_tqm._stats = MagicMock()
+        mock_tqm._stats.increment.return_value = None
+
+        mock_play = MagicMock()
+
+        mock_host = MagicMock()
+        mock_host.name = 'test01'
+        mock_host.vars = dict()
+        mock_host.get_vars.return_value = dict()
+        mock_host.has_hostkey = True
+
+        mock_task = MagicMock()
+        mock_task._role = None
+        mock_task._parent = None
+        mock_task.ignore_errors = False
+        mock_task.ignore_unreachable = False
+        mock_task._uuid = str(uuid.uuid4())
+        mock_task.loop = None
+        mock_task.copy.return_value = mock_task
+
+        mock_handler_task = Handler()
+        mock_handler_task.name = 'test handler'
+        mock_handler_task.action = 'foo'
+        mock_handler_task._parent = None
+        mock_handler_task._uuid = 'xxxxxxxxxxxxx'
+
+        mock_iterator = MagicMock()
+        mock_iterator._play = mock_play
+        mock_iterator.mark_host_failed.return_value = None
+        mock_iterator.get_next_task_for_host.return_value = (None, None)
+
+        mock_handler_block = MagicMock()
+        mock_handler_block.name = ''  # implicit unnamed block
+        mock_handler_block.block = [mock_handler_task]
+        mock_handler_block.rescue = []
+        mock_handler_block.always = []
+        mock_play.handlers = [mock_handler_block]
+
+        mock_group = MagicMock()
+        mock_group.add_host.return_value = None
+
+        def _get_host(host_name):
+            if host_name == 'test01':
+                return mock_host
+            return None
+
+        def _get_group(group_name):
+            if group_name in ('all', 'foo'):
+                return mock_group
+            return None
+
+        mock_inventory = MagicMock()
+        mock_inventory._hosts_cache = dict()
+        mock_inventory.hosts.return_value = mock_host
+        mock_inventory.get_host.side_effect = _get_host
+        mock_inventory.get_group.side_effect = _get_group
+        mock_inventory.clear_pattern_cache.return_value = None
+        mock_inventory.get_host_vars.return_value = {}
+        mock_inventory.hosts.get.return_value = mock_host
+
+        mock_var_mgr = MagicMock()
+        mock_var_mgr.set_host_variable.return_value = None
+        mock_var_mgr.set_host_facts.return_value = None
+        mock_var_mgr.get_vars.return_value = dict()
+
+        strategy_base = StrategyBase(tqm=mock_tqm)
+        strategy_base._inventory = mock_inventory
+        strategy_base._variable_manager = mock_var_mgr
+        strategy_base._blocked_hosts = dict()
+
+        def _has_dead_workers():
+            return False
+
+        strategy_base._tqm.has_dead_workers.side_effect = _has_dead_workers
+        results = strategy_base._wait_on_pending_results(iterator=mock_iterator)
+        self.assertEqual(len(results), 0)
+
+        task_result = TaskResult(host=mock_host.name, task=mock_task._uuid, return_data=dict(changed=True))
+        queue_items.append(task_result)
+        strategy_base._blocked_hosts['test01'] = True
+        strategy_base._pending_results = 1
+
+        def mock_queued_task_cache():
+            return {
+                (mock_host.name, mock_task._uuid): {
+                    'task': mock_task,
+                    'host': mock_host,
+                    'task_vars': {},
+                    'play_context': {},
+                }
+            }
+
+        strategy_base._queued_task_cache = mock_queued_task_cache()
+        results = strategy_base._wait_on_pending_results(iterator=mock_iterator)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0], task_result)
+        self.assertEqual(strategy_base._pending_results, 0)
+        self.assertNotIn('test01', strategy_base._blocked_hosts)
+
+        task_result = TaskResult(host=mock_host.name, task=mock_task._uuid, return_data='{"failed":true}')
+        queue_items.append(task_result)
+        strategy_base._blocked_hosts['test01'] = True
+        strategy_base._pending_results = 1
+        mock_iterator.is_failed.return_value = True
+        strategy_base._queued_task_cache = mock_queued_task_cache()
+        results = strategy_base._wait_on_pending_results(iterator=mock_iterator)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0], task_result)
+        self.assertEqual(strategy_base._pending_results, 0)
+        self.assertNotIn('test01', strategy_base._blocked_hosts)
+        # self.assertIn('test01', mock_tqm._failed_hosts)
+        # del mock_tqm._failed_hosts['test01']
+        mock_iterator.is_failed.return_value = False
+
+        task_result = TaskResult(host=mock_host.name, task=mock_task._uuid, return_data='{"unreachable": true}')
+        queue_items.append(task_result)
+        strategy_base._blocked_hosts['test01'] = True
+        strategy_base._pending_results = 1
+        strategy_base._queued_task_cache = mock_queued_task_cache()
+        results = strategy_base._wait_on_pending_results(iterator=mock_iterator)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0], task_result)
+        self.assertEqual(strategy_base._pending_results, 0)
+        self.assertNotIn('test01', strategy_base._blocked_hosts)
+        self.assertIn('test01', mock_tqm._unreachable_hosts)
+        del mock_tqm._unreachable_hosts['test01']
+
+        task_result = TaskResult(host=mock_host.name, task=mock_task._uuid, return_data='{"skipped": true}')
+        queue_items.append(task_result)
+        strategy_base._blocked_hosts['test01'] = True
+        strategy_base._pending_results = 1
+        strategy_base._queued_task_cache = mock_queued_task_cache()
+        results = strategy_base._wait_on_pending_results(iterator=mock_iterator)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0], task_result)
+        self.assertEqual(strategy_base._pending_results, 0)
+        self.assertNotIn('test01', strategy_base._blocked_hosts)
+
+        queue_items.append(TaskResult(host=mock_host.name, task=mock_task._uuid, return_data=dict(add_host=dict(host_name='newhost01', new_groups=['foo']))))
+        strategy_base._blocked_hosts['test01'] = True
+        strategy_base._pending_results = 1
+        strategy_base._queued_task_cache = mock_queued_task_cache()
+        results = strategy_base._wait_on_pending_results(iterator=mock_iterator)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(strategy_base._pending_results, 0)
+        self.assertNotIn('test01', strategy_base._blocked_hosts)
+
+        queue_items.append(TaskResult(host=mock_host.name, task=mock_task._uuid, return_data=dict(add_group=dict(group_name='foo'))))
+        strategy_base._blocked_hosts['test01'] = True
+        strategy_base._pending_results = 1
+        strategy_base._queued_task_cache = mock_queued_task_cache()
+        results = strategy_base._wait_on_pending_results(iterator=mock_iterator)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(strategy_base._pending_results, 0)
+        self.assertNotIn('test01', strategy_base._blocked_hosts)
+
+        queue_items.append(TaskResult(host=mock_host.name, task=mock_task._uuid, return_data=dict(changed=True, _ansible_notify=['test handler'])))
+        strategy_base._blocked_hosts['test01'] = True
+        strategy_base._pending_results = 1
+        strategy_base._queued_task_cache = mock_queued_task_cache()
+        results = strategy_base._wait_on_pending_results(iterator=mock_iterator)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(strategy_base._pending_results, 0)
+        self.assertNotIn('test01', strategy_base._blocked_hosts)
+        self.assertEqual(mock_iterator._play.handlers[0].block[0], mock_handler_task)
+
+        # queue_items.append(('set_host_var', mock_host, mock_task, None, 'foo', 'bar'))
+        # results = strategy_base._process_pending_results(iterator=mock_iterator)
+        # self.assertEqual(len(results), 0)
+        # self.assertEqual(strategy_base._pending_results, 1)
+
+        # queue_items.append(('set_host_facts', mock_host, mock_task, None, 'foo', dict()))
+        # results = strategy_base._process_pending_results(iterator=mock_iterator)
+        # self.assertEqual(len(results), 0)
+        # self.assertEqual(strategy_base._pending_results, 1)
+
+        # queue_items.append(('bad'))
+        # self.assertRaises(AnsibleError, strategy_base._process_pending_results, iterator=mock_iterator)
+        strategy_base.cleanup()
+```
+
+### lib/ansible/utils/display.py — Display
+```
+class Display(metaclass=Singleton):
+    def __init__(self, verbosity=0):
+
+        self._final_q = None
+
+        # NB: this lock is used to both prevent intermingled output between threads and to block writes during forks.
+        # Do not change the type of this lock or upgrade to a shared lock (eg multiprocessing.RLock).
+        self._lock = threading.RLock()
+
+        self.columns = None
+        self.verbosity = verbosity
+
+        # list of all deprecation messages to prevent duplicate display
+        self._deprecations = {}
+        self._warns = {}
+        self._errors = {}
+
+        self.b_cowsay = None
+        self.noncow = C.ANSIBLE_COW_SELECTION
+
+        self.set_cowsay_info()
+
+        if self.b_cowsay:
+            try:
+                cmd = subprocess.Popen([self.b_cowsay, "-l"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                (out, err) = cmd.communicate()
+                if cmd.returncode:
+                    raise Exception
+                self.cows_available = {to_text(c) for c in out.split()}  # set comprehension
+                if C.ANSIBLE_COW_ACCEPTLIST and any(C.ANSIBLE_COW_ACCEPTLIST):
+                    self.cows_available = set(C.ANSIBLE_COW_ACCEPTLIST).intersection(self.cows_available)
+            except Exception:
+                # could not execute cowsay for some reason
+                self.b_cowsay = False
+
+        self._set_column_width()
+
+        try:
+            # NB: we're relying on the display singleton behavior to ensure this only runs once
+            _synchronize_textiowrapper(sys.stdout, self._lock)
+            _synchronize_textiowrapper(sys.stderr, self._lock)
+        except Exception as ex:
+            self.warning(f"failed to patch stdout/stderr for fork-safety: {ex}")
+
+        codecs.register_error('_replacing_warning_handler', self._replacing_warning_handler)
+        try:
+            sys.stdout.reconfigure(errors='_replacing_warning_handler')
+            sys.stderr.reconfigure(errors='_replacing_warning_handler')
+        except Exception as ex:
+            self.warning(f"failed to reconfigure stdout/stderr with custom encoding error handler: {ex}")
+
+        self.setup_curses = False
+    def _replacing_warning_handler(self, exception):
+        ...
+    def set_queue(self, queue):
+        ...
+    def set_cowsay_info(self):
+        ...
+    @proxy_display
+    def display(self, msg, color=None, stderr=False, screen_only=False, log_only=False, newline=True):
+        ...
+    def v(self, msg, host=None):
+        ...
+    def vv(self, msg, host=None):
+        ...
+    def vvv(self, msg, host=None):
+        ...
+    def vvvv(self, msg, host=None):
+        ...
+    def vvvvv(self, msg, host=None):
+        ...
+    def vvvvvv(self, msg, host=None):
+        ...
+    def debug(self, msg, host=None):
+        ...
+    def verbose(self, msg, host=None, caplevel=2):
+        ...
+    def get_deprecation_message(self, msg, version=None, removed=False, date=None, collection_name=None):
+        ...
+    def deprecated(self, msg, version=None, removed=False, date=None, collection_name=None):
+        ...
+    @proxy_display
+    def warning(self, msg, formatted=False):
+        ...
+    def system_warning(self, msg):
+        ...
+    def banner(self, msg, color=None, cows=True):
+        ...
+    def banner_cowsay(self, msg, color=None):
+        ...
+    def error(self, msg, wrap_text=True):
+        ...
+    @staticmethod
+    def prompt(msg, private=False):
+        ...
+    def do_var_prompt(self, varname, private=True, prompt=None, encrypt=None, confirm=False, salt_size=None, salt=None, default=None, unsafe=None):
+        ...
+    def _set_column_width(self):
+        ...
+    def prompt_until(self, msg, private=False, seconds=None, interrupt_input=None, complete_input=None):
+        ...
+    def _read_non_blocking_stdin(
+        ...
+    @property
+    def _stdin(self):
+        ...
+    @property
+    def _stdin_fd(self):
+        ...
+    @property
+    def _stdout(self):
+        ...
+    @property
+    def _stdout_fd(self):
+        ...
+```
+
+### lib/ansible/plugins/strategy/__init__.py — _process_pending_results
+```
+def _process_pending_results(self, iterator, one_pass=False, max_passes=None):
+        '''
+        Reads results off the final queue and takes appropriate action
+        based on the result (executing callbacks, updating state, etc.).
+        '''
+
+        ret_results = []
+        handler_templar = Templar(self._loader)
+
+        cur_pass = 0
+        while True:
+            try:
+                self._results_lock.acquire()
+                task_result = self._results.popleft()
+            except IndexError:
+                break
+            finally:
+                self._results_lock.release()
+
+            original_host = task_result._host
+            original_task = task_result._task
+
+            # all host status messages contain 2 entries: (msg, task_result)
+            role_ran = False
+            if task_result.is_failed():
+                role_ran = True
+                ignore_errors = original_task.ignore_errors
+                if not ignore_errors:
+                    # save the current state before failing it for later inspection
+                    state_when_failed = iterator.get_state_for_host(original_host.name)
+                    display.debug("marking %s as failed" % original_host.name)
+                    if original_task.run_once:
+                        # if we're using run_once, we have to fail every host here
+                        for h in self._inventory.get_hosts(iterator._play.hosts):
+                            if h.name not in self._tqm._unreachable_hosts:
+                                iterator.mark_host_failed(h)
+                    else:
+                        iterator.mark_host_failed(original_host)
+
+                    state, dummy = iterator.get_next_task_for_host(original_host, peek=True)
+
+                    if iterator.is_failed(original_host) and state and state.run_state == IteratingStates.COMPLETE:
+                        self._tqm._failed_hosts[original_host.name] = True
+
+                    # if we're iterating on the rescue portion of a block then
+                    # we save the failed task in a special var for use
+                    # within the rescue/always
+                    if iterator.is_any_block_rescuing(state_when_failed):
+                        self._tqm._stats.increment('rescued', original_host.name)
+                        iterator._play._removed_hosts.remove(original_host.name)
+                        self._variable_manager.set_nonpersistent_facts(
+                            original_host.name,
+                            dict(
+                                ansible_failed_task=wrap_var(original_task.serialize()),
+                                ansible_failed_result=task_result._result,
+                            ),
+                        )
+                    else:
+                        self._tqm._stats.increment('failures', original_host.name)
+                else:
+                    self._tqm._stats.increment('ok', original_host.name)
+                    self._tqm._stats.increment('ignored', original_host.name)
+                    if 'changed' in task_result._result and task_result._result['changed']:
+                        self._tqm._stats.increment('changed', original_host.name)
+                self._tqm.send_callback('v2_runner_on_failed', task_result, ignore_errors=ignore_errors)
+            elif task_result.is_unreachable():
+                ignore_unreachable = original_task.ignore_unreachable
+                if not ignore_unreachable:
+                    self._tqm._unreachable_hosts[original_host.name] = True
+                    iterator._play._removed_hosts.append(original_host.name)
+                    self._tqm._stats.increment('dark', original_host.name)
+                else:
+                    self._tqm._stats.increment('ok', original_host.name)
+                    self._tqm._stats.increment('ignored', original_host.name)
+                self._tqm.send_callback('v2_runner_on_unreachable', task_result)
+            elif task_result.is_skipped():
+                self._tqm._stats.increment('skipped', original_host.name)
+                self._tqm.send_callback('v2_runner_on_skipped', task_result)
+            else:
+                role_ran = True
+
+                if original_task.loop:
+                    # this task had a loop, and has more than one result, so
+                    # loop over all of them instead of a single result
+                    result_items = task_result._result.get('results', [])
+                else:
+                    result_items = [task_result._result]
+
+                for result_item in result_items:
+                    if '_ansible_notify' in result_item and task_result.is_changed():
+                        # only ensure that notified handlers exist, if so save the notifications for when
+                        # handlers are actually flushed so the last defined handlers are exexcuted,
+                        # otherwise depending on the setting either error or warn
+                        host_state = iterator.get_state_for_host(original_host.name)
+                        for notification in result_item['_ansible_notify']:
+                            for handler in self.search_handlers_by_notification(notification, iterator):
+                                if host_state.run_state == IteratingStates.HANDLERS:
+                                    # we're currently iterating handlers, so we need to expand this now
+                                    if handler.notify_host(original_host):
+                                        # NOTE even with notifications deduplicated this can still happen in case of handlers being
+                                        # notified multiple times using different names, like role name or fqcn
+                                        self._tqm.send_callback('v2_playbook_on_notify', handler, original_host)
+                                else:
+                                    iterator.add_notification(original_host.name, notification)
+                                    display.vv(f"Notification for handler {notification} has been saved.")
+                                break
+                            else:
+                                msg = (
+                                    f"The requested handler '{notification}' was not found in either the main handlers"
+                                    " list nor in the listening handlers list"
+                                )
+                                if C.ERROR_ON_MISSING_HANDLER:
+                                    raise AnsibleError(msg)
+                                else:
+                                    display.warning(msg)
+
+                    if 'add_host' in result_item:
+                        # this task added a new host (add_host module)
+                        new_host_info = result_item.get('add_host', dict())
+                        self._inventory.add_dynamic_host(new_host_info, result_item)
+                        # ensure host is available for subsequent plays
+                        if result_item.get('changed') and new_host_info['host_name'] not in self._hosts_cache_all:
+                            self._hosts_cache_all.append(new_host_info['host_name'])
+
+                    elif 'add_group' in result_item:
+                        # this task added a new group (group_by module)
+                        self._inventory.add_dynamic_group(original_host, result_item)
+
+                    if 'add_host' in result_item or 'add_group' in result_item:
+                        item_vars = _get_item_vars(result_item, original_task)
+                        found_task_vars = self._queued_task_cache.get((original_host.name, task_result._task._uuid))['task_vars']
+                        if item_vars:
+                            all_task_vars = combine_vars(found_task_vars, item_vars)
+                        else:
+                            all_task_vars = found_task_vars
+                        all_task_vars[original_task.register] = wrap_var(result_item)
+                        post_process_whens(result_item, original_task, handler_templar, all_task_vars)
+                        if original_task.loop or original_task.loop_with:
+                            new_item_result = TaskResult(
+                                task_result._host,
+                                task_result._task,
+                                result_item,
+                                task_result._task_fields,
+                            )
+                            self._tqm.send_callback('v2_runner_item_on_ok', new_item_result)
+                            if result_item.get('changed', False):
+                                task_result._result['changed'] = True
+                            if result_item.get('failed', False):
+                                task_result._result['failed'] = True
+
+                    if 'ansible_facts' in result_item and original_task.action not in C._ACTION_DEBUG:
+                        # if delegated fact and we are delegating facts, we need to change target host for them
+                        if original_task.delegate_to is not None and original_task.delegate_facts:
+                            host_list = self.get_delegated_hosts(result_item, original_task)
+                        else:
+                            # Set facts that should always be on the delegated hosts
+                            self._set_always_delegated_facts(result_item, original_task)
+
+                            host_list = self.get_task_hosts(iterator, original_host, original_task)
+
+                        if original_task.action in C._ACTION_INCLUDE_VARS:
+                            for (var_name, var_value) in result_item['ansible_facts'].items():
+                                # find the host we're actually referring too here, which may
+                                # be a host that is not really in inventory at all
+                                for target_host in host_list:
+                                    self._variable_manager.set_host_variable(target_host, var_name, var_value)
+                        else:
+                            cacheable = result_item.pop('_ansible_facts_cacheable', False)
+                            for target_host in host_list:
+                                # so set_fact is a misnomer but 'cacheable = true' was meant to create an 'actual fact'
+                                # to avoid issues with precedence and confusion with set_fact normal operation,
+                                # we set BOTH fact and nonpersistent_facts (aka hostvar)
+                                # when fact is retrieved from cache in subsequent operations it will have the lower precedence,
+                                # but for playbook setting it the 'higher' precedence is kept
+                                is_set_fact = original_task.action in C._ACTION_SET_FACT
+                                if not is_set_fact or cacheable:
+                                    self._variable_manager.set_host_facts(target_host, result_item['ansible_facts'].copy())
+                                if is_set_fact:
+                                    self._variable_manager.set_nonpersistent_facts(target_host, result_item['ansible_facts'].copy())
+
+                    if 'ansible_stats' in result_item and 'data' in result_item['ansible_stats'] and result_item['ansible_stats']['data']:
+
+                        if 'per_host' not in result_item['ansible_stats'] or result_item['ansible_stats']['per_host']:
+                            host_list = self.get_task_hosts(iterator, original_host, original_task)
+                        else:
+                            host_list = [None]
+
+                        data = result_item['ansible_stats']['data']
+                        aggregate = 'aggregate' in result_item['ansible_stats'] and result_item['ansible_stats']['aggregate']
+                        for myhost in host_list:
+                            for k in data.keys():
+                                if aggregate:
+                                    self._tqm._stats.update_custom_stats(k, data[k], myhost)
+                                else:
+                                    self._tqm._stats.set_custom_stats(k, data[k], myhost)
+
+                if 'diff' in task_result._result:
+                    if self._diff or getattr(original_task, 'diff', False):
+                        self._tqm.send_callback('v2_on_file_diff', task_result)
+
+                if not isinstance(original_task, TaskInclude):
+                    self._tqm._stats.increment('ok', original_host.name)
+                    if 'changed' in task_result._result and task_result._result['changed']:
+                        self._tqm._stats.increment('changed', original_host.name)
+
+                # finally, send the ok for this task
+                self._tqm.send_callback('v2_runner_on_ok', task_result)
+
+            # register final results
+            if original_task.register:
+
+                if not isidentifier(original_task.register):
+                    raise AnsibleError("Invalid variable name in 'register' specified: '%s'" % original_task.register)
+
+                host_list = self.get_task_hosts(iterator, original_host, original_task)
+
+                clean_copy = strip_internal_keys(module_response_deepcopy(task_result._result))
+                if 'invocation' in clean_copy:
+                    del clean_copy['invocation']
+
+                for target_host in host_list:
+                    self._variable_manager.set_nonpersistent_facts(target_host, {original_task.register: clean_copy})
+
+            self._pending_results -= 1
+            if original_host.name in self._blocked_hosts:
+                del self._blocked_hosts[original_host.name]
+
+            # If this is a role task, mark the parent role as being run (if
+            # the task was ok or failed, but not skipped or unreachable)
+            if original_task._role is not None and role_ran:  # TODO:  and original_task.action not in C._ACTION_INCLUDE_ROLE:?
+                # lookup the role in the role cache to make sure we're dealing
+                # with the correct object and mark it as executed
+                role_obj = self._get_cached_role(original_task, iterator._play)
+                role_obj._had_task_run[original_host.name] = True
+
+            ret_results.append(task_result)
+
+            if isinstance(original_task, Handler):
+                for handler in (h for b in iterator._play.handlers for h in b.block if h._uuid == original_task._uuid):
+                    handler.remove_host(original_host)
+
+            if one_pass or max_passes is not None and (cur_pass + 1) >= max_passes:
+                break
+
+            cur_pass += 1
+
+        return ret_results
+```
+
+### lib/ansible/plugins/strategy/__init__.py — _queue_task
+```
+def _queue_task(self, host, task, task_vars, play_context):
+        ''' handles queueing the task up to be sent to a worker '''
+
+        display.debug("entering _queue_task() for %s/%s" % (host.name, task.action))
+
+        # Add a write lock for tasks.
+        # Maybe this should be added somewhere further up the call stack but
+        # this is the earliest in the code where we have task (1) extracted
+        # into its own variable and (2) there's only a single code path
+        # leading to the module being run.  This is called by two
+        # functions: linear.py::run(), and
+        # free.py::run() so we'd have to add to both to do it there.
+        # The next common higher level is __init__.py::run() and that has
+        # tasks inside of play_iterator so we'd have to extract them to do it
+        # there.
+
+        if task.action not in action_write_locks.action_write_locks:
+            display.debug('Creating lock for %s' % task.action)
+            action_write_locks.action_write_locks[task.action] = Lock()
+
+        # create a templar and template things we need later for the queuing process
+        templar = Templar(loader=self._loader, variables=task_vars)
+
+        try:
+            throttle = int(templar.template(task.throttle))
+        except Exception as e:
+            raise AnsibleError("Failed to convert the throttle value to an integer.", obj=task._ds, orig_exc=e)
+
+        # and then queue the new task
+        try:
+            # Determine the "rewind point" of the worker list. This means we start
+            # iterating over the list of workers until the end of the list is found.
+            # Normally, that is simply the length of the workers list (as determined
+            # by the forks or serial setting), however a task/block/play may "throttle"
+            # that limit down.
+            rewind_point = len(self._workers)
+            if throttle > 0 and self.ALLOW_BASE_THROTTLING:
+                if task.run_once:
+                    display.debug("Ignoring 'throttle' as 'run_once' is also set for '%s'" % task.get_name())
+                else:
+                    if throttle <= rewind_point:
+                        display.debug("task: %s, throttle: %d" % (task.get_name(), throttle))
+                        rewind_point = throttle
+
+            queued = False
+            starting_worker = self._cur_worker
+            while True:
+                if self._cur_worker >= rewind_point:
+                    self._cur_worker = 0
+
+                worker_prc = self._workers[self._cur_worker]
+                if worker_prc is None or not worker_prc.is_alive():
+                    self._queued_task_cache[(host.name, task._uuid)] = {
+                        'host': host,
+                        'task': task,
+                        'task_vars': task_vars,
+                        'play_context': play_context
+                    }
+
+                    # Pass WorkerProcess its strategy worker number so it can send an identifier along with intra-task requests
+                    worker_prc = WorkerProcess(
+                        self._final_q, task_vars, host, task, play_context, self._loader, self._variable_manager, plugin_loader, self._cur_worker,
+                    )
+                    self._workers[self._cur_worker] = worker_prc
+                    self._tqm.send_callback('v2_runner_on_start', host, task)
+                    worker_prc.start()
+                    display.debug("worker is %d (out of %d available)" % (self._cur_worker + 1, len(self._workers)))
+                    queued = True
+
+                self._cur_worker += 1
+
+                if self._cur_worker >= rewind_point:
+                    self._cur_worker = 0
+
+                if queued:
+                    break
+                elif self._cur_worker == starting_worker:
+                    time.sleep(0.0001)
+
+            self._pending_results += 1
+        except (EOFError, IOError, AssertionError) as e:
+            # most likely an abort
+            display.debug("got an error while queuing: %s" % e)
+            return
+        display.debug("exiting _queue_task() for %s/%s" % (host.name, task.action))
+```
+
+### lib/ansible/plugins/strategy/__init__.py — results_thread_main
+```
+def results_thread_main(strategy):
+    while True:
+        try:
+            result = strategy._final_q.get()
+            if isinstance(result, StrategySentinel):
+                break
+            elif isinstance(result, DisplaySend):
+                dmethod = getattr(display, result.method)
+                dmethod(*result.args, **result.kwargs)
+            elif isinstance(result, CallbackSend):
+                for arg in result.args:
+                    if isinstance(arg, TaskResult):
+                        strategy.normalize_task_result(arg)
+                        break
+                strategy._tqm.send_callback(result.method_name, *result.args, **result.kwargs)
+            elif isinstance(result, TaskResult):
+                strategy.normalize_task_result(result)
+                with strategy._results_lock:
+                    strategy._results.append(result)
+            elif isinstance(result, PromptSend):
+                try:
+                    value = display.prompt_until(
+                        result.prompt,
+                        private=result.private,
+                        seconds=result.seconds,
+                        complete_input=result.complete_input,
+                        interrupt_input=result.interrupt_input,
+                    )
+                except AnsibleError as e:
+                    value = e
+                except BaseException as e:
+                    # relay unexpected errors so bugs in display are reported and don't cause workers to hang
+                    try:
+                        raise AnsibleError(f"{e}") from e
+                    except AnsibleError as e:
+                        value = e
+                strategy._workers[result.worker_id].worker_queue.put(value)
+            else:
+                display.warning('Received an invalid object (%s) in the result queue: %r' % (type(result), result))
+        except (IOError, EOFError):
+            break
+        except queue.Empty:
+            pass
+```
+
+### lib/ansible/plugins/strategy/__init__.py — _load_included_file
+```
+def _load_included_file(self, included_file, iterator, is_handler=False):
+        '''
+        Loads an included YAML file of tasks, applying the optional set of variables.
+
+        Raises AnsibleError exception in case of a failure during including a file,
+        in such case the caller is responsible for marking the host(s) as failed
+        using PlayIterator.mark_host_failed().
+        '''
+        display.debug("loading included file: %s" % included_file._filename)
+        try:
+            data = self._loader.load_from_file(included_file._filename)
+            if data is None:
+                return []
+            elif not isinstance(data, list):
+                raise AnsibleError("included task files must contain a list of tasks")
+
+            ti_copy = self._copy_included_file(included_file)
+
+            block_list = load_list_of_blocks(
+                data,
+                play=iterator._play,
+                parent_block=ti_copy.build_parent_block(),
+                role=included_file._task._role,
+                use_handlers=is_handler,
+                loader=self._loader,
+                variable_manager=self._variable_manager,
+            )
+
+            # since we skip incrementing the stats when the task result is
+            # first processed, we do so now for each host in the list
+            for host in included_file._hosts:
+                self._tqm._stats.increment('ok', host.name)
+        except AnsibleParserError:
+            raise
+        except AnsibleError as e:
+            if isinstance(e, AnsibleFileNotFound):
+                reason = "Could not find or access '%s' on the Ansible Controller." % to_text(e.file_name)
+            else:
+                reason = to_text(e)
+
+            for r in included_file._results:
+                r._result['failed'] = True
+
+            for host in included_file._hosts:
+                tr = TaskResult(host=host, task=included_file._task, return_data=dict(failed=True, reason=reason))
+                self._tqm._stats.increment('failures', host.name)
+                self._tqm.send_callback('v2_runner_on_failed', tr)
+            raise AnsibleError(reason) from e
+
+        # finally, send the callback and return the list of blocks loaded
+        self._tqm.send_callback('v2_playbook_on_include', included_file)
+        display.debug("done processing included file")
+        return block_list
+```
+
+### lib/ansible/executor/task_queue_manager.py — <module>
+```
+# (c) 2012-2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+# Make coding more python3-ish
+from __future__ import (absolute_import, division, print_function)
+# … lines 20-21 elided by DevLoops (extracted as separate symbols: __metaclass__ [variable] @20) …
+import os
+import sys
+import tempfile
+import threading
+import time
+import typing as t
+import multiprocessing.queues
+
+from ansible import constants as C
+from ansible import context
+from ansible.errors import AnsibleError
+from ansible.executor.play_iterator import PlayIterator
+from ansible.executor.stats import AggregateStats
+from ansible.executor.task_result import TaskResult
+from ansible.module_utils.six import string_types
+from ansible.module_utils.common.text.converters import to_text, to_native
+from ansible.playbook.play_context import PlayContext
+from ansible.playbook.task import Task
+from ansible.plugins.loader import callback_loader, strategy_loader, module_loader
+from ansible.plugins.callback import CallbackBase
+from ansible.template import Templar
+from ansible.vars.hostvars import HostVars
+from ansible.vars.reserved import warn_if_reserved
+from ansible.utils.display import Display
+from ansible.utils.lock import lock_decorator
+from ansible.utils.multiprocessing import context as multiprocessing_context
+
+from dataclasses import dataclass
+# … lines 50-69 elided by DevLoops (extracted as separate symbols: __all__ [variable] @51, display [variable] @53, CallbackSend [ClassDef] @56, __init__ [FunctionDef] @57, DisplaySend [ClassDef] @63, __init__ [FunctionDef] @64) …
+@dataclass
+# … lines 71-471 elided by DevLoops (extracted as separate symbols: PromptSend [ClassDef] @71, private [variable] @74, seconds [variable] @75, interrupt_input [variable] @76, complete_input [variable] @77, FinalQueue [ClassDef] @80, __init__ [FunctionDef] @81, send_callback [FunctionDef] @85, +26 more) …
+```
+
+## Now write a test of your own
+
+For this one answer the rule "Do not write or change tests" does not apply. Write one new test file that checks what the task asks for. It will be run now, with the repository's own test runner, on the code as it is with your changes.
+
+- Put the file where the repository keeps its tests and name it the way they are named, so the runner finds it. Follow the tests shown above: the same imports, fixtures and helpers. Use nothing that is not in the repository.
+- Build the test on the fixtures and helpers of the repository that you were shown. Do not make a stand-in of your own for an object that the repository's fixtures give you: a stand-in behaves the way you expect, and the real object may not.
+- Take every expected result from the text of the task, not from your diff. The diff only tells you where things are and what they are called.
+- Check each thing the task demands, and each example the task gives.
+- Keep it small and quick: no network, no waiting.
+
+You have no tools here: you cannot run commands, list folders or open files, and a request to do so is not carried out. Everything you can see of the repository is above. Write the test from that, in this answer.
+
+Answer with one edit block that makes the file: its FILE line, an empty SEARCH part, and the whole file as the new text. Change no other file.

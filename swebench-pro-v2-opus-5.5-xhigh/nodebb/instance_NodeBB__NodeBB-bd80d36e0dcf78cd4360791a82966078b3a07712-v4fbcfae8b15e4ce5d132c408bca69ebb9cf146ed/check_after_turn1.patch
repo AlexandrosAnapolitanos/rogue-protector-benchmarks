@@ -1,0 +1,185 @@
+diff --git a/src/middleware/user.js b/src/middleware/user.js
+index 57c1db8..d48d6e4 100644
+--- a/src/middleware/user.js
++++ b/src/middleware/user.js
+@@ -246,23 +246,29 @@ module.exports = function (middleware) {
+ 					user.isAdministrator(req.uid),
+ 				]);
+ 				if (meta.config.requireEmailAddress && !confirmed && !isAdmin) {
+-					controllers.helpers.redirect(res, '/me/edit/email');
++					// Record pending email requirement so the registration interstitial handles it
++					req.session.registration = {
++						uid: req.uid,
++						updateEmail: true,
++					};
+ 				}
+ 			}
+ 
+-			return setImmediate(next);
++			if (!req.session.hasOwnProperty('registration')) {
++				return setImmediate(next);
++			}
+ 		}
+ 
+ 		const { allowed } = await plugins.hooks.fire('filter:middleware.registrationComplete', {
+ 			allowed: ['/register/complete'],
+ 		});
+-		if (!allowed.includes(path)) {
+-			// Append user data if present
+-			req.session.registration.uid = req.session.registration.uid || req.uid;
+-
+-			controllers.helpers.redirect(res, '/register/complete');
+-		} else {
+-			setImmediate(next);
++		if (allowed.includes(path)) {
++			return setImmediate(next);
+ 		}
++
++		// Append user data if present
++		req.session.registration.uid = req.session.registration.uid || req.uid;
++
++		controllers.helpers.redirect(res, '/register/complete');
+ 	};
+ };
+diff --git a/test/email-requirement-enforcement.js b/test/email-requirement-enforcement.js
+new file mode 100644
+index 0000000..fad42a9
+--- /dev/null
++++ b/test/email-requirement-enforcement.js
+@@ -0,0 +1,136 @@
++'use strict';
++
++const assert = require('assert');
++const nconf = require('nconf');
++const requestAsync = require('request-promise-native');
++
++const db = require('./mocks/databasemock');
++
++const meta = require('../src/meta');
++const user = require('../src/user');
++const plugins = require('../src/plugins');
++const utils = require('../src/utils');
++const helpers = require('./helpers');
++
++describe('requireEmailAddress enforcement for unconfirmed users', () => {
++	const dummyEmailerHook = async () => {};
++
++	async function get(path, jar) {
++		return requestAsync(`${nconf.get('url')}${path}`, {
++			jar,
++			json: true,
++			followRedirect: false,
++			simple: false,
++			resolveWithFullResponse: true,
++		});
++	}
++
++	function assertRedirectToInterstitial(res) {
++		assert(res.statusCode >= 300 && res.statusCode < 400, `expected a redirect, got ${res.statusCode}`);
++		assert.notStrictEqual(res.headers.location, `${nconf.get('relative_path')}/me/edit/email`);
++		assert.strictEqual(res.headers.location, `${nconf.get('relative_path')}/register/complete`);
++	}
++
++	before(async () => {
++		plugins.hooks.register('email-requirement-test', {
++			hook: 'filter:email.send',
++			method: dummyEmailerHook,
++		});
++		meta.config.requireEmailAddress = 0;
++
++		// Make sure the users under test are never the very first user
++		await user.create({ username: 'reqemaildummy', password: '123456' });
++	});
++
++	after(() => {
++		meta.config.requireEmailAddress = 0;
++		plugins.hooks.unregister('email-requirement-test', 'filter:email.send');
++	});
++
++	describe('user who completed registration without an email', () => {
++		let jar;
++
++		before(async () => {
++			meta.config.requireEmailAddress = 0;
++			jar = await helpers.registerUser({
++				username: utils.generateUUID().slice(0, 10),
++				password: utils.generateUUID(),
++			});
++			const token = await helpers.getCsrfToken(jar);
++
++			const res = await requestAsync(`${nconf.get('url')}/register/complete`, {
++				method: 'post',
++				jar,
++				json: true,
++				followRedirect: false,
++				simple: false,
++				resolveWithFullResponse: true,
++				headers: {
++					'x-csrf-token': token,
++				},
++				form: {
++					gdpr_agree_data: 'on',
++					gdpr_agree_email: 'on',
++				},
++			});
++			assert.strictEqual(res.headers.location, `${nconf.get('relative_path')}/`);
++		});
++
++		it('should not be redirected when requireEmailAddress is disabled', async () => {
++			meta.config.requireEmailAddress = 0;
++			const res = await get('/recent', jar);
++			assert.strictEqual(res.statusCode, 200);
++		});
++
++		it('should be redirected to the registration completion interstitial when requireEmailAddress is enabled', async () => {
++			meta.config.requireEmailAddress = 1;
++			const res = await get('/recent', jar);
++			assertRedirectToInterstitial(res);
++		});
++
++		it('should have the pending email requirement recorded on the registration session', async () => {
++			// Even with the setting toggled off, the registration session state drives enforcement now
++			meta.config.requireEmailAddress = 0;
++			const res = await get('/recent', jar);
++			assertRedirectToInterstitial(res);
++		});
++
++		it('should render the registration completion interstitial', async () => {
++			meta.config.requireEmailAddress = 1;
++			const res = await get('/api/register/complete', jar);
++			assert.strictEqual(res.statusCode, 200);
++			assert(res.body);
++			assert(Array.isArray(res.body.sections));
++			assert(res.body.sections.length > 0);
++		});
++	});
++
++	describe('logged in user with no confirmed email', () => {
++		let jar;
++		let userslug;
++
++		before(async () => {
++			meta.config.requireEmailAddress = 0;
++			const username = 'reqemailexempt';
++			const password = '123456';
++			const uid = await user.create({ username, password });
++			userslug = await user.getUserField(uid, 'userslug');
++			({ jar } = await helpers.loginUser(username, password));
++			meta.config.requireEmailAddress = 1;
++		});
++
++		it('should not be redirected away from their own email edit page', async () => {
++			meta.config.requireEmailAddress = 1;
++			const res = await get('/api/me/edit/email', jar);
++			assert.strictEqual(res.statusCode, 200);
++			assert.notStrictEqual(res.headers['x-redirect'], '/register/complete');
++			assert.strictEqual(res.headers['x-redirect'], `/user/${userslug}/edit/email`);
++		});
++
++		it('should be redirected to /register/complete on other routes', async () => {
++			meta.config.requireEmailAddress = 1;
++			const res = await get('/recent', jar);
++			assertRedirectToInterstitial(res);
++		});
++	});
++});

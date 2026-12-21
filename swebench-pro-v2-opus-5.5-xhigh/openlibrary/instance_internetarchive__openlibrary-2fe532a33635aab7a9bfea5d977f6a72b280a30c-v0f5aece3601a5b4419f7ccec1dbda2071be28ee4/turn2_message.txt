@@ -1,0 +1,645 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+
+## Title: Amazon imports do not retain the language of a book
+
+### Description
+Importing a book from Amazon by ISBN produces a catalog record with no language recorded, even when the Amazon listing clearly displays one. The serialization step of the Amazon adapter reads the title, contributors, page count and binding out of the product it receives but passes over the language information carried alongside them, and any language data that does reach the metadata dictionary is dropped again by the cleaning step, which keeps only a fixed set of conforming fields.
+
+## Requirements
+
+- When a product is serialized by the `AmazonAPI` adapter, the language names that product reports must be retained under a `languages` key, exactly as reported and with no repeated values.
+- When a reported language entry carries the type `Original Language`, that entry must be left out of the `languages` key.
+- When no language name remains after that exclusion, the serialized product must not carry a `languages` key at all, and an empty list must not be emitted in its place.
+- When an Amazon record is cleaned up before it is imported, a `languages` entry must be kept alongside the other conforming fields.
+
+## New Interfaces
+
+No new interfaces are introduced.
+
+</pr_description>
+
+Constraints:
+
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### openlibrary/core/vendors.py — serialize (starts at line 184)
+```
+def serialize(product: Any) -> dict:
+        """Takes a full Amazon product Advertising API returned AmazonProduct
+        with multiple ResponseGroups, and extracts the data we are
+        interested in.
+
+        :param AmazonAPI product:
+        :return: Amazon metadata for one product
+
+        {
+          'price': '$54.06',
+          'price_amt': 5406,
+          'physical_format': 'hardcover',
+          'authors': [{'name': 'Guterson, David'}],
+          'publish_date': 'Jan 21, 2020',
+          #'dimensions': {
+          #  'width': [1.7, 'Inches'],
+          #  'length': [8.5, 'Inches'],
+          #  'weight': [5.4, 'Pounds'],
+          #  'height': [10.875, 'Inches']
+          # },
+          'publishers': ['Victory Belt Publishing'],
+          'source_records': ['amazon:1628603976'],
+          'title': 'Boundless: Upgrade Your Brain, Optimize Your Body & Defy Aging',
+          'url': 'https://www.amazon.com/dp/1628603976/?tag=internetarchi-20',
+          'number_of_pages': 640,
+          'cover': 'https://m.media-amazon.com/images/I/51IT9MV3KqL._AC_.jpg',
+          'languages': ['English']
+          'edition_num': '1'
+        }
+
+        """
+        if not product:
+            return {}  # no match?
+
+        item_info = getattr(product, 'item_info')
+        images = getattr(product, 'images')
+        edition_info = item_info and getattr(item_info, 'content_info')
+        attribution = item_info and getattr(item_info, 'by_line_info')
+        price = (
+            getattr(product, 'offers')
+            and product.offers.listings
+            and product.offers.listings[0].price
+        )
+        brand = (
+            attribution
+            and getattr(attribution, 'brand')
+            and getattr(attribution.brand, 'display_value')
+        )
+        manufacturer = (
+            item_info
+            and getattr(item_info, 'by_line_info')
+            and getattr(item_info.by_line_info, 'manufacturer')
+            and item_info.by_line_info.manufacturer.display_value
+        )
+        product_group = (
+            item_info
+            and getattr(
+                item_info,
+                'classifications',
+            )
+            and getattr(item_info.classifications, 'product_group')
+            and item_info.classifications.product_group.display_value
+        )
+        try:
+            publish_date = (
+                edition_info
+                and edition_info.publication_date
+                and isoparser.parse(
+                    edition_info.publication_date.display_value
+                ).strftime('%b %d, %Y')
+            )
+        except Exception:
+            logger.exception(f"serialize({product})")
+            publish_date = None
+
+        asin_is_isbn10 = not product.asin.startswith("B")
+        isbn_13 = isbn_10_to_isbn_13(product.asin) if asin_is_isbn10 else None
+
+        book = {
+            'url': "https://www.amazon.com/dp/{}/?tag={}".format(
+                product.asin, h.affiliate_id('amazon')
+            ),
+            'source_records': [f'amazon:{product.asin}'],
+            'isbn_10': [product.asin] if asin_is_isbn10 else [],
+            'isbn_13': [isbn_13] if isbn_13 else [],
+            'price': price and price.display_amount,
+            'price_amt': price and price.amount and int(100 * price.amount),
+            'title': (
+                item_info
+                and item_info.title
+                and getattr(item_info.title, 'display_value')
+            ),
+            'cover': (
+                images.primary.large.url
+                if images
+                and images.primary
+                and images.primary.large
+                and images.primary.large.url
+                and '/01RmK+J4pJL.' not in images.primary.large.url
+                else None
+            ),
+            'authors': attribution
+            and [
+                {'name': contrib.name}
+                for contrib in attribution.contributors or []
+                if contrib.role == 'Author'
+            ],
+            'contributors': attribution
+            and [
+                {'name': contrib.name, 'role': 'Translator'}
+                for contrib in attribution.contributors or []
+                if contrib.role == 'Translator'
+            ],
+            'publishers': list({p for p in (brand, manufacturer) if p}),
+            'number_of_pages': (
+                edition_info
+                and edition_info.pages_count
+                and edition_info.pages_count.display_value
+            ),
+            'edition_num': (
+                edition_info
+                and edition_info.edition
+                and edition_info.edition.display_value
+            ),
+            'publish_date': publish_date,
+            'product_group': product_group,
+            'physical_format': (
+                item_info
+                and item_info.classifications
+                and getattr(
+                    item_info.classifications.binding, 'display_value', ''
+                ).lower()
+            ),
+        }
+
+        if is_dvd(book):
+            return {}
+        return book
+```
+
+### openlibrary/core/vendors.py — clean_amazon_metadata_for_load (starts at line 473)
+```
+def clean_amazon_metadata_for_load(metadata: dict) -> dict:
+    """This is a bootstrapping helper method which enables us to take the
+    results of get_amazon_metadata() and create an OL book catalog record.
+
+    :param dict metadata: Metadata representing an Amazon product.
+    :return: A dict representing a book suitable for importing into OL.
+    """
+
+    # TODO: convert languages into /type/language list
+    conforming_fields = [
+        'title',
+        'authors',
+        'contributors',
+        'publish_date',
+        'source_records',
+        'number_of_pages',
+        'publishers',
+        'cover',
+        'isbn_10',
+        'isbn_13',
+        'physical_format',
+    ]
+    conforming_metadata = {}
+    for k in conforming_fields:
+        # if valid key and value not None
+        if metadata.get(k) is not None:
+            conforming_metadata[k] = metadata[k]
+    if source_records := metadata.get('source_records'):
+        asin = source_records[0].replace('amazon:', '')
+        if asin[0].isalpha():
+            # Only store asin if it provides more information than ISBN
+            conforming_metadata['identifiers'] = {'amazon': [asin]}
+    title, subtitle = split_amazon_title(metadata['title'])
+    conforming_metadata['title'] = title
+    if subtitle:
+        conforming_metadata['full_title'] = f'{title}{ISBD_UNIT_PUNCT}{subtitle}'
+        conforming_metadata['subtitle'] = subtitle
+    # Record original title if some content has been removed (i.e. parentheses)
+    if metadata['title'] != conforming_metadata.get('full_title', title):
+        conforming_metadata['notes'] = "Source title: %s" % metadata['title']
+
+    return conforming_metadata
+```
+
+### openlibrary/tests/core/test_vendors.py — test_clean_amazon_metadata_for_load_ISBN (starts at line 59)
+```
+def test_clean_amazon_metadata_for_load_ISBN():
+    amazon = {
+        "publishers": ["Oxford University Press"],
+        "price": "$9.50 (used)",
+        "physical_format": "paperback",
+        "edition": "3",
+        "authors": [{"name": "Rachel Carson"}],
+        "isbn_13": ["9780190906764"],
+        "price_amt": "9.50",
+        "source_records": ["amazon:0190906766"],
+        "title": "The Sea Around Us",
+        "url": "https://www.amazon.com/dp/0190906766/?tag=internetarchi-20",
+        "offer_summary": {
+            "amazon_offers": 1,
+            "lowest_new": 1050,
+            "total_new": 31,
+            "lowest_used": 950,
+            "total_collectible": 0,
+            "total_used": 15,
+        },
+        "number_of_pages": "256",
+        "cover": "https://images-na.ssl-images-amazon.com/images/I/51XKo3FsUyL.jpg",
+        "languages": ["english"],
+        "isbn_10": ["0190906766"],
+        "publish_date": "Dec 18, 2018",
+        "product_group": "Book",
+        "qlt": "used",
+    }
+    result = clean_amazon_metadata_for_load(amazon)
+    # TODO: implement and test edition number
+    assert isinstance(result['publishers'], list)
+    assert (
+        result['cover']
+        == 'https://images-na.ssl-images-amazon.com/images/I/51XKo3FsUyL.jpg'
+    )
+    assert result['authors'][0]['name'] == 'Rachel Carson'
+    assert result.get('isbn') is None
+    assert result.get('isbn_13') == ['9780190906764']
+    assert result.get('isbn_10') == ['0190906766']
+    assert result.get('identifiers') is None  # No Amazon id present
+    assert result['source_records'] == ['amazon:0190906766']
+    assert result['publish_date'] == 'Dec 18, 2018'
+    assert result['physical_format'] == 'paperback'
+    assert result['number_of_pages'] == '256'
+    assert result.get('price') is None
+    assert result.get('qlt') is None
+    assert result.get('offer_summary') is None
+```
+
+### openlibrary/tests/core/test_vendors.py — test_clean_amazon_metadata_for_load_translator (starts at line 108)
+```
+def test_clean_amazon_metadata_for_load_translator():
+    amazon = {
+        "publishers": ["Oxford University Press"],
+        "price": "$9.50 (used)",
+        "physical_format": "paperback",
+        "edition": "3",
+        'authors': [{'name': 'Rachel Kushner'}],
+        'contributors': [
+            {'role': 'Translator', 'name': 'Suat Ertüzün'},
+            {'role': 'Translator', 'name': 'Second Translator'},
+        ],
+        "isbn_13": ["9780190906764"],
+        "price_amt": "9.50",
+        "source_records": ["amazon:0190906766"],
+        "title": "The Sea Around Us",
+        "url": "https://www.amazon.com/dp/0190906766/?tag=internetarchi-20",
+        "offer_summary": {
+            "amazon_offers": 1,
+            "lowest_new": 1050,
+            "total_new": 31,
+            "lowest_used": 950,
+            "total_collectible": 0,
+            "total_used": 15,
+        },
+        "number_of_pages": "256",
+        "cover": "https://images-na.ssl-images-amazon.com/images/I/51XKo3FsUyL.jpg",
+        "languages": ["english"],
+        "isbn_10": ["0190906766"],
+        "publish_date": "Dec 18, 2018",
+        "product_group": "Book",
+        "qlt": "used",
+    }
+    result = clean_amazon_metadata_for_load(amazon)
+    # TODO: implement and test edition number
+    assert isinstance(result['publishers'], list)
+    assert (
+        result['cover']
+        == 'https://images-na.ssl-images-amazon.com/images/I/51XKo3FsUyL.jpg'
+    )
+    assert result['authors'][0]['name'] == 'Rachel Kushner'
+    assert result['contributors'][0]['role'] == 'Translator'
+    assert result['contributors'][0]['name'] == 'Suat Ertüzün'
+    assert result['contributors'][1]['role'] == 'Translator'
+    assert result['contributors'][1]['name'] == 'Second Translator'
+    assert result.get('isbn') is None
+    assert result.get('isbn_13') == ['9780190906764']
+    assert result.get('isbn_10') == ['0190906766']
+    assert result.get('identifiers') is None  # No Amazon id present
+    assert result['source_records'] == ['amazon:0190906766']
+    assert result['publish_date'] == 'Dec 18, 2018'
+    assert result['physical_format'] == 'paperback'
+    assert result['number_of_pages'] == '256'
+    assert result.get('price') is None
+    assert result.get('qlt') is None
+    assert result.get('offer_summary') is None
+```
+
+### openlibrary/tests/core/test_vendors.py — test_clean_amazon_metadata_for_load_non_ISBN (starts at line 16)
+```
+def test_clean_amazon_metadata_for_load_non_ISBN():
+    # results from get_amazon_metadata() -> _serialize_amazon_product()
+    # available from /prices?asin=B000KRRIZI
+    amazon = {
+        "publishers": ["Dutton"],
+        "languages": [],
+        "price_amt": "74.00",
+        "source_records": ["amazon:B000KRRIZI"],
+        "title": "The Man With the Crimson Box",
+        "url": "https://www.amazon.com/dp/B000KRRIZI/?tag=internetarchi-20",
+        "price": "$74.00 (used)",
+        "number_of_pages": None,
+        "cover": "https://images-na.ssl-images-amazon.com/images/I/31aTq%2BNA1EL.jpg",
+        "qlt": "used",
+        "physical_format": "hardcover",
+        "edition": "First Edition",
+        "publish_date": "1940",
+        "authors": [{"name": "H.S. Keeler"}],
+        "product_group": "Book",
+        "offer_summary": {
+            "total_used": 1,
+            "total_new": 0,
+            "total_collectible": 0,
+            "lowest_used": 7400,
+            "amazon_offers": 0,
+        },
+    }
+    result = clean_amazon_metadata_for_load(amazon)
+    # this result is passed to load() from vendors.create_edition_from_amazon_metadata()
+    assert isinstance(result['publishers'], list)
+    assert result['publishers'][0] == 'Dutton'
+    assert (
+        result['cover']
+        == 'https://images-na.ssl-images-amazon.com/images/I/31aTq%2BNA1EL.jpg'
+    )
+    assert result['authors'][0]['name'] == 'H.S. Keeler'
+    for isbn in ('isbn', 'isbn_10', 'isbn_13'):
+        assert result.get(isbn) is None
+    assert result['identifiers']['amazon'] == ['B000KRRIZI']
+    assert result['source_records'] == ['amazon:B000KRRIZI']
+    assert result['publish_date'] == '1940'
+```
+
+### openlibrary/core/vendors.py — AmazonAPI
+```
+class AmazonAPI:
+    """
+    Amazon Product Advertising API 5.0 wrapper for Python
+    See https://webservices.amazon.com/paapi5/documentation/
+    """
+    RESOURCES = MappingProxyType(
+        {
+            'all': [  # Hack: pulls all resource consts from GetItemsResource
+                getattr(GetItemsResource, v)
+                for v in vars(GetItemsResource)
+                if v.isupper()
+            ],
+            'import': [
+                GetItemsResource.IMAGES_PRIMARY_LARGE,
+                GetItemsResource.ITEMINFO_BYLINEINFO,
+                GetItemsResource.ITEMINFO_CONTENTINFO,
+                GetItemsResource.ITEMINFO_MANUFACTUREINFO,
+                GetItemsResource.ITEMINFO_PRODUCTINFO,
+                GetItemsResource.ITEMINFO_TITLE,
+                GetItemsResource.ITEMINFO_CLASSIFICATIONS,
+                GetItemsResource.OFFERS_LISTINGS_PRICE,
+            ],
+            'prices': [GetItemsResource.OFFERS_LISTINGS_PRICE],
+        }
+    )
+    def __init__(
+        self,
+        key: str,
+        secret: str,
+        tag: str,
+        host: str = 'webservices.amazon.com',
+        region: str = 'us-east-1',
+        throttling: float = 0.9,
+        proxy_url: str = "",
+    ) -> None:
+        """
+        Creates an instance containing your API credentials. Additionally,
+        instantiating this class requires a `proxy_url` parameter as of January
+        10th, 2025 because `ol-home0` has no direct internet access.
+
+        :param str key: affiliate key
+        :param str secret: affiliate secret
+        :param str tag: affiliate string
+        :param str host: which server to query
+        :param str region: which regional host to query
+        :param float throttling: Reduce this value to wait longer between API calls.
+        """
+        self.tag = tag
+        self.throttling = throttling
+        self.last_query_time = time.time()
+
+        self.api = DefaultApi(
+            access_key=key, secret_key=secret, host=host, region=region
+        )
+
+        # Replace the api object with one that supports the HTTP proxy. See #10310.
+        if proxy_url:
+            configuration = Configuration()
+            configuration.proxy = proxy_url
+            rest_client = RESTClientObject(configuration=configuration)
+            self.api.api_client.rest_client = rest_client
+    def search(self, keywords):
+        ...
+    def get_product(self, asin: str, serialize: bool = False, **kwargs):
+        ...
+    def get_products(
+        ...
+    @staticmethod
+    def serialize(product: Any) -> dict:
+        ...
+```
+
+### openlibrary/core/vendors.py — create_edition_from_amazon_metadata
+```
+) -> str | None:
+    """Fetches Amazon metadata by id from Amazon Product Advertising API, attempts to
+    create OL edition from metadata, and returns the resulting edition key `/key/OL..M`
+    if successful or None otherwise.
+
+    :param str id_: The item id: isbn (10/13), or Amazon ASIN.
+    :param str id_type: 'isbn' or 'asin'.
+    :return: Edition key '/key/OL..M' or None
+    """
+
+    md = get_amazon_metadata(id_, id_type=id_type)
+
+    if md and md.get('product_group') == 'Book':
+        with accounts.RunAs('ImportBot'):
+            reply = load(
+                clean_amazon_metadata_for_load(md), account_key='account/ImportBot'
+            )
+            if reply and reply.get('success'):
+                return reply['edition'].get('key')
+    return None
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### openlibrary/tests/core/test_vendors.py — test_clean_amazon_metadata_for_load_subtitle
+```
+def test_clean_amazon_metadata_for_load_subtitle():
+    amazon = {
+        "publishers": ["Vintage"],
+        "price": "$4.12 (used)",
+        "physical_format": "paperback",
+        "edition": "Reprint",
+        "authors": [{"name": "David Grann"}],
+        "isbn_13": ["9780307742483"],
+        "price_amt": "4.12",
+        "source_records": ["amazon:0307742482"],
+        "title": "Killers of the Flower Moon: The Osage Murders and the Birth of the FBI",
+        "url": "https://www.amazon.com/dp/0307742482/?tag=internetarchi-20",
+        "offer_summary": {
+            "lowest_new": 869,
+            "amazon_offers": 1,
+            "total_new": 57,
+            "lowest_used": 412,
+            "total_collectible": 2,
+            "total_used": 133,
+            "lowest_collectible": 1475,
+        },
+        "number_of_pages": "400",
+        "cover": "https://images-na.ssl-images-amazon.com/images/I/51PP3iTK8DL.jpg",
+        "languages": ["english"],
+        "isbn_10": ["0307742482"],
+        "publish_date": "Apr 03, 2018",
+        "product_group": "Book",
+        "qlt": "used",
+    }
+    result = clean_amazon_metadata_for_load(amazon)
+    assert result['title'] == 'Killers of the Flower Moon'
+    assert result.get('subtitle') == 'The Osage Murders and the Birth of the FBI'
+    assert (
+        result.get('full_title')
+        == 'Killers of the Flower Moon : The Osage Murders and the Birth of the FBI'
+    )
+    # TODO: test for, and implement languages
+```
+
+### openlibrary/tests/core/test_vendors.py — test_clean_amazon_metadata_does_not_load_DVDS_physical_format
+```
+def test_clean_amazon_metadata_does_not_load_DVDS_physical_format(
+    physical_format, expected
+) -> None:
+    dvd_product_group = ProductGroup('isolate_physical_format')
+    binding = Binding(physical_format)
+    classification = Classifications(product_group=dvd_product_group, binding=binding)
+    item_info = ItemInfo(
+        classifications=classification, content_info='', by_line_info=None, title=''
+    )
+    amazon_metadata = AmazonAPIReply(
+        item_info=item_info,
+        images='',
+        offers='',
+        asin='',
+    )
+    result = AmazonAPI.serialize(amazon_metadata)
+    assert result == expected
+```
+
+### openlibrary/core/vendors.py — <module>
+```
+from __future__ import annotations
+
+import logging
+import re
+import time
+from types import MappingProxyType
+from typing import Any, Literal
+
+import requests
+from dateutil import parser as isoparser
+from paapi5_python_sdk.api.default_api import DefaultApi
+from paapi5_python_sdk.api_client import Configuration
+from paapi5_python_sdk.get_items_request import GetItemsRequest
+from paapi5_python_sdk.get_items_resource import GetItemsResource
+from paapi5_python_sdk.partner_type import PartnerType
+from paapi5_python_sdk.rest import ApiException, RESTClientObject
+from paapi5_python_sdk.search_items_request import SearchItemsRequest
+
+from infogami.utils.view import public
+from openlibrary import accounts
+from openlibrary.catalog.add_book import load
+from openlibrary.core import cache
+from openlibrary.core import helpers as h
+from openlibrary.utils import dateutil
+from openlibrary.utils.isbn import (
+    isbn_10_to_isbn_13,
+    isbn_13_to_isbn_10,
+    normalize_isbn,
+)
+# … lines 30-343 elided by DevLoops (extracted as separate symbols: logger [variable] @31, BETTERWORLDBOOKS_API_URL [constant] @33, affiliate_server_url [variable] @36, BWB_AFFILIATE_LINK [constant] @37, AMAZON_FULL_DATE_RE [constant] @40, ISBD_UNIT_PUNCT [constant] @41, setup [FunctionDef] @44, get_lexile [FunctionDef] @49, +8 more) …
+@public
+# … lines 345-563 elided by DevLoops (extracted as separate symbols: get_amazon_metadata [FunctionDef] @345, search_amazon [FunctionDef] @370, _get_amazon_metadata [FunctionDef] @380, stage_bookworm_metadata [FunctionDef] @432, split_amazon_title [FunctionDef] @456, clean_amazon_metadata_for_load [FunctionDef] @473, create_edition_from_amazon_metadata [FunctionDef] @517, cached_get_amazon_metadata [FunctionDef] @541) …
+@public
+# … lines 565-646 elided by DevLoops (extracted as separate symbols: get_betterworldbooks_metadata [FunctionDef] @565, _get_betterworldbooks_metadata [FunctionDef] @583, betterworldbooks_fmt [FunctionDef] @620, cached_get_betterworldbooks_metadata [variable] @642) …
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- openlibrary/tests/core/test_vendors.py `<module>`
+- openlibrary/core/vendors.py `_get_amazon_metadata`
+- openlibrary/core/vendors.py `get_amazon_metadata`
+- openlibrary/tests/core/test_vendors.py `test_clean_amazon_metadata_does_not_load_DVDS_product_group`
+- openlibrary/core/vendors.py `cached_get_amazon_metadata`
+- openlibrary/tests/core/test_vendors.py `test_get_amazon_metadata`
+- openlibrary/tests/core/test_vendors.py `ItemInfo`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/openlibrary/core/vendors.py b/openlibrary/core/vendors.py
+index da5748e..7050968 100644
+--- a/openlibrary/core/vendors.py
++++ b/openlibrary/core/vendors.py
+@@ -316,6 +316,20 @@ class AmazonAPI:
+             ),
+         }
+ 
++        languages: list[str] = []
++        language_info = edition_info and getattr(edition_info, 'languages', None)
++        language_values = (
++            language_info and getattr(language_info, 'display_values', None)
++        ) or []
++        for lang in language_values:
++            if getattr(lang, 'type', None) == 'Original Language':
++                continue
++            name = getattr(lang, 'display_value', None)
++            if name and name not in languages:
++                languages.append(name)
++        if languages:
++            book['languages'] = languages
++
+         if is_dvd(book):
+             return {}
+         return book
+@@ -491,6 +505,7 @@ def clean_amazon_metadata_for_load(metadata: dict) -> dict:
+         'isbn_10',
+         'isbn_13',
+         'physical_format',
++        'languages',
+     ]
+     conforming_metadata = {}
+     for k in conforming_fields:
+
+
+## What a check of these changes found
+
+Every file you changed still parses. The tests that were already in the repository and touch those files still pass.
+
+The test you wrote for this task (openlibrary/tests/core/test_vendors_languages.py) was run on the code as it is now: all 8 of its checks pass.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

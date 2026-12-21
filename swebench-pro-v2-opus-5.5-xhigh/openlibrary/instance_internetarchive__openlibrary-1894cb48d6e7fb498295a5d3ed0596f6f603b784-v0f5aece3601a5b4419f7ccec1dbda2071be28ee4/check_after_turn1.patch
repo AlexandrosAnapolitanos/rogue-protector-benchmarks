@@ -1,0 +1,348 @@
+diff --git a/openlibrary/catalog/add_book/__init__.py b/openlibrary/catalog/add_book/__init__.py
+index 82900b7..fcdbc00 100644
+--- a/openlibrary/catalog/add_book/__init__.py
++++ b/openlibrary/catalog/add_book/__init__.py
+@@ -572,15 +572,15 @@ def find_exact_match(rec, edition_pool):
+     return False
+ 
+ 
+-def find_enriched_match(rec, edition_pool):
++def find_threshold_match(rec: dict, edition_pool: dict) -> str | None:
+     """
+     Find the best match for rec in edition_pool and return its key.
+     :param dict rec: the new edition we are trying to match.
+-    :param list edition_pool: list of possible edition key matches, output of build_pool(import record)
++    :param dict edition_pool: possible edition key matches, output of build_pool(import record)
+     :rtype: str|None
+-    :return: None or the edition key '/books/OL...M' of the best edition match for enriched_rec in edition_pool
++    :return: None or the edition key '/books/OL...M' of the best edition match for rec in edition_pool
+     """
+-    seen = set()
++    seen: set[str] = set()
+     for edition_keys in edition_pool.values():
+         for edition_key in edition_keys:
+             if edition_key in seen:
+@@ -601,6 +601,11 @@ def find_enriched_match(rec, edition_pool):
+                 continue
+             if editions_match(rec, thing):
+                 return edition_key
++    return None
++
++
++# Backwards compatible alias
++find_enriched_match = find_threshold_match
+ 
+ 
+ def load_data(
+@@ -835,16 +840,18 @@ def validate_record(rec: dict) -> None:
+         raise SourceNeedsISBN
+ 
+ 
+-def find_match(rec, edition_pool) -> str | None:
+-    """Use rec to try to find an existing edition key that matches."""
+-    match = find_quick_match(rec)
+-    if not match:
+-        match = find_exact_match(rec, edition_pool)
++def find_match(rec: dict, edition_pool: dict) -> str | None:
++    """
++    Use rec to try to find an existing edition key that matches.
+ 
++    First tries a quick match on bibliographic identifiers, then falls back
++    to a thresholded comparison against the edition pool.
++    """
++    match = find_quick_match(rec)
+     if not match:
+-        match = find_enriched_match(rec, edition_pool)
++        match = find_threshold_match(rec, edition_pool)
+ 
+-    return match
++    return match or None
+ 
+ 
+ def update_edition_with_rec_data(
+diff --git a/openlibrary/catalog/add_book/match.py b/openlibrary/catalog/add_book/match.py
+index bfc7d01..0b74654 100644
+--- a/openlibrary/catalog/add_book/match.py
++++ b/openlibrary/catalog/add_book/match.py
+@@ -13,6 +13,56 @@ ISBN_MATCH = 85
+ THRESHOLD = 875
+ 
+ 
++def _resolve_author(author):
++    """
++    Resolves an author reference (key string or Thing) into an author Thing,
++    following redirects.
++    """
++    if isinstance(author, str):
++        author = web.ctx.site.get(author)
++    while author and author.type and author.type.key == '/type/redirect':
++        author = web.ctx.site.get(author.location)
++    return author
++
++
++def get_existing_authors(existing) -> list:
++    """
++    Returns the (resolved, de-duplicated) list of authors from an existing
++    edition and from its associated work(s).
++
++    :param Thing existing: Edition object
++    :rtype: list
++    """
++    candidates = list(existing.get('authors') or [])
++    for work in existing.get('works') or []:
++        if isinstance(work, str):
++            work = web.ctx.site.get(work)
++        while work and work.type and work.type.key == '/type/redirect':
++            work = web.ctx.site.get(work.location)
++        if not work:
++            continue
++        for role in work.get('authors') or []:
++            if not role:
++                continue
++            author = role.get('author') if hasattr(role, 'get') else None
++            if author:
++                candidates.append(author)
++
++    authors = []
++    seen_keys = set()
++    for candidate in candidates:
++        a = _resolve_author(candidate)
++        if not a or not a.type or a.type.key != '/type/author':
++            continue
++        key = a.get('key') if hasattr(a, 'get') else None
++        if key:
++            if key in seen_keys:
++                continue
++            seen_keys.add(key)
++        authors.append(a)
++    return authors
++
++
+ def editions_match(rec: dict, existing):
+     """
+     Converts the existing edition into a comparable dict and performs a
+@@ -44,19 +94,20 @@ def editions_match(rec: dict, existing):
+     ):
+         if existing.get(f):
+             rec2[f] = existing[f]
+-    # Transfer authors as Dicts str: str
+-    if existing.authors:
+-        rec2['authors'] = []
+-    for a in existing.authors:
+-        while a.type.key == '/type/redirect':
+-            a = web.ctx.site.get(a.location)
+-        if a.type.key == '/type/author':
+-            author = {'name': a['name']}
+-            if birth := a.get('birth_date'):
+-                author['birth_date'] = birth
+-            if death := a.get('death_date'):
+-                author['death_date'] = death
+-            rec2['authors'].append(author)
++    # Transfer authors (from both the edition and its work) as Dicts str: str
++    authors = []
++    for a in get_existing_authors(existing):
++        name = a.get('name')
++        if not name:
++            continue
++        author = {'name': name}
++        if birth := a.get('birth_date'):
++            author['birth_date'] = birth
++        if death := a.get('death_date'):
++            author['death_date'] = death
++        authors.append(author)
++    if authors:
++        rec2['authors'] = authors
+     return threshold_match(rec, rec2, THRESHOLD)
+ 
+ 
+diff --git a/openlibrary/catalog/add_book/tests/test_find_threshold_match.py b/openlibrary/catalog/add_book/tests/test_find_threshold_match.py
+new file mode 100644
+index 0000000..5cdb1a2
+--- /dev/null
++++ b/openlibrary/catalog/add_book/tests/test_find_threshold_match.py
+@@ -0,0 +1,185 @@
++import pytest
++
++from openlibrary.catalog import add_book
++from openlibrary.catalog.add_book import (
++    build_pool,
++    find_match,
++    find_threshold_match,
++    load,
++)
++from openlibrary.catalog.add_book.match import editions_match
++
++
++def _fail(*args, **kwargs):
++    raise AssertionError('should not have been called')
++
++
++class TestFindMatchFlow:
++    def test_quick_match_is_returned_first(self, monkeypatch):
++        monkeypatch.setattr(add_book, 'find_quick_match', lambda rec: '/books/OL1M')
++        monkeypatch.setattr(add_book, 'find_threshold_match', _fail)
++        result = add_book.find_match({'title': 'x'}, {'title': ['/books/OL2M']})
++        assert result == '/books/OL1M'
++
++    def test_falls_back_to_threshold_match(self, monkeypatch):
++        monkeypatch.setattr(add_book, 'find_quick_match', lambda rec: False)
++        monkeypatch.setattr(
++            add_book, 'find_threshold_match', lambda *args, **kwargs: '/books/OL2M'
++        )
++        monkeypatch.setattr(
++            add_book,
++            'find_exact_match',
++            lambda *args, **kwargs: '/books/OL3M',
++            raising=False,
++        )
++        result = add_book.find_match({'title': 'x'}, {'title': ['/books/OL2M']})
++        assert result == '/books/OL2M'
++
++    def test_returns_none_when_nothing_matches(self, monkeypatch):
++        monkeypatch.setattr(add_book, 'find_quick_match', lambda rec: False)
++        monkeypatch.setattr(
++            add_book, 'find_threshold_match', lambda *args, **kwargs: None
++        )
++        # An exact (title only) match must no longer be used.
++        monkeypatch.setattr(
++            add_book,
++            'find_exact_match',
++            lambda *args, **kwargs: '/books/OL3M',
++            raising=False,
++        )
++        result = add_book.find_match({'title': 'x'}, {'title': ['/books/OL3M']})
++        assert result is None
++
++
++def _save_title_isbn_only_edition(mock_site):
++    # An existing light "promise item" style record: title + ISBN only.
++    existing_edition = {
++        'key': '/books/OL113M',
++        'title': 'Just A Title',
++        'isbn_13': ['9780000000002'],
++        'source_records': ['promise:someid'],
++        'type': {'key': '/type/edition'},
++    }
++    mock_site.save(existing_edition)
++
++
++def _noisbn_rec_with_author_and_date():
++    return {
++        'authors': [{'birth_date': '1980', 'name': 'Smith, John'}],
++        'publish_date': '1980',
++        'source_records': ['ia:206bfee4f'],
++        'title': 'Just A Title',
++    }
++
++
++def _noisbn_rec_title_only():
++    return {
++        'source_records': ['ia:206bfee4f'],
++        'title': 'Just A Title',
++    }
++
++
++@pytest.mark.parametrize(
++    'make_rec', [_noisbn_rec_with_author_and_date, _noisbn_rec_title_only]
++)
++def test_noisbn_record_should_not_match_title_only(mock_site, make_rec):
++    _save_title_isbn_only_edition(mock_site)
++
++    rec = make_rec()
++    pool = build_pool(rec)
++    assert '/books/OL113M' in pool.get('title', [])
++
++    assert find_threshold_match(make_rec(), {'title': ['/books/OL113M']}) is None
++    assert find_match(make_rec(), build_pool(make_rec())) is None
++
++    reply = load(make_rec(), from_marc_record=True)
++    assert reply['success'] is True
++    assert reply['edition']['status'] != 'matched'
++    assert reply['edition']['status'] == 'created'
++    assert reply['edition']['key'] != '/books/OL113M'
++
++    existing = mock_site.get('/books/OL113M')
++    assert existing.title == 'Just A Title'
++    assert list(existing.source_records) == ['promise:someid']
++
++
++def _save_edition_with_work_author(mock_site, with_work=True, edition_authors=None):
++    mock_site.save(
++        {
++            'key': '/authors/OL1A',
++            'name': 'John Smith',
++            'type': {'key': '/type/author'},
++        }
++    )
++    mock_site.save(
++        {
++            'key': '/authors/OL2A',
++            'name': 'Jane Doe',
++            'type': {'key': '/type/author'},
++        }
++    )
++    mock_site.save(
++        {
++            'authors': [
++                {
++                    'author': {'key': '/authors/OL1A'},
++                    'type': {'key': '/type/author_role'},
++                }
++            ],
++            'key': '/works/OL1W',
++            'title': 'Finding Existing Works',
++            'type': {'key': '/type/work'},
++        }
++    )
++    edition = {
++        'key': '/books/OL1M',
++        'title': 'Finding Existing Works',
++        'publish_date': '2011',
++        'isbn_10': ['1234567890'],
++        'source_records': ['non-marc:test'],
++        'type': {'key': '/type/edition'},
++    }
++    if with_work:
++        edition['works'] = [{'key': '/works/OL1W'}]
++    if edition_authors:
++        edition['authors'] = edition_authors
++    mock_site.save(edition)
++
++
++def _rec_with_author():
++    return {
++        'title': 'Finding Existing Works',
++        'authors': [{'name': 'John Smith'}],
++        'publish_date': '2011',
++        'source_records': ['ia:test_item'],
++    }
++
++
++def test_editions_match_uses_work_authors(mock_site):
++    _save_edition_with_work_author(mock_site, with_work=True)
++    e = mock_site.get('/books/OL1M')
++    assert editions_match(_rec_with_author(), e) is True
++
++
++def test_editions_match_without_work_authors_does_not_match(mock_site):
++    _save_edition_with_work_author(mock_site, with_work=False)
++    e = mock_site.get('/books/OL1M')
++    assert editions_match(_rec_with_author(), e) is False
++
++
++def test_editions_match_aggregates_edition_and_work_authors(mock_site):
++    _save_edition_with_work_author(
++        mock_site, with_work=True, edition_authors=[{'key': '/authors/OL2A'}]
++    )
++    e = mock_site.get('/books/OL1M')
++    assert editions_match(_rec_with_author(), e) is True
++
++
++def test_threshold_match_with_supporting_metadata_matches_isbn_record(mock_site):
++    _save_edition_with_work_author(mock_site, with_work=True)
++    assert (
++        find_threshold_match(_rec_with_author(), {'title': ['/books/OL1M']})
++        == '/books/OL1M'
++    )
++    rec = _rec_with_author()
++    assert find_match(rec, build_pool(_rec_with_author())) == '/books/OL1M'

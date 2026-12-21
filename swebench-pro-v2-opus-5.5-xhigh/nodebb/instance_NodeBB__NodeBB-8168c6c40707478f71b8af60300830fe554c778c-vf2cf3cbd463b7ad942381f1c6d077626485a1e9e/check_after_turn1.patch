@@ -1,0 +1,500 @@
+diff --git a/src/groups/cover.js b/src/groups/cover.js
+index 6d20b47..e1c5d7d 100644
+--- a/src/groups/cover.js
++++ b/src/groups/cover.js
+@@ -6,8 +6,36 @@ const db = require('../database');
+ const image = require('../image');
+ const file = require('../file');
+ 
++const nconf = require('nconf');
++
+ module.exports = function (Groups) {
+ 	const allowedTypes = ['image/png', 'image/jpeg', 'image/bmp'];
++
++	// returns the local file path of an uploaded group cover, or false if it is not a local upload
++	function getLocalCoverFilePath(url) {
++		if (!url || typeof url !== 'string') {
++			return false;
++		}
++		const relativePath = nconf.get('relative_path') || '';
++		const prefix = '/assets/uploads/files/';
++		let localUrl = url;
++		if (relativePath && localUrl.startsWith(`${relativePath}${prefix}`)) {
++			localUrl = localUrl.slice(relativePath.length);
++		}
++		if (!localUrl.startsWith(prefix)) {
++			return false;
++		}
++		const filename = localUrl.slice(prefix.length).split(/[?#]/)[0];
++		if (!filename) {
++			return false;
++		}
++		const folder = path.join(nconf.get('upload_path'), 'files');
++		const filePath = path.join(folder, filename);
++		if (!filePath.startsWith(folder + path.sep)) {
++			return false;
++		}
++		return filePath;
++	}
+ 	Groups.updateCoverPosition = async function (groupName, position) {
+ 		if (!groupName) {
+ 			throw new Error('[[error:invalid-data]]');
+@@ -62,6 +90,12 @@ module.exports = function (Groups) {
+ 	};
+ 
+ 	Groups.removeCover = async function (data) {
++		const fileFields = ['cover:url', 'cover:thumb:url'];
++		const values = await db.getObjectFields(`group:${data.groupName}`, fileFields);
++		const filePaths = fileFields
++			.map(field => getLocalCoverFilePath(values && values[field]))
++			.filter(Boolean);
++		await Promise.all(Array.from(new Set(filePaths)).map(filePath => file.delete(filePath)));
+ 		await db.deleteObjectFields(`group:${data.groupName}`, ['cover:url', 'cover:thumb:url', 'cover:position']);
+ 	};
+ };
+diff --git a/src/socket.io/user/picture.js b/src/socket.io/user/picture.js
+index 7b90051..5d1b62a 100644
+--- a/src/socket.io/user/picture.js
++++ b/src/socket.io/user/picture.js
+@@ -50,18 +50,8 @@ module.exports = function (SocketUser) {
+ 			throw new Error('[[error:invalid-data]]');
+ 		}
+ 		await user.isAdminOrSelf(socket.uid, data.uid);
+-		const userData = await user.getUserFields(data.uid, ['uploadedpicture', 'picture']);
+-		if (userData.uploadedpicture && !userData.uploadedpicture.startsWith('http')) {
+-			const pathToFile = path.join(nconf.get('base_dir'), 'public', userData.uploadedpicture);
+-			if (pathToFile.startsWith(nconf.get('upload_path'))) {
+-				file.delete(pathToFile);
+-			}
+-		}
+-		await user.setUserFields(data.uid, {
+-			uploadedpicture: '',
+-			// if current picture is uploaded picture, reset to user icon
+-			picture: userData.uploadedpicture === userData.picture ? '' : userData.picture,
+-		});
++		// 'profile:keepAllUserImages' is ignored, since there is explicit user intent
++		const userData = await user.removeProfileImage(data.uid);
+ 		plugins.hooks.fire('action:user.removeUploadedPicture', {
+ 			callerUid: socket.uid,
+ 			uid: data.uid,
+diff --git a/src/socket.io/user/profile.js b/src/socket.io/user/profile.js
+index 9118203..98896a3 100644
+--- a/src/socket.io/user/profile.js
++++ b/src/socket.io/user/profile.js
+@@ -44,9 +44,16 @@ module.exports = function (SocketUser) {
+ 		if (!socket.uid) {
+ 			throw new Error('[[error:no-privileges]]');
+ 		}
++		if (!data) {
++			throw new Error('[[error:invalid-data]]');
++		}
+ 		await user.isAdminOrGlobalModOrSelf(socket.uid, data.uid);
++		if (!(parseInt(data.uid, 10) > 0)) {
++			throw new Error('[[error:invalid-data]]');
++		}
+ 		const userData = await user.getUserFields(data.uid, ['cover:url']);
+-		await user.removeCoverPicture(data);
++		// 'profile:keepAllUserImages' is ignored, since there is explicit user intent
++		await user.removeCoverPicture({ uid: data.uid });
+ 		plugins.hooks.fire('action:user.removeCoverPicture', {
+ 			callerUid: socket.uid,
+ 			uid: data.uid,
+diff --git a/src/user/delete.js b/src/user/delete.js
+index 4367914..b8b7ff8 100644
+--- a/src/user/delete.js
++++ b/src/user/delete.js
+@@ -217,11 +217,47 @@ module.exports = function (User) {
+ 	}
+ 
+ 	async function deleteImages(uid) {
++		const fs = require('fs');
+ 		const extensions = User.getAllowedProfileImageExtensions();
+ 		const folder = path.join(nconf.get('upload_path'), 'profile');
+-		await Promise.all(extensions.map(async (ext) => {
+-			await file.delete(path.join(folder, `${uid}-profilecover.${ext}`));
+-			await file.delete(path.join(folder, `${uid}-profileavatar.${ext}`));
+-		}));
++		const toDelete = new Set();
++
++		extensions.forEach((ext) => {
++			toDelete.add(path.join(folder, `${uid}-profilecover.${ext}`));
++			toDelete.add(path.join(folder, `${uid}-profileavatar.${ext}`));
++		});
++
++		try {
++			const [coverPath, avatarPath] = await Promise.all([
++				User.getLocalCoverPath(uid),
++				User.getLocalAvatarPath(uid),
++			]);
++			if (coverPath) {
++				toDelete.add(coverPath);
++			}
++			if (avatarPath) {
++				toDelete.add(avatarPath);
++			}
++		} catch (err) {
++			// ignore, best effort
++		}
++
++		let filenames = [];
++		try {
++			filenames = await fs.promises.readdir(folder);
++		} catch (err) {
++			filenames = [];
++		}
++		const prefixes = [`${uid}-profilecover`, `${uid}-profileavatar`];
++		filenames.forEach((filename) => {
++			const matches = prefixes.some(
++				prefix => filename.startsWith(`${prefix}.`) || filename.startsWith(`${prefix}-`)
++			);
++			if (matches) {
++				toDelete.add(path.join(folder, filename));
++			}
++		});
++
++		await Promise.all(Array.from(toDelete).map(filePath => file.delete(filePath)));
+ 	}
+ };
+diff --git a/src/user/picture.js b/src/user/picture.js
+index 12938a4..88626b6 100644
+--- a/src/user/picture.js
++++ b/src/user/picture.js
+@@ -163,12 +163,7 @@ module.exports = function (User) {
+ 		if (meta.config['profile:keepAllUserImages']) {
+ 			return;
+ 		}
+-		const value = await User.getUserField(uid, field);
+-		if (value && value.startsWith('/assets/uploads/profile/')) {
+-			const filename = value.split('/').pop();
+-			const uploadPath = path.join(nconf.get('upload_path'), 'profile', filename);
+-			await file.delete(uploadPath);
+-		}
++		await deletePicture(uid, field);
+ 	}
+ 
+ 	function validateUpload(data, maxSize, allowedTypes) {
+@@ -202,6 +197,78 @@ module.exports = function (User) {
+ 	}
+ 
+ 	User.removeCoverPicture = async function (data) {
+-		await db.deleteObjectFields(`user:${data.uid}`, ['cover:url', 'cover:position']);
++		const uid = data && typeof data === 'object' ? data.uid : data;
++		if (!(parseInt(uid, 10) > 0)) {
++			throw new Error('[[error:invalid-uid]]');
++		}
++		// 'profile:keepAllUserImages' is ignored here, removal was explicitly requested
++		await deletePicture(uid, 'cover:url');
++		await db.deleteObjectFields(`user:${uid}`, ['cover:url', 'cover:position']);
+ 	};
++
++	User.removeProfileImage = async function (uid) {
++		if (!(parseInt(uid, 10) > 0)) {
++			throw new Error('[[error:invalid-uid]]');
++		}
++		const userData = await User.getUserFields(uid, ['uploadedpicture', 'picture']);
++		// 'profile:keepAllUserImages' is ignored here, removal was explicitly requested
++		await deletePicture(uid, 'uploadedpicture');
++		const fields = {
++			uploadedpicture: '',
++		};
++		// if current picture is uploaded picture, reset to user icon
++		if (userData.uploadedpicture === userData.picture) {
++			fields.picture = '';
++		}
++		await User.setUserFields(uid, fields);
++		return userData;
++	};
++
++	User.getLocalCoverPath = async function (uid) {
++		return await getPicturePath(uid, 'cover:url');
++	};
++
++	User.getLocalAvatarPath = async function (uid) {
++		return await getPicturePath(uid, 'uploadedpicture');
++	};
++
++	function resolveLocalProfilePath(value) {
++		if (!value || typeof value !== 'string') {
++			return false;
++		}
++		const relativePath = nconf.get('relative_path') || '';
++		const prefix = '/assets/uploads/profile/';
++		let localUrl = value;
++		if (relativePath && localUrl.startsWith(`${relativePath}${prefix}`)) {
++			localUrl = localUrl.slice(relativePath.length);
++		}
++		if (!localUrl.startsWith(prefix)) {
++			return false;
++		}
++		const filename = localUrl.slice(prefix.length).split(/[?#]/)[0];
++		if (!filename) {
++			return false;
++		}
++		const folder = path.join(nconf.get('upload_path'), 'profile');
++		const filePath = path.join(folder, filename);
++		if (!filePath.startsWith(folder + path.sep)) {
++			return false;
++		}
++		return filePath;
++	}
++
++	async function getPicturePath(uid, field) {
++		if (!(parseInt(uid, 10) > 0)) {
++			return false;
++		}
++		const value = await db.getObjectField(`user:${uid}`, field);
++		return resolveLocalProfilePath(value);
++	}
++
++	async function deletePicture(uid, field) {
++		const uploadPath = await getPicturePath(uid, field);
++		if (uploadPath) {
++			await file.delete(uploadPath);
++		}
++	}
+ };
+diff --git a/test/image-cleanup.js b/test/image-cleanup.js
+new file mode 100644
+index 0000000..5893d04
+--- /dev/null
++++ b/test/image-cleanup.js
+@@ -0,0 +1,239 @@
++'use strict';
++
++const assert = require('assert');
++const fs = require('fs');
++const path = require('path');
++const nconf = require('nconf');
++
++const db = require('./mocks/databasemock');
++const meta = require('../src/meta');
++const User = require('../src/user');
++const Groups = require('../src/groups');
++const socketUser = require('../src/socket.io/user');
++const socketGroups = require('../src/socket.io/groups');
++
++describe('Uploaded profile and group image cleanup', () => {
++	const imageData = `data:image/png;base64,${fs.readFileSync(path.join(__dirname, 'files/test.png')).toString('base64')}`;
++	const extensions = ['png', 'jpeg', 'jpg', 'bmp'];
++	let adminUid;
++
++	function urlToLocalPath(url) {
++		assert(url, 'expected an image url to be stored');
++		let localUrl = String(url).split('?')[0];
++		const relativePath = nconf.get('relative_path') || '';
++		if (relativePath && localUrl.startsWith(relativePath)) {
++			localUrl = localUrl.slice(relativePath.length);
++		}
++		assert(localUrl.startsWith('/assets/uploads/'), `not a local upload: ${url}`);
++		return path.join(nconf.get('upload_path'), localUrl.slice('/assets/uploads/'.length));
++	}
++
++	function profileFolder() {
++		return path.join(nconf.get('upload_path'), 'profile');
++	}
++
++	function listProfileImages(uid, type) {
++		const folder = profileFolder();
++		if (!fs.existsSync(folder)) {
++			return [];
++		}
++		const types = type ? [type] : ['cover', 'avatar'];
++		return fs.readdirSync(folder).filter(
++			name => types.some(t => name.startsWith(`${uid}-profile${t}`))
++		);
++	}
++
++	function cleanProfileImages(uid) {
++		// make sure no stale files from earlier runs interfere with the counts
++		listProfileImages(uid).forEach((name) => {
++			fs.unlinkSync(path.join(profileFolder(), name));
++		});
++	}
++
++	before(async () => {
++		adminUid = await User.create({ username: 'imagecleanupadmin', password: '123456' });
++		await Groups.join('administrators', adminUid);
++		meta.config.allowProfileImageUploads = 1;
++		meta.config['profile:keepAllUserImages'] = 0;
++	});
++
++	describe('user cover', () => {
++		let uid;
++		before(async () => {
++			uid = await User.create({ username: 'coverremover' });
++			cleanProfileImages(uid);
++		});
++
++		it('should remove the cover file from disk and clear cover fields', async () => {
++			const result = await socketUser.updateCover({ uid: uid }, { uid: uid, imageData: imageData, position: '50% 50%' });
++			assert(result && result.url);
++			const coverUrl = await db.getObjectField(`user:${uid}`, 'cover:url');
++			const coverPath = urlToLocalPath(coverUrl);
++			assert(fs.existsSync(coverPath), 'cover file should exist after upload');
++			assert.strictEqual(await User.getLocalCoverPath(uid), coverPath);
++
++			await socketUser.removeCover({ uid: uid }, { uid: uid });
++
++			const data = await db.getObjectFields(`user:${uid}`, ['cover:url', 'cover:position']);
++			assert(!data['cover:url']);
++			assert(!data['cover:position']);
++			assert.strictEqual(fs.existsSync(coverPath), false);
++			assert.strictEqual(listProfileImages(uid, 'cover').length, 0);
++		});
++
++		it('should not fail if the cover file is already missing from disk', async () => {
++			await socketUser.updateCover({ uid: uid }, { uid: uid, imageData: imageData });
++			const coverPath = urlToLocalPath(await db.getObjectField(`user:${uid}`, 'cover:url'));
++			fs.unlinkSync(coverPath);
++
++			await socketUser.removeCover({ uid: uid }, { uid: uid });
++
++			const url = await db.getObjectField(`user:${uid}`, 'cover:url');
++			assert(!url);
++			assert.strictEqual(listProfileImages(uid, 'cover').length, 0);
++		});
++
++		it('should reject invalid uid values', async () => {
++			await assert.rejects(async () => {
++				await socketUser.removeCover({ uid: adminUid }, { uid: 0 });
++			});
++			await assert.rejects(async () => {
++				await socketUser.removeCover({ uid: adminUid }, { uid: 'notanumber' });
++			});
++		});
++
++		it('should return false from getLocalCoverPath if cover is not a local upload', async () => {
++			await db.setObjectField(`user:${uid}`, 'cover:url', 'https://example.org/remote-cover.png');
++			assert.strictEqual(await User.getLocalCoverPath(uid), false);
++			await socketUser.removeCover({ uid: uid }, { uid: uid });
++			assert(!await db.getObjectField(`user:${uid}`, 'cover:url'));
++		});
++	});
++
++	describe('user avatar', () => {
++		let uid;
++		before(async () => {
++			uid = await User.create({ username: 'avatarremover' });
++			cleanProfileImages(uid);
++		});
++
++		it('should remove uploaded avatar file from disk via socket method', async () => {
++			const result = await socketUser.uploadCroppedPicture({ uid: uid }, { uid: uid, imageData: imageData });
++			assert(result && result.url);
++			const avatarUrl = await db.getObjectField(`user:${uid}`, 'uploadedpicture');
++			const avatarPath = urlToLocalPath(avatarUrl);
++			assert(fs.existsSync(avatarPath), 'avatar file should exist after upload');
++			assert.strictEqual(await User.getLocalAvatarPath(uid), avatarPath);
++
++			await socketUser.removeUploadedPicture({ uid: uid }, { uid: uid });
++
++			const uploadedpicture = await db.getObjectField(`user:${uid}`, 'uploadedpicture');
++			assert.strictEqual(uploadedpicture, '');
++			assert.strictEqual(fs.existsSync(avatarPath), false);
++			assert.strictEqual(listProfileImages(uid, 'avatar').length, 0);
++		});
++
++		it('should remove uploaded avatar file from disk via User.removeProfileImage', async () => {
++			await socketUser.uploadCroppedPicture({ uid: uid }, { uid: uid, imageData: imageData });
++			const avatarPath = urlToLocalPath(await db.getObjectField(`user:${uid}`, 'uploadedpicture'));
++			assert(fs.existsSync(avatarPath));
++
++			await User.removeProfileImage(uid);
++
++			assert.strictEqual(await db.getObjectField(`user:${uid}`, 'uploadedpicture'), '');
++			assert.strictEqual(fs.existsSync(avatarPath), false);
++			assert.strictEqual(listProfileImages(uid, 'avatar').length, 0);
++		});
++
++		it('should not fail if the avatar file is already missing from disk', async () => {
++			await socketUser.uploadCroppedPicture({ uid: uid }, { uid: uid, imageData: imageData });
++			const avatarPath = urlToLocalPath(await db.getObjectField(`user:${uid}`, 'uploadedpicture'));
++			fs.unlinkSync(avatarPath);
++
++			await User.removeProfileImage(uid);
++
++			assert.strictEqual(await db.getObjectField(`user:${uid}`, 'uploadedpicture'), '');
++			assert.strictEqual(listProfileImages(uid, 'avatar').length, 0);
++		});
++
++		it('should return false from getLocalAvatarPath if avatar is not a local upload', async () => {
++			await db.setObjectField(`user:${uid}`, 'uploadedpicture', 'https://example.org/remote-avatar.png');
++			assert.strictEqual(await User.getLocalAvatarPath(uid), false);
++		});
++	});
++
++	describe('group cover', () => {
++		const groupName = 'imagecleanupgroup';
++
++		function listGroupCoverFiles() {
++			const folder = path.join(nconf.get('upload_path'), 'files');
++			if (!fs.existsSync(folder)) {
++				return [];
++			}
++			return fs.readdirSync(folder).filter((name) => {
++				const lower = name.toLowerCase();
++				return lower.includes(`groupcover-${groupName}`) || lower.includes(`groupcoverthumb-${groupName}`);
++			});
++		}
++
++		before(async () => {
++			await Groups.create({ name: groupName, description: 'cover cleanup' });
++			listGroupCoverFiles().forEach((name) => {
++				fs.unlinkSync(path.join(nconf.get('upload_path'), 'files', name));
++			});
++		});
++
++		it('should remove group cover and thumb files from disk and clear fields', async () => {
++			await socketGroups.cover.update({ uid: adminUid }, { groupName: groupName, imageData: imageData, position: '50% 50%' });
++			const before = await db.getObjectFields(`group:${groupName}`, ['cover:url', 'cover:thumb:url']);
++			const coverPath = urlToLocalPath(before['cover:url']);
++			const thumbPath = urlToLocalPath(before['cover:thumb:url']);
++			assert(fs.existsSync(coverPath), 'group cover should exist after upload');
++			assert(fs.existsSync(thumbPath), 'group cover thumb should exist after upload');
++
++			await socketGroups.cover.remove({ uid: adminUid }, { groupName: groupName });
++
++			const after = await db.getObjectFields(`group:${groupName}`, ['cover:url', 'cover:thumb:url', 'cover:position']);
++			assert(!after['cover:url']);
++			assert(!after['cover:thumb:url']);
++			assert(!after['cover:position']);
++			assert.strictEqual(fs.existsSync(coverPath), false);
++			assert.strictEqual(fs.existsSync(thumbPath), false);
++			assert.strictEqual(listGroupCoverFiles().length, 0);
++		});
++	});
++
++	describe('account deletion', () => {
++		it('should remove all profile cover and avatar files of the deleted user', async () => {
++			const uid = await User.create({ username: 'deleteimagesuser' });
++			cleanProfileImages(uid);
++
++			await socketUser.updateCover({ uid: uid }, { uid: uid, imageData: imageData });
++			await socketUser.uploadCroppedPicture({ uid: uid }, { uid: uid, imageData: imageData });
++			const coverPath = urlToLocalPath(await db.getObjectField(`user:${uid}`, 'cover:url'));
++			const avatarPath = urlToLocalPath(await db.getObjectField(`user:${uid}`, 'uploadedpicture'));
++			assert(fs.existsSync(coverPath));
++			assert(fs.existsSync(avatarPath));
++
++			const folder = profileFolder();
++			fs.mkdirSync(folder, { recursive: true });
++			const legacyFiles = [];
++			extensions.forEach((ext) => {
++				legacyFiles.push(path.join(folder, `${uid}-profilecover.${ext}`));
++				legacyFiles.push(path.join(folder, `${uid}-profileavatar.${ext}`));
++			});
++			legacyFiles.forEach(filePath => fs.writeFileSync(filePath, 'dummy'));
++			assert.strictEqual(listProfileImages(uid).length, 2 + legacyFiles.length);
++
++			await User.delete(adminUid, uid);
++
++			assert.strictEqual(await User.exists(uid), false);
++			assert.strictEqual(fs.existsSync(coverPath), false);
++			assert.strictEqual(fs.existsSync(avatarPath), false);
++			legacyFiles.forEach((filePath) => {
++				assert.strictEqual(fs.existsSync(filePath), false, filePath);
++			});
++			assert.strictEqual(listProfileImages(uid).length, 0);
++		});
++	});
++});

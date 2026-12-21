@@ -1,0 +1,178 @@
+diff --git a/changelogs/fragments/yaml_filters_trust_vault.yml b/changelogs/fragments/yaml_filters_trust_vault.yml
+new file mode 100644
+index 0000000..c647b4c
+--- /dev/null
++++ b/changelogs/fragments/yaml_filters_trust_vault.yml
+@@ -0,0 +1,5 @@
++bugfixes:
++  - from_yaml/from_yaml_all filters - Preserve trust and origin information from the source string on parsed keys and values.
++  - to_yaml/to_nice_yaml filters - Undecryptable vaulted values are dumped as ``!vault`` tagged ciphertext when ``dump_vault_tags`` is enabled,
++    and raise an error mentioning the undecryptable value when it is disabled.
++  - to_yaml/to_nice_yaml filters - Templated containers, tuples and other iterable types are now dumped without error.
+diff --git a/lib/ansible/_internal/_yaml/_dumper.py b/lib/ansible/_internal/_yaml/_dumper.py
+index 9d00fda..a9c533f 100644
+--- a/lib/ansible/_internal/_yaml/_dumper.py
++++ b/lib/ansible/_internal/_yaml/_dumper.py
+@@ -6,8 +6,10 @@ import typing as t
+ 
+ from yaml.representer import SafeRepresenter
+ 
++from ansible.errors import AnsibleTemplateError
+ from ansible.module_utils._internal._datatag import AnsibleTaggedObject, Tripwire, AnsibleTagHelper
+-from ansible.parsing.vault import VaultHelper
++from ansible.parsing.vault import VaultHelper, EncryptedString
++from ansible._internal._templating import _jinja_common
+ from ansible.module_utils.common.yaml import HAS_LIBYAML
+ 
+ if HAS_LIBYAML:
+@@ -44,19 +46,94 @@ class AnsibleDumper(_BaseDumper):
+         cls.add_multi_representer(Tripwire, cls.represent_tripwire)
+         cls.add_multi_representer(c.Mapping, SafeRepresenter.represent_dict)
+         cls.add_multi_representer(c.Sequence, SafeRepresenter.represent_list)
++        cls.add_multi_representer(None, cls.represent_fallback)
++
++    @property
++    def _emit_vault_tags(self) -> bool:
++        """
++        Returns `True` if vaulted values should be represented by their ciphertext using the `!vault` tag.
++        When `dump_vault_tags` is unspecified (`None`), the current implicit behavior of emitting vault tags is preserved.
++        """
++        return self._dump_vault_tags is None or bool(self._dump_vault_tags)
++
++    def _represent_vault_ciphertext(self, data: t.Any) -> t.Any:
++        """Return a `!vault` scalar node for the given value if it is a vaulted value and vault tags are enabled, otherwise `None`."""
++        if not self._emit_vault_tags:
++            return None
++
++        if not (ciphertext := VaultHelper.get_ciphertext(data, with_tags=False)):
++            return None
++
++        # deprecated: description='enable the deprecation warning below' core_version='2.23'
++        # if self._dump_vault_tags is None:
++        #     Display().deprecated(
++        #         msg="Implicit YAML dumping of vaulted value ciphertext is deprecated. Set `dump_vault_tags` to explicitly specify the desired behavior",
++        #         version="2.27",
++        #     )
++
++        return self.represent_scalar('!vault', ciphertext, style='|')
++
++    @staticmethod
++    def _raise_undecryptable(ciphertext: t.Any, cause: BaseException | None) -> t.NoReturn:
++        raise AnsibleTemplateError(
++            "Unable to dump an undecryptable vault value. Enable `dump_vault_tags` to dump the ciphertext instead.",
++            obj=ciphertext,
++        ) from cause
++
++    def represent_vault_exception_marker(self, data: t.Any) -> t.Any:
++        if (node := self._represent_vault_ciphertext(data)) is not None:
++            return node
++
++        self._raise_undecryptable(data._marker_undecryptable_ciphertext, data._as_exception())
++
++    def represent_encrypted_string(self, data: EncryptedString) -> t.Any:
++        if (node := self._represent_vault_ciphertext(data)) is not None:
++            return node
++
++        try:
++            plaintext = data._decrypt()
++        except Exception as ex:
++            self._raise_undecryptable(VaultHelper.get_ciphertext(data, with_tags=True), ex)
++
++        return self.represent_data(AnsibleTagHelper.as_native_type(plaintext))
++
++    def _represent_collection(self, data: t.Any) -> t.Any:
++        """Represent mappings and non-string iterables, returning `None` for anything else."""
++        if isinstance(data, (str, bytes, bytearray)):
++            return None  # str and bytes are never treated as iterables
++
++        if isinstance(data, c.Mapping):
++            return self.represent_dict(data)
++
++        if isinstance(data, (set, frozenset)):
++            return self.represent_set(data)
++
++        if isinstance(data, c.Iterable):
++            return self.represent_list(data)
++
++        return None
+ 
+     def represent_ansible_tagged_object(self, data):
+-        if self._dump_vault_tags is not False and (ciphertext := VaultHelper.get_ciphertext(data, with_tags=False)):
+-            # deprecated: description='enable the deprecation warning below' core_version='2.23'
+-            # if self._dump_vault_tags is None:
+-            #     Display().deprecated(
+-            #         msg="Implicit YAML dumping of vaulted value ciphertext is deprecated. Set `dump_vault_tags` to explicitly specify the desired behavior",
+-            #         version="2.27",
+-            #     )
++        if isinstance(data, EncryptedString):
++            return self.represent_encrypted_string(data)
++
++        if (node := self._represent_vault_ciphertext(data)) is not None:
++            return node
++
++        # Collections are represented directly (instead of via a native copy) so lazy containers render their values during iteration.
++        if (node := self._represent_collection(data)) is not None:
++            return node
+ 
+-            return self.represent_scalar('!vault', ciphertext, style='|')
++        return self.represent_data(AnsibleTagHelper.as_native_type(data))
+ 
+-        return self.represent_data(AnsibleTagHelper.as_native_type(data))  # automatically decrypts encrypted strings
++    def represent_tripwire(self, data: Tripwire) -> t.Any:
++        if isinstance(data, _jinja_common.VaultExceptionMarker):
++            return self.represent_vault_exception_marker(data)
+ 
+-    def represent_tripwire(self, data: Tripwire) -> t.NoReturn:
+         data.trip()
++
++    def represent_fallback(self, data: t.Any) -> t.Any:
++        if (node := self._represent_collection(data)) is not None:
++            return node
++
++        return self.represent_undefined(data)
+diff --git a/lib/ansible/plugins/filter/core.py b/lib/ansible/plugins/filter/core.py
+index c321021..30e950f 100644
+--- a/lib/ansible/plugins/filter/core.py
++++ b/lib/ansible/plugins/filter/core.py
+@@ -47,6 +47,11 @@ display = Display()
+ UUID_NAMESPACE_ANSIBLE = uuid.UUID('361E6D51-FAEC-444A-9079-341386DA8E2E')
+ 
+ 
++from ansible._internal._yaml._loader import AnsibleInstrumentedLoader
++from ansible.template import accept_lazy_markers
++
++
++@accept_lazy_markers
+ def to_yaml(a, *_args, default_flow_style: bool | None = None, dump_vault_tags: bool | None = None, **kwargs) -> str:
+     """Serialize input as terse flow-style YAML."""
+     dumper = partial(AnsibleDumper, dump_vault_tags=dump_vault_tags)
+@@ -54,6 +59,7 @@ def to_yaml(a, *_args, default_flow_style: bool | None = None, dump_vault_tags:
+     return yaml.dump(a, Dumper=dumper, allow_unicode=True, default_flow_style=default_flow_style, **kwargs)
+ 
+ 
++@accept_lazy_markers
+ def to_nice_yaml(a, indent=4, *_args, default_flow_style=False, **kwargs) -> str:
+     """Serialize input as verbose multi-line YAML."""
+     return to_yaml(a, indent=indent, default_flow_style=default_flow_style, **kwargs)
+@@ -251,10 +257,8 @@ def from_yaml(data):
+         return None
+ 
+     if isinstance(data, string_types):
+-        # The ``text_type`` call here strips any custom
+-        # string wrapper class, so that CSafeLoader can
+-        # read the data
+-        return yaml_load(text_type(to_text(data, errors='surrogate_or_strict')))
++        # pass the original (tagged) string to the loader to preserve trust and origin
++        return yaml.load(data, Loader=AnsibleInstrumentedLoader)  # type: ignore[arg-type]
+ 
+     display.deprecated(f"The from_yaml filter ignored non-string input of type {native_type_name(data)!r}.", version='2.23', obj=data)
+     return data
+@@ -268,7 +272,7 @@ def from_yaml_all(data):
+         # The ``text_type`` call here strips any custom
+         # string wrapper class, so that CSafeLoader can
+         # read the data
+-        return yaml_load_all(text_type(to_text(data, errors='surrogate_or_strict')))
++        return yaml.load_all(data, Loader=AnsibleInstrumentedLoader)  # type: ignore[arg-type]
+ 
+     display.deprecated(f"The from_yaml_all filter ignored non-string input of type {native_type_name(data)!r}.", version='2.23', obj=data)
+     return data

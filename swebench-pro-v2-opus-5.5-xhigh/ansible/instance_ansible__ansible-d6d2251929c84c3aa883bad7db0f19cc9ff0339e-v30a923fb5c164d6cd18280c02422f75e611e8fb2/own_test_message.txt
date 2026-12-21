@@ -1,0 +1,4032 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+# Performance degradation from unnecessary implicit meta/noop tasks and incorrect iterator/lockstep behavior
+
+## Summary
+
+In large inventories Ansible performs avoidable work by emitting implicit `meta: flush_handlers` tasks for hosts that have nothing to flush and by keeping idle hosts in lockstep with fabricated `meta: noop` tasks. The PlayIterator should only yield an implicit `meta: flush_handlers` task when a handler is actually pending, and should otherwise maintain a predictable order across phases and nested blocks without inserting spurious implicit meta tasks. The linear strategy should advance only the hosts that have a runnable task and return no work when none exists.
+
+## Issue Type
+
+Bug
+
+## Actual Behavior
+
+The play iterator yields an implicit `meta: flush_handlers` task for every host even when no handler was notified, including between normal tasks and around nested blocks, `always`, and `post` phases. During role execution and deeply nested blocks the iterator can introduce extra implicit meta tasks between phases. The linear strategy keeps all hosts in step by sending `meta: noop` tasks to idle hosts, which adds overhead without benefit, and it returns placeholder entries instead of an empty result when a batch yields no runnable tasks.
+
+## Expected Behavior
+
+Implicit `meta: flush_handlers` must be omitted for hosts without pending handler notifications. The iterator must walk a host through pre-tasks, roles, nested blocks, `always` sections, and post phases yielding only concrete tasks, with at most one implicit meta step used to finalize a role's execution scope and no other implicit meta steps in between. The linear strategy's lockstep selection must include only hosts that have a concrete runnable task, omit idle hosts entirely (no noop placeholders), and return an empty list when no host has anything to run.
+
+## Requirements
+- Skip the implicit `meta: flush_handlers` step for a host when that host has no pending handler notifications and no handler has been notified anywhere; in that case the play iterator must not yield the implicit flush_handlers task.
+
+- The play iterator must not yield an implicit `meta: flush_handlers` task between normal tasks, before or after nested blocks, before or after an `always` section, or before or after `post` tasks, when no handlers are pending. Iterating a host through pre-tasks, roles, nested blocks, `always` sections, and post-tasks with no notified handlers must return only the concrete tasks and then end iteration with no intervening implicit meta step.
+
+- The play iterator must emit at most a single implicit meta step to finalize a role's execution scope, and must not emit any other implicit meta steps between normal tasks or phases.
+
+- The linear strategy's lockstep selection must not insert placeholder `meta: noop` tasks for hosts that have no runnable task in the current step; the returned list of `(host, task)` pairs must contain only the hosts that actually advance, omitting idle hosts entirely.
+
+- The linear strategy's lockstep selection must return an empty list when no host has a runnable task, rather than returning placeholder `(host, None)` entries.
+
+- The linear strategy's run loop must operate only on the concrete `(host, task)` pairs produced by the lockstep selection, without needing to filter out placeholder or noop entries.
+
+- For a play with two hosts where both first run a debug task named `task1` and the second host (`host01`) is then marked failed, successive lockstep selections must yield, in order: a single pair for `host00` with action `debug` and name `task2`; then a single pair for `host01` with action `debug` and name `rescue1`; then a single pair for `host01` with action `debug` and name `rescue2`; and finally an empty list at end of iteration.
+
+- For the 64999-style play, after marking the second host failed the next lockstep selection must yield a single pair for `host01` with action `debug` and name `rescue1`, followed by the shared `after_rescue1` debug task for both hosts, and finally an empty list at end of iteration.
+
+- The lockstep selection must preserve the canonical phase ordering for each host: pre-tasks, then roles and their blocks/`always`, then includes, then normal tasks, then block/rescue/`always`, then post-tasks.
+
+## New Interfaces
+No new interfaces are introduced.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### lib/ansible/plugins/strategy/linear.py — _get_next_task_lockstep (starts at line 48)
+```
+def _get_next_task_lockstep(self, hosts, iterator):
+        '''
+        Returns a list of (host, task) tuples, where the task may
+        be a noop task to keep the iterator in lock step across
+        all hosts.
+        '''
+        noop_task = Task()
+        noop_task.action = 'meta'
+        noop_task.args['_raw_params'] = 'noop'
+        noop_task.implicit = True
+        noop_task.set_loader(iterator._play._loader)
+
+        state_task_per_host = {}
+        for host in hosts:
+            state, task = iterator.get_next_task_for_host(host, peek=True)
+            if task is not None:
+                state_task_per_host[host] = state, task
+
+        if not state_task_per_host:
+            return [(h, None) for h in hosts]
+
+        task_uuids = {t._uuid for s, t in state_task_per_host.values()}
+        _loop_cnt = 0
+        while _loop_cnt <= 1:
+            try:
+                cur_task = iterator.all_tasks[iterator.cur_task]
+            except IndexError:
+                # pick up any tasks left after clear_host_errors
+                iterator.cur_task = 0
+                _loop_cnt += 1
+            else:
+                iterator.cur_task += 1
+                if cur_task._uuid in task_uuids:
+                    break
+        else:
+            # prevent infinite loop
+            raise AnsibleAssertionError(
+                'BUG: There seems to be a mismatch between tasks in PlayIterator and HostStates.'
+            )
+
+        host_tasks = []
+        for host, (state, task) in state_task_per_host.items():
+            if cur_task._uuid == task._uuid:
+                iterator.set_state_for_host(host.name, state)
+                host_tasks.append((host, task))
+            else:
+                host_tasks.append((host, noop_task))
+
+        if cur_task.action in C._ACTION_META and cur_task.args.get('_raw_params') == 'flush_handlers':
+            iterator.all_tasks[iterator.cur_task:iterator.cur_task] = [h for b in iterator._play.handlers for h in b.block]
+
+        return host_tasks
+```
+
+### lib/ansible/plugins/strategy/linear.py — StrategyModule (starts at line 46)
+```
+class StrategyModule(StrategyBase):
+    def _get_next_task_lockstep(self, hosts, iterator):
+        ...
+    def run(self, iterator, play_context):
+        ...
+```
+
+### test/units/plugins/strategy/test_linear.py — test_noop_64999 (starts at line 177)
+```
+def test_noop_64999(self):
+        fake_loader = DictDataLoader({
+            "test_play.yml": """
+            - hosts: all
+              gather_facts: no
+              tasks:
+                - name: block1
+                  block:
+                    - name: block2
+                      block:
+                        - name: block3
+                          block:
+                          - name: task1
+                            debug:
+                            failed_when: inventory_hostname == 'host01'
+                          rescue:
+                            - name: rescue1
+                              debug:
+                                msg: "rescue"
+                        - name: after_rescue1
+                          debug:
+                            msg: "after_rescue1"
+            """,
+        })
+
+        mock_var_manager = MagicMock()
+        mock_var_manager._fact_cache = dict()
+        mock_var_manager.get_vars.return_value = dict()
+
+        p = Playbook.load('test_play.yml', loader=fake_loader, variable_manager=mock_var_manager)
+
+        inventory = MagicMock()
+        inventory.hosts = {}
+        hosts = []
+        for i in range(0, 2):
+            host = MagicMock()
+            host.name = host.get_name.return_value = 'host%02d' % i
+            hosts.append(host)
+            inventory.hosts[host.name] = host
+        inventory.get_hosts.return_value = hosts
+        inventory.filter_hosts.return_value = hosts
+
+        mock_var_manager._fact_cache['host00'] = dict()
+
+        play_context = PlayContext(play=p._entries[0])
+
+        itr = PlayIterator(
+            inventory=inventory,
+            play=p._entries[0],
+            play_context=play_context,
+            variable_manager=mock_var_manager,
+            all_vars=dict(),
+        )
+
+        tqm = TaskQueueManager(
+            inventory=inventory,
+            variable_manager=mock_var_manager,
+            loader=fake_loader,
+            passwords=None,
+            forks=5,
+        )
+        tqm._initialize_processes(3)
+        strategy = StrategyModule(tqm)
+        strategy._hosts_cache = [h.name for h in hosts]
+        strategy._hosts_cache_all = [h.name for h in hosts]
+
+        # implicit meta: flush_handlers
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'meta')
+        self.assertEqual(host2_task.action, 'meta')
+
+        # debug: task1, debug: task1
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'debug')
+        self.assertEqual(host2_task.action, 'debug')
+        self.assertEqual(host1_task.name, 'task1')
+        self.assertEqual(host2_task.name, 'task1')
+
+        # mark the second host failed
+        itr.mark_host_failed(hosts[1])
+
+        # meta: noop, debug: rescue1
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'meta')
+        self.assertEqual(host2_task.action, 'debug')
+        self.assertEqual(host1_task.name, '')
+        self.assertEqual(host2_task.name, 'rescue1')
+
+        # debug: after_rescue1, debug: after_rescue1
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'debug')
+        self.assertEqual(host2_task.action, 'debug')
+        self.assertEqual(host1_task.name, 'after_rescue1')
+        self.assertEqual(host2_task.name, 'after_rescue1')
+
+        # implicit meta: flush_handlers
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'meta')
+        self.assertEqual(host2_task.action, 'meta')
+
+        # implicit meta: flush_handlers
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'meta')
+        self.assertEqual(host2_task.action, 'meta')
+
+        # end of iteration
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNone(host1_task)
+        self.assertIsNone(host2_task)
+```
+
+### test/units/plugins/strategy/test_linear.py — test_noop (starts at line 23)
+```
+def test_noop(self):
+        fake_loader = DictDataLoader({
+            "test_play.yml": """
+            - hosts: all
+              gather_facts: no
+              tasks:
+                - block:
+                   - block:
+                     - name: task1
+                       debug: msg='task1'
+                       failed_when: inventory_hostname == 'host01'
+
+                     - name: task2
+                       debug: msg='task2'
+
+                     rescue:
+                       - name: rescue1
+                         debug: msg='rescue1'
+
+                       - name: rescue2
+                         debug: msg='rescue2'
+            """,
+        })
+
+        mock_var_manager = MagicMock()
+        mock_var_manager._fact_cache = dict()
+        mock_var_manager.get_vars.return_value = dict()
+
+        p = Playbook.load('test_play.yml', loader=fake_loader, variable_manager=mock_var_manager)
+
+        inventory = MagicMock()
+        inventory.hosts = {}
+        hosts = []
+        for i in range(0, 2):
+            host = MagicMock()
+            host.name = host.get_name.return_value = 'host%02d' % i
+            hosts.append(host)
+            inventory.hosts[host.name] = host
+        inventory.get_hosts.return_value = hosts
+        inventory.filter_hosts.return_value = hosts
+
+        mock_var_manager._fact_cache['host00'] = dict()
+
+        play_context = PlayContext(play=p._entries[0])
+
+        itr = PlayIterator(
+            inventory=inventory,
+            play=p._entries[0],
+            play_context=play_context,
+            variable_manager=mock_var_manager,
+            all_vars=dict(),
+        )
+
+        tqm = TaskQueueManager(
+            inventory=inventory,
+            variable_manager=mock_var_manager,
+            loader=fake_loader,
+            passwords=None,
+            forks=5,
+        )
+        tqm._initialize_processes(3)
+        strategy = StrategyModule(tqm)
+        strategy._hosts_cache = [h.name for h in hosts]
+        strategy._hosts_cache_all = [h.name for h in hosts]
+
+        # implicit meta: flush_handlers
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'meta')
+        self.assertEqual(host2_task.action, 'meta')
+
+        # debug: task1, debug: task1
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'debug')
+        self.assertEqual(host2_task.action, 'debug')
+        self.assertEqual(host1_task.name, 'task1')
+        self.assertEqual(host2_task.name, 'task1')
+
+        # mark the second host failed
+        itr.mark_host_failed(hosts[1])
+
+        # debug: task2, meta: noop
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'debug')
+        self.assertEqual(host2_task.action, 'meta')
+        self.assertEqual(host1_task.name, 'task2')
+        self.assertEqual(host2_task.name, '')
+
+        # meta: noop, debug: rescue1
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'meta')
+        self.assertEqual(host2_task.action, 'debug')
+        self.assertEqual(host1_task.name, '')
+        self.assertEqual(host2_task.name, 'rescue1')
+
+        # meta: noop, debug: rescue2
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'meta')
+        self.assertEqual(host2_task.action, 'debug')
+        self.assertEqual(host1_task.name, '')
+        self.assertEqual(host2_task.name, 'rescue2')
+
+        # implicit meta: flush_handlers
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'meta')
+        self.assertEqual(host2_task.action, 'meta')
+
+        # implicit meta: flush_handlers
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNotNone(host1_task)
+        self.assertIsNotNone(host2_task)
+        self.assertEqual(host1_task.action, 'meta')
+        self.assertEqual(host2_task.action, 'meta')
+
+        # end of iteration
+        hosts_left = strategy.get_hosts_left(itr)
+        hosts_tasks = strategy._get_next_task_lockstep(hosts_left, itr)
+        host1_task = hosts_tasks[0][1]
+        host2_task = hosts_tasks[1][1]
+        self.assertIsNone(host1_task)
+        self.assertIsNone(host2_task)
+```
+
+### lib/ansible/plugins/strategy/linear.py — run (starts at line 101)
+```
+def run(self, iterator, play_context):
+        '''
+        The linear strategy is simple - get the next task and queue
+        it for all hosts, then wait for the queue to drain before
+        moving on to the next task
+        '''
+
+        # iterate over each task, while there is one left to run
+        result = self._tqm.RUN_OK
+        work_to_do = True
+
+        self._set_hosts_cache(iterator._play)
+
+        while work_to_do and not self._tqm._terminated:
+
+            try:
+                display.debug("getting the remaining hosts for this loop")
+                hosts_left = self.get_hosts_left(iterator)
+                display.debug("done getting the remaining hosts for this loop")
+
+                # queue up this task for each host in the inventory
+                callback_sent = False
+                work_to_do = False
+
+                host_tasks = self._get_next_task_lockstep(hosts_left, iterator)
+
+                # skip control
+                skip_rest = False
+                choose_step = True
+
+                # flag set if task is set to any_errors_fatal
+                any_errors_fatal = False
+
+                results = []
+                for (host, task) in host_tasks:
+                    if not task:
+                        continue
+
+                    if self._tqm._terminated:
+                        break
+
+                    run_once = False
+                    work_to_do = True
+
+                    # check to see if this task should be skipped, due to it being a member of a
+                    # role which has already run (and whether that role allows duplicate execution)
+                    if not isinstance(task, Handler) and task._role:
+                        role_obj = self._get_cached_role(task, iterator._play)
+                        if role_obj.has_run(host) and task._role._metadata.allow_duplicates is False:
+                            display.debug("'%s' skipped because role has already run" % task)
+                            continue
+
+                    display.debug("getting variables")
+                    task_vars = self._variable_manager.get_vars(play=iterator._play, host=host, task=task,
+                                                                _hosts=self._hosts_cache, _hosts_all=self._hosts_cache_all)
+                    self.add_tqm_variables(task_vars, play=iterator._play)
+                    templar = Templar(loader=self._loader, variables=task_vars)
+                    display.debug("done getting variables")
+
+                    # test to see if the task across all hosts points to an action plugin which
+                    # sets BYPASS_HOST_LOOP to true, or if it has run_once enabled. If so, we
+                    # will only send this task to the first host in the list.
+
+                    task_action = templar.template(task.action)
+
+                    try:
+                        action = action_loader.get(task_action, class_only=True, collection_list=task.collections)
+                    except KeyError:
+                        # we don't care here, because the action may simply not have a
+                        # corresponding action plugin
+                        action = None
+
+                    if task_action in C._ACTION_META:
+                        # for the linear strategy, we run meta tasks just once and for
+                        # all hosts currently being iterated over rather than one host
+                        results.extend(self._execute_meta(task, play_context, iterator, host))
+                        if task.args.get('_raw_params', None) not in ('noop', 'reset_connection', 'end_host', 'role_complete', 'flush_handlers'):
+                            run_once = True
+                        if (task.any_errors_fatal or run_once) and not task.ignore_errors:
+                            any_errors_fatal = True
+                    else:
+                        # handle step if needed, skip meta actions as they are used internally
+                        if self._step and choose_step:
+                            if self._take_step(task):
+                                choose_step = False
+                            else:
+                                skip_rest = True
+                                break
+
+                        run_once = action and getattr(action, 'BYPASS_HOST_LOOP', False) or templar.template(task.run_once)
+                        try:
+                            task.name = to_text(templar.template(task.name, fail_on_undefined=False), nonstring='empty')
+                        except Exception as e:
+                            display.debug(f"Failed to templalte task name ({task.name}), ignoring error and continuing: {e}")
+
+                        if (task.any_errors_fatal or run_once) and not task.ignore_errors:
+                            any_errors_fatal = True
+
+                        if not callback_sent:
+                            if isinstance(task, Handler):
+                                self._tqm.send_callback('v2_playbook_on_handler_task_start', task)
+                            else:
+                                self._tqm.send_callback('v2_playbook_on_task_start', task, is_conditional=False)
+                            callback_sent = True
+
+                        self._blocked_hosts[host.get_name()] = True
+                        self._queue_task(host, task, task_vars, play_context)
+                        del task_vars
+
+                    if isinstance(task, Handler):
+                        if run_once:
+                            task.clear_hosts()
+                        else:
+                            task.remove_host(host)
+
+                    # if we're bypassing the host loop, break out now
+                    if run_once:
+                        break
+
+                    results.extend(self._process_pending_results(iterator, max_passes=max(1, int(len(self._tqm._workers) * 0.1))))
+
+                # go to next host/task group
+                if skip_rest:
+                    continue
+
+                display.debug("done queuing things up, now waiting for results queue to drain")
+                if self._pending_results > 0:
+                    results.extend(self._wait_on_pending_results(iterator))
+
+                self.update_active_connections(results)
+
+                included_files = IncludedFile.process_include_results(
+                    results,
+                    iterator=iterator,
+                    loader=self._loader,
+                    variable_manager=self._variable_manager
+                )
+
+                if len(included_files) > 0:
+                    display.debug("we have included files to process")
+
+                    display.debug("generating all_blocks data")
+                    all_blocks = dict((host, []) for host in hosts_left)
+                    display.debug("done generating all_blocks data")
+                    included_tasks = []
+                    failed_includes_hosts = set()
+                    for included_file in included_files:
+                        display.debug("processing included file: %s" % included_file._filename)
+                        is_handler = False
+                        try:
+                            if included_file._is_role:
+                                new_ir = self._copy_included_file(included_file)
+
+                                new_blocks, handler_blocks = new_ir.get_block_list(
+                                    play=iterator._play,
+                                    variable_manager=self._variable_manager,
+                                    loader=self._loader,
+                                )
+                            else:
+                                is_handler = isinstance(included_file._task, Handler)
+                                new_blocks = self._load_included_file(
+                                    included_file,
+                                    iterator=iterator,
+                                    is_handler=is_handler,
+                                    handle_stats_and_callbacks=False,
+                                )
+
+                            # let PlayIterator know about any new handlers included via include_role or
+                            # import_role within include_role/include_taks
+                            iterator.handlers = [h for b in iterator._play.handlers for h in b.block]
+
+                            display.debug("iterating over new_blocks loaded from include file")
+                            for new_block in new_blocks:
+                                if is_handler:
+                                    for task in new_block.block:
+                                        task.notified_hosts = included_file._hosts[:]
+                                    final_block = new_block
+                                else:
+                                    task_vars = self._variable_manager.get_vars(
+                                        play=iterator._play,
+                                        task=new_block.get_first_parent_include(),
+                                        _hosts=self._hosts_cache,
+                                        _hosts_all=self._hosts_cache_all,
+                                    )
+                                    display.debug("filtering new block on tags")
+                                    final_block = new_block.filter_tagged_tasks(task_vars)
+                                    display.debug("done filtering new block on tags")
+
+                                included_tasks.extend(final_block.get_tasks())
+
+                                for host in hosts_left:
+                                    if host in included_file._hosts:
+                                        all_blocks[host].append(final_block)
+
+                            display.debug("done iterating over new_blocks loaded from include file")
+                        except AnsibleParserError:
+                            raise
+                        except AnsibleError as e:
+                            display.error(to_text(e), wrap_text=False)
+                            for r in included_file._results:
+                                r._result['failed'] = True
+                                r._result['reason'] = str(e)
+                                self._tqm._stats.increment('failures', r._host.name)
+                                self._tqm.send_callback('v2_runner_on_failed', r)
+                                failed_includes_hosts.add(r._host)
+                        else:
+                            # since we skip incrementing the stats when the task result is
+                            # first processed, we do so now for each host in the list
+                            for host in included_file._hosts:
+                                self._tqm._stats.increment('ok', host.name)
+                            self._tqm.send_callback('v2_playbook_on_include', included_file)
+
+                    for host in failed_includes_hosts:
+                        self._tqm._failed_hosts[host.name] = True
+                        iterator.mark_host_failed(host)
+
+                    # finally go through all of the hosts and append the
+                    # accumulated blocks to their list of tasks
+                    display.debug("extending task lists for all hosts with included blocks")
+
+                    for host in hosts_left:
+                        iterator.add_tasks(host, all_blocks[host])
+
+                    iterator.all_tasks[iterator.cur_task:iterator.cur_task] = included_tasks
+
+                    display.debug("done extending task lists")
+                    display.debug("done processing included files")
+
+                display.debug("results queue empty")
+
+                display.debug("checking for any_errors_fatal")
+                failed_hosts = []
+                unreachable_hosts = []
+                for res in results:
+                    if res.is_failed():
+                        failed_hosts.append(res._host.name)
+                    elif res.is_unreachable():
+                        unreachable_hosts.append(res._host.name)
+
+                if any_errors_fatal and (failed_hosts or unreachable_hosts):
+                    for host in hosts_left:
+                        if host.name not in failed_hosts:
+                            self._tqm._failed_hosts[host.name] = True
+                            iterator.mark_host_failed(host)
+                display.debug("done checking for any_errors_fatal")
+
+                display.debug("checking for max_fail_percentage")
+                if iterator._play.max_fail_percentage is not None and len(results) > 0:
+                    percentage = iterator._play.max_fail_percentage / 100.0
+
+                    if (len(self._tqm._failed_hosts) / iterator.batch_size) > percentage:
+                        for host in hosts_left:
+                            # don't double-mark hosts, or the iterator will potentially
+                            # fail them out of the rescue/always states
+                            if host.name not in failed_hosts:
+                                self._tqm._failed_hosts[host.name] = True
+                                iterator.mark_host_failed(host)
+                        self._tqm.send_callback('v2_playbook_on_no_hosts_remaining')
+                        result |= self._tqm.RUN_FAILED_BREAK_PLAY
+                    display.debug('(%s failed / %s total )> %s max fail' % (len(self._tqm._failed_hosts), iterator.batch_size, percentage))
+                display.debug("done checking for max_fail_percentage")
+
+                display.debug("checking to see if all hosts have failed and the running result is not ok")
+                if result != self._tqm.RUN_OK and len(self._tqm._failed_hosts) >= len(hosts_left):
+                    display.debug("^ not ok, so returning result now")
+                    self._tqm.send_callback('v2_playbook_on_no_hosts_remaining')
+                    return result
+                display.debug("done checking to see if all hosts have failed")
+
+            except (IOError, EOFError) as e:
+                display.debug("got IOError/EOFError in task loop: %s" % e)
+                # most likely an abort, return failed
+                return self._tqm.RUN_UNKNOWN_ERROR
+
+        # run the base class run() method, which executes the cleanup function
+        # and runs any outstanding handlers which have been triggered
+
+        return super(StrategyModule, self).run(iterator, play_context, result)
+```
+
+### lib/ansible/playbook/play.py — compile (starts at line 279)
+```
+def compile(self):
+        '''
+        Compiles and returns the task list for this play, compiled from the
+        roles (which are themselves compiled recursively) and/or the list of
+        tasks specified in the play.
+        '''
+
+        # create a block containing a single flush handlers meta
+        # task, so we can be sure to run handlers at certain points
+        # of the playbook execution
+        flush_block = Block.load(
+            data={'meta': 'flush_handlers'},
+            play=self,
+            variable_manager=self._variable_manager,
+            loader=self._loader
+        )
+
+        for task in flush_block.block:
+            task.implicit = True
+
+        block_list = []
+        if self.force_handlers:
+            noop_task = Task()
+            noop_task.action = 'meta'
+            noop_task.args['_raw_params'] = 'noop'
+            noop_task.implicit = True
+            noop_task.set_loader(self._loader)
+
+            b = Block(play=self)
+            b.block = self.pre_tasks or [noop_task]
+            b.always = [flush_block]
+            block_list.append(b)
+
+            tasks = self._compile_roles() + self.tasks
+            b = Block(play=self)
+            b.block = tasks or [noop_task]
+            b.always = [flush_block]
+            block_list.append(b)
+
+            b = Block(play=self)
+            b.block = self.post_tasks or [noop_task]
+            b.always = [flush_block]
+            block_list.append(b)
+
+            return block_list
+
+        block_list.extend(self.pre_tasks)
+        block_list.append(flush_block)
+        block_list.extend(self._compile_roles())
+        block_list.extend(self.tasks)
+        block_list.append(flush_block)
+        block_list.extend(self.post_tasks)
+        block_list.append(flush_block)
+
+        return block_list
+```
+
+### test/units/executor/test_play_iterator.py — test_play_iterator_nested_blocks (starts at line 288)
+```
+def test_play_iterator_nested_blocks(self):
+        init_plugin_loader()
+        fake_loader = DictDataLoader({
+            "test_play.yml": """
+            - hosts: all
+              gather_facts: false
+              tasks:
+              - block:
+                - block:
+                  - block:
+                    - block:
+                      - block:
+                        - debug: msg="this is the first task"
+                        - ping:
+                      rescue:
+                      - block:
+                        - block:
+                          - block:
+                            - block:
+                              - debug: msg="this is the rescue task"
+                  always:
+                  - block:
+                    - block:
+                      - block:
+                        - block:
+                          - debug: msg="this is the always task"
+            """,
+        })
+
+        mock_var_manager = MagicMock()
+        mock_var_manager._fact_cache = dict()
+        mock_var_manager.get_vars.return_value = dict()
+
+        p = Playbook.load('test_play.yml', loader=fake_loader, variable_manager=mock_var_manager)
+
+        hosts = []
+        for i in range(0, 10):
+            host = MagicMock()
+            host.name = host.get_name.return_value = 'host%02d' % i
+            hosts.append(host)
+
+        inventory = MagicMock()
+        inventory.get_hosts.return_value = hosts
+        inventory.filter_hosts.return_value = hosts
+
+        play_context = PlayContext(play=p._entries[0])
+
+        itr = PlayIterator(
+            inventory=inventory,
+            play=p._entries[0],
+            play_context=play_context,
+            variable_manager=mock_var_manager,
+            all_vars=dict(),
+        )
+
+        # implicit meta: flush_handlers
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'meta')
+        self.assertEqual(task.args, dict(_raw_params='flush_handlers'))
+        # get the first task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg='this is the first task'))
+        # fail the host
+        itr.mark_host_failed(hosts[0])
+        # get the rescue task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg='this is the rescue task'))
+        # get the always task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg='this is the always task'))
+        # implicit meta: flush_handlers
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'meta')
+        self.assertEqual(task.args, dict(_raw_params='flush_handlers'))
+        # implicit meta: flush_handlers
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'meta')
+        self.assertEqual(task.args, dict(_raw_params='flush_handlers'))
+        # end of iteration
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNone(task)
+```
+
+### test/integration/targets/handlers/test_flush_in_rescue_always.yml — <module> (starts at line 1)
+```
+- hosts: A,B
+  gather_facts: false
+  tasks:
+    - block:
+        - name: EXPECTED_FAILURE
+          fail:
+          when: inventory_hostname == 'A'
+      rescue:
+        - command: echo
+          notify: handler_rescue
+
+        - meta: flush_handlers
+
+        - set_fact:
+            was_in_rescue: true
+
+        - name: EXPECTED_FAILURE
+          fail:
+      always:
+        - assert:
+            that:
+              - hostvars['A']['was_in_rescue']|default(false)
+            success_msg: lockstep works
+
+        - command: echo
+          notify: handler_always
+
+        - meta: flush_handlers
+  handlers:
+    - name: handler_rescue
+      debug:
+        msg: handler ran in rescue
+    - name: handler_always
+      debug:
+        msg: handler ran in always
+```
+
+### test/units/executor/test_play_iterator.py — test_play_iterator (starts at line 52)
+```
+def test_play_iterator(self):
+        fake_loader = DictDataLoader({
+            "test_play.yml": """
+            - hosts: all
+              gather_facts: false
+              roles:
+              - test_role
+              pre_tasks:
+              - debug: msg="this is a pre_task"
+              tasks:
+              - debug: msg="this is a regular task"
+              - block:
+                - debug: msg="this is a block task"
+                - block:
+                  - debug: msg="this is a sub-block in a block"
+                rescue:
+                - debug: msg="this is a rescue task"
+                - block:
+                  - debug: msg="this is a sub-block in a rescue"
+                always:
+                - debug: msg="this is an always task"
+                - block:
+                  - debug: msg="this is a sub-block in an always"
+              post_tasks:
+              - debug: msg="this is a post_task"
+            """,
+            '/etc/ansible/roles/test_role/tasks/main.yml': """
+            - name: role task
+              debug: msg="this is a role task"
+            - block:
+              - name: role block task
+                debug: msg="inside block in role"
+              always:
+              - name: role always task
+                debug: msg="always task in block in role"
+            - name: role include_tasks
+              include_tasks: foo.yml
+            - name: role task after include
+              debug: msg="after include in role"
+            - block:
+              - name: starting role nested block 1
+                debug:
+              - block:
+                - name: role nested block 1 task 1
+                  debug:
+                - name: role nested block 1 task 2
+                  debug:
+                - name: role nested block 1 task 3
+                  debug:
+              - name: end of role nested block 1
+                debug:
+              - name: starting role nested block 2
+                debug:
+              - block:
+                - name: role nested block 2 task 1
+                  debug:
+                - name: role nested block 2 task 2
+                  debug:
+                - name: role nested block 2 task 3
+                  debug:
+              - name: end of role nested block 2
+                debug:
+            """,
+            '/etc/ansible/roles/test_role/tasks/foo.yml': """
+            - name: role included task
+              debug: msg="this is task in an include from a role"
+            """
+        })
+
+        mock_var_manager = MagicMock()
+        mock_var_manager._fact_cache = dict()
+        mock_var_manager.get_vars.return_value = dict()
+
+        p = Playbook.load('test_play.yml', loader=fake_loader, variable_manager=mock_var_manager)
+
+        hosts = []
+        for i in range(0, 10):
+            host = MagicMock()
+            host.name = host.get_name.return_value = 'host%02d' % i
+            hosts.append(host)
+
+        mock_var_manager._fact_cache['host00'] = dict()
+
+        inventory = MagicMock()
+        inventory.get_hosts.return_value = hosts
+        inventory.filter_hosts.return_value = hosts
+
+        play_context = PlayContext(play=p._entries[0])
+
+        itr = PlayIterator(
+            inventory=inventory,
+            play=p._entries[0],
+            play_context=play_context,
+            variable_manager=mock_var_manager,
+            all_vars=dict(),
+        )
+
+        # pre task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        # implicit meta: flush_handlers
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'meta')
+        # role task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.name, "role task")
+        self.assertIsNotNone(task._role)
+        # role block task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "role block task")
+        self.assertIsNotNone(task._role)
+        # role block always task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "role always task")
+        self.assertIsNotNone(task._role)
+        # role include_tasks
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'include_tasks')
+        self.assertEqual(task.name, "role include_tasks")
+        self.assertIsNotNone(task._role)
+        # role task after include
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "role task after include")
+        self.assertIsNotNone(task._role)
+        # role nested block tasks
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "starting role nested block 1")
+        self.assertIsNotNone(task._role)
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "role nested block 1 task 1")
+        self.assertIsNotNone(task._role)
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "role nested block 1 task 2")
+        self.assertIsNotNone(task._role)
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "role nested block 1 task 3")
+        self.assertIsNotNone(task._role)
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "end of role nested block 1")
+        self.assertIsNotNone(task._role)
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "starting role nested block 2")
+        self.assertIsNotNone(task._role)
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "role nested block 2 task 1")
+        self.assertIsNotNone(task._role)
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "role nested block 2 task 2")
+        self.assertIsNotNone(task._role)
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "role nested block 2 task 3")
+        self.assertIsNotNone(task._role)
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.name, "end of role nested block 2")
+        self.assertIsNotNone(task._role)
+        # implicit meta: role_complete
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'meta')
+        self.assertIsNotNone(task._role)
+        # regular play task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertIsNone(task._role)
+        # block task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg="this is a block task"))
+        # sub-block task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg="this is a sub-block in a block"))
+        # mark the host failed
+        itr.mark_host_failed(hosts[0])
+        # block rescue task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg="this is a rescue task"))
+        # sub-block rescue task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg="this is a sub-block in a rescue"))
+        # block always task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg="this is an always task"))
+        # sub-block always task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        self.assertEqual(task.args, dict(msg="this is a sub-block in an always"))
+        # implicit meta: flush_handlers
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'meta')
+        # post task
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'debug')
+        # implicit meta: flush_handlers
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNotNone(task)
+        self.assertEqual(task.action, 'meta')
+        # end of iteration
+        (host_state, task) = itr.get_next_task_for_host(hosts[0])
+        self.assertIsNone(task)
+
+        # host 0 shouldn't be in the failed hosts, as the error
+        # was handled by a rescue block
+        failed_hosts = itr.get_failed_hosts()
+        self.assertNotIn(hosts[0], failed_hosts)
+```
+
+### test/integration/targets/strategy_host_pinned/playbook.yml — <module> (starts at line 1)
+```
+# README - even the name of the tasks matter in this test, see callback_plugins/callback_host_count.py
+- hosts: all
+  gather_facts: false
+  strategy: host_pinned
+  pre_tasks:
+    # by executing in pre_tasks we ensure that "start" is the first task in the play,
+    # not an implicit "meta: flush_handlers" after pre_tasks
+    - name: start
+      debug:
+        msg: start
+
+    - ping:
+
+    - meta: noop
+  post_tasks:
+    # notifying a handler in post_tasks ensures the handler is the last task in the play,
+    # not an implicit "meta: flush_handlers" after post_tasks
+    - debug:
+      changed_when: true
+      notify: end
+  handlers:
+    - name: end
+      debug:
+        msg: end
+
+- hosts: localhost0,localhost1,localhost2
+  gather_facts: false
+  strategy: host_pinned
+  pre_tasks:
+    - name: start
+      debug:
+        msg: start
+
+    - command: sleep 3
+      when: inventory_hostname == "localhost0"
+
+    - meta: noop
+    - meta: noop
+  post_tasks:
+    - debug:
+      changed_when: true
+      notify: end
+  handlers:
+    - name: end
+      debug:
+        msg: end
+```
+
+### lib/ansible/executor/play_iterator.py — PlayIterator (starts at line 145)
+```
+class PlayIterator:
+    def __init__(self, inventory, play, play_context, variable_manager, all_vars, start_at_done=False):
+        self._play = play
+        self._blocks = []
+        self._variable_manager = variable_manager
+
+        setup_block = Block(play=self._play)
+        # Gathering facts with run_once would copy the facts from one host to
+        # the others.
+        setup_block.run_once = False
+        setup_task = Task(block=setup_block)
+        setup_task.action = 'gather_facts'
+        # TODO: hardcoded resolution here, but should use actual resolution code in the end,
+        #       in case of 'legacy' mismatch
+        setup_task.resolved_action = 'ansible.builtin.gather_facts'
+        setup_task.name = 'Gathering Facts'
+        setup_task.args = {}
+
+        # Unless play is specifically tagged, gathering should 'always' run
+        if not self._play.tags:
+            setup_task.tags = ['always']
+
+        # Default options to gather
+        for option in ('gather_subset', 'gather_timeout', 'fact_path'):
+            value = getattr(self._play, option, None)
+            if value is not None:
+                setup_task.args[option] = value
+
+        setup_task.set_loader(self._play._loader)
+        # short circuit fact gathering if the entire playbook is conditional
+        if self._play._included_conditional is not None:
+            setup_task.when = self._play._included_conditional[:]
+        setup_block.block = [setup_task]
+
+        setup_block = setup_block.filter_tagged_tasks(all_vars)
+        self._blocks.append(setup_block)
+
+        # keep flatten (no blocks) list of all tasks from the play
+        # used for the lockstep mechanism in the linear strategy
+        self.all_tasks = setup_block.get_tasks()
+
+        for block in self._play.compile():
+            new_block = block.filter_tagged_tasks(all_vars)
+            if new_block.has_tasks():
+                self._blocks.append(new_block)
+                self.all_tasks.extend(new_block.get_tasks())
+
+        # keep list of all handlers, it is copied into each HostState
+        # at the beginning of IteratingStates.HANDLERS
+        # the copy happens at each flush in order to restore the original
+        # list and remove any included handlers that might not be notified
+        # at the particular flush
+        self.handlers = [h for b in self._play.handlers for h in b.block]
+
+        self._host_states = {}
+        start_at_matched = False
+        batch = inventory.get_hosts(self._play.hosts, order=self._play.order)
+        self.batch_size = len(batch)
+        for host in batch:
+            self.set_state_for_host(host.name, HostState(blocks=self._blocks))
+            # if we're looking to start at a specific task, iterate through
+            # the tasks for this host until we find the specified task
+            if play_context.start_at_task is not None and not start_at_done:
+                while True:
+                    (s, task) = self.get_next_task_for_host(host, peek=True)
+                    if s.run_state == IteratingStates.COMPLETE:
+                        break
+                    if task.name == play_context.start_at_task or (task.name and fnmatch.fnmatch(task.name, play_context.start_at_task)) or \
+                       task.get_name() == play_context.start_at_task or fnmatch.fnmatch(task.get_name(), play_context.start_at_task):
+                        start_at_matched = True
+                        break
+                    self.set_state_for_host(host.name, s)
+
+                # finally, reset the host's state to IteratingStates.SETUP
+                if start_at_matched:
+                    self._host_states[host.name].did_start_at_task = True
+                    self._host_states[host.name].run_state = IteratingStates.SETUP
+
+        if start_at_matched:
+            # we have our match, so clear the start_at_task field on the
+            # play context to flag that we've started at a task (and future
+            # plays won't try to advance)
+            play_context.start_at_task = None
+
+        self.end_play = False
+        self.cur_task = 0
+    def get_host_state(self, host):
+        ...
+    def get_next_task_for_host(self, host, peek=False):
+        ...
+    def _get_next_task_from_state(self, state, host):
+        ...
+    def _set_failed_state(self, state):
+        ...
+    def mark_host_failed(self, host):
+        ...
+    def get_failed_hosts(self):
+        ...
+    def _check_failed_state(self, state):
+        ...
+    def is_failed(self, host):
+        ...
+    def clear_host_errors(self, host):
+        ...
+    def _clear_state_errors(self, state: HostState) -> None:
+        ...
+    def get_active_state(self, state):
+        ...
+    def is_any_block_rescuing(self, state):
+        ...
+    def _insert_tasks_into_state(self, state, task_list):
+        ...
+    def add_tasks(self, host, task_list):
+        ...
+    @property
+    def host_states(self):
+        ...
+    def get_state_for_host(self, hostname: str) -> HostState:
+        ...
+    def set_state_for_host(self, hostname: str, state: HostState) -> None:
+        ...
+    def set_run_state_for_host(self, hostname: str, run_state: IteratingStates) -> None:
+        ...
+    def set_fail_state_for_host(self, hostname: str, fail_state: FailedStates) -> None:
+        ...
+    def add_notification(self, hostname: str, notification: str) -> None:
+        ...
+    def clear_notification(self, hostname: str, notification: str) -> None:
+        ...
+    def end_host(self, hostname: str) -> None:
+        ...
+```
+
+### lib/ansible/playbook/play.py — Play
+```
+class Play(Base, Taggable, CollectionSearch):
+    """
+    A play is a language feature that represents a list of roles and/or
+    task/handler blocks to execute on a given set of hosts.
+
+    Usage:
+
+       Play.load(datastructure) -> Play
+       Play.something(...)
+    """
+    hosts = NonInheritableFieldAttribute(isa='list', required=True, listof=string_types, always_post_validate=True, priority=-2)
+    gather_facts = NonInheritableFieldAttribute(isa='bool', default=None, always_post_validate=True)
+    gather_subset = NonInheritableFieldAttribute(isa='list', default=None, listof=string_types, always_post_validate=True)
+    gather_timeout = NonInheritableFieldAttribute(isa='int', default=None, always_post_validate=True)
+    fact_path = NonInheritableFieldAttribute(isa='string', default=None)
+    vars_files = NonInheritableFieldAttribute(isa='list', default=list, priority=99)
+    vars_prompt = NonInheritableFieldAttribute(isa='list', default=list, always_post_validate=False)
+    roles = NonInheritableFieldAttribute(isa='list', default=list, priority=90)
+    handlers = NonInheritableFieldAttribute(isa='list', default=list, priority=-1)
+    pre_tasks = NonInheritableFieldAttribute(isa='list', default=list, priority=-1)
+    post_tasks = NonInheritableFieldAttribute(isa='list', default=list, priority=-1)
+    tasks = NonInheritableFieldAttribute(isa='list', default=list, priority=-1)
+    force_handlers = NonInheritableFieldAttribute(isa='bool', default=context.cliargs_deferred_get('force_handlers'), always_post_validate=True)
+    max_fail_percentage = NonInheritableFieldAttribute(isa='percent', always_post_validate=True)
+    serial = NonInheritableFieldAttribute(isa='list', default=list, always_post_validate=True)
+    strategy = NonInheritableFieldAttribute(isa='string', default=C.DEFAULT_STRATEGY, always_post_validate=True)
+    order = NonInheritableFieldAttribute(isa='string', always_post_validate=True)
+    def __init__(self):
+        super(Play, self).__init__()
+
+        self._included_conditional = None
+        self._included_path = None
+        self._removed_hosts = []
+        self.role_cache = {}
+
+        self.only_tags = set(context.CLIARGS.get('tags', [])) or frozenset(('all',))
+        self.skip_tags = set(context.CLIARGS.get('skip_tags', []))
+
+        self._action_groups = {}
+        self._group_actions = {}
+    def __repr__(self):
+        ...
+    def _validate_hosts(self, attribute, name, value):
+        ...
+    def get_name(self):
+        ...
+    @staticmethod
+    def load(data, variable_manager=None, loader=None, vars=None):
+        ...
+    def preprocess_data(self, ds):
+        ...
+    def _load_tasks(self, attr, ds):
+        ...
+    def _load_pre_tasks(self, attr, ds):
+        ...
+    def _load_post_tasks(self, attr, ds):
+        ...
+    def _load_handlers(self, attr, ds):
+        ...
+    def _load_roles(self, attr, ds):
+        ...
+    def _load_vars_prompt(self, attr, ds):
+        ...
+    def _compile_roles(self):
+        ...
+    def compile_roles_handlers(self):
+        ...
+    def compile(self):
+        ...
+    def get_vars(self):
+        ...
+    def get_vars_files(self):
+        ...
+    def get_handlers(self):
+        ...
+    def get_roles(self):
+        ...
+    def get_tasks(self):
+        ...
+    def serialize(self):
+        ...
+    def deserialize(self, data):
+        ...
+    def copy(self):
+        ...
+```
+
+### lib/ansible/executor/play_iterator.py — _get_next_task_from_state
+```
+def _get_next_task_from_state(self, state, host):
+
+        task = None
+
+        # try and find the next task, given the current state.
+        while True:
+            # try to get the current block from the list of blocks, and
+            # if we run past the end of the list we know we're done with
+            # this block
+            try:
+                block = state._blocks[state.cur_block]
+            except IndexError:
+                state.run_state = IteratingStates.COMPLETE
+                return (state, None)
+
+            if state.run_state == IteratingStates.SETUP:
+                # First, we check to see if we were pending setup. If not, this is
+                # the first trip through IteratingStates.SETUP, so we set the pending_setup
+                # flag and try to determine if we do in fact want to gather facts for
+                # the specified host.
+                if not state.pending_setup:
+                    state.pending_setup = True
+
+                    # Gather facts if the default is 'smart' and we have not yet
+                    # done it for this host; or if 'explicit' and the play sets
+                    # gather_facts to True; or if 'implicit' and the play does
+                    # NOT explicitly set gather_facts to False.
+
+                    gathering = C.DEFAULT_GATHERING
+                    implied = self._play.gather_facts is None or boolean(self._play.gather_facts, strict=False)
+
+                    if (gathering == 'implicit' and implied) or \
+                       (gathering == 'explicit' and boolean(self._play.gather_facts, strict=False)) or \
+                       (gathering == 'smart' and implied and not (self._variable_manager._fact_cache.get(host.name, {}).get('_ansible_facts_gathered', False))):
+                        # The setup block is always self._blocks[0], as we inject it
+                        # during the play compilation in __init__ above.
+                        setup_block = self._blocks[0]
+                        if setup_block.has_tasks() and len(setup_block.block) > 0:
+                            task = setup_block.block[0]
+                else:
+                    # This is the second trip through IteratingStates.SETUP, so we clear
+                    # the flag and move onto the next block in the list while setting
+                    # the run state to IteratingStates.TASKS
+                    state.pending_setup = False
+
+                    state.run_state = IteratingStates.TASKS
+                    if not state.did_start_at_task:
+                        state.cur_block += 1
+                        state.cur_regular_task = 0
+                        state.cur_rescue_task = 0
+                        state.cur_always_task = 0
+                        state.tasks_child_state = None
+                        state.rescue_child_state = None
+                        state.always_child_state = None
+
+            elif state.run_state == IteratingStates.TASKS:
+                # clear the pending setup flag, since we're past that and it didn't fail
+                if state.pending_setup:
+                    state.pending_setup = False
+
+                # First, we check for a child task state that is not failed, and if we
+                # have one recurse into it for the next task. If we're done with the child
+                # state, we clear it and drop back to getting the next task from the list.
+                if state.tasks_child_state:
+                    (state.tasks_child_state, task) = self._get_next_task_from_state(state.tasks_child_state, host=host)
+                    if self._check_failed_state(state.tasks_child_state):
+                        # failed child state, so clear it and move into the rescue portion
+                        state.tasks_child_state = None
+                        self._set_failed_state(state)
+                    else:
+                        # get the next task recursively
+                        if task is None or state.tasks_child_state.run_state == IteratingStates.COMPLETE:
+                            # we're done with the child state, so clear it and continue
+                            # back to the top of the loop to get the next task
+                            state.tasks_child_state = None
+                            continue
+                else:
+                    # First here, we check to see if we've failed anywhere down the chain
+                    # of states we have, and if so we move onto the rescue portion. Otherwise,
+                    # we check to see if we've moved past the end of the list of tasks. If so,
+                    # we move into the always portion of the block, otherwise we get the next
+                    # task from the list.
+                    if self._check_failed_state(state):
+                        state.run_state = IteratingStates.RESCUE
+                    elif state.cur_regular_task >= len(block.block):
+                        state.run_state = IteratingStates.ALWAYS
+                    else:
+                        task = block.block[state.cur_regular_task]
+                        # if the current task is actually a child block, create a child
+                        # state for us to recurse into on the next pass
+                        if isinstance(task, Block):
+                            state.tasks_child_state = HostState(blocks=[task])
+                            state.tasks_child_state.run_state = IteratingStates.TASKS
+                            # since we've created the child state, clear the task
+                            # so we can pick up the child state on the next pass
+                            task = None
+                        state.cur_regular_task += 1
+
+            elif state.run_state == IteratingStates.RESCUE:
+                # The process here is identical to IteratingStates.TASKS, except instead
+                # we move into the always portion of the block.
+                if state.rescue_child_state:
+                    (state.rescue_child_state, task) = self._get_next_task_from_state(state.rescue_child_state, host=host)
+                    if self._check_failed_state(state.rescue_child_state):
+                        state.rescue_child_state = None
+                        self._set_failed_state(state)
+                    else:
+                        if task is None or state.rescue_child_state.run_state == IteratingStates.COMPLETE:
+                            state.rescue_child_state = None
+                            continue
+                else:
+                    if state.fail_state & FailedStates.RESCUE == FailedStates.RESCUE:
+                        state.run_state = IteratingStates.ALWAYS
+                    elif state.cur_rescue_task >= len(block.rescue):
+                        if len(block.rescue) > 0:
+                            state.fail_state = FailedStates.NONE
+                        state.run_state = IteratingStates.ALWAYS
+                        state.did_rescue = True
+                    else:
+                        task = block.rescue[state.cur_rescue_task]
+                        if isinstance(task, Block):
+                            state.rescue_child_state = HostState(blocks=[task])
+                            state.rescue_child_state.run_state = IteratingStates.TASKS
+                            task = None
+                        state.cur_rescue_task += 1
+
+            elif state.run_state == IteratingStates.ALWAYS:
+                # And again, the process here is identical to IteratingStates.TASKS, except
+                # instead we either move onto the next block in the list, or we set the
+                # run state to IteratingStates.COMPLETE in the event of any errors, or when we
+                # have hit the end of the list of blocks.
+                if state.always_child_state:
+                    (state.always_child_state, task) = self._get_next_task_from_state(state.always_child_state, host=host)
+                    if self._check_failed_state(state.always_child_state):
+                        state.always_child_state = None
+                        self._set_failed_state(state)
+                    else:
+                        if task is None or state.always_child_state.run_state == IteratingStates.COMPLETE:
+                            state.always_child_state = None
+                            continue
+                else:
+                    if state.cur_always_task >= len(block.always):
+                        if state.fail_state != FailedStates.NONE:
+                            state.run_state = IteratingStates.COMPLETE
+                        else:
+                            state.cur_block += 1
+                            state.cur_regular_task = 0
+                            state.cur_rescue_task = 0
+                            state.cur_always_task = 0
+                            state.run_state = IteratingStates.TASKS
+                            state.tasks_child_state = None
+                            state.rescue_child_state = None
+                            state.always_child_state = None
+                            state.did_rescue = False
+                    else:
+                        task = block.always[state.cur_always_task]
+                        if isinstance(task, Block):
+                            state.always_child_state = HostState(blocks=[task])
+                            state.always_child_state.run_state = IteratingStates.TASKS
+                            task = None
+                        state.cur_always_task += 1
+
+            elif state.run_state == IteratingStates.HANDLERS:
+                if state.update_handlers:
+                    # reset handlers for HostState since handlers from include_tasks
+                    # might be there from previous flush
+                    state.handlers = self.handlers[:]
+                    state.update_handlers = False
+
+                while True:
+                    try:
+                        task = state.handlers[state.cur_handlers_task]
+                    except IndexError:
+                        task = None
+                        state.cur_handlers_task = 0
+                        state.run_state = state.pre_flushing_run_state
+                        state.update_handlers = True
+                        break
+                    else:
+                        state.cur_handlers_task += 1
+                        if task.is_host_notified(host):
+                            break
+
+            elif state.run_state == IteratingStates.COMPLETE:
+                return (state, None)
+
+            # if something above set the task, break out of the loop now
+            if task:
+                break
+
+        return (state, task)
+```
+
+### lib/ansible/executor/play_iterator.py — get_next_task_for_host
+```
+def get_next_task_for_host(self, host, peek=False):
+
+        display.debug("getting the next task for host %s" % host.name)
+        s = self.get_host_state(host)
+
+        task = None
+        if s.run_state == IteratingStates.COMPLETE:
+            display.debug("host %s is done iterating, returning" % host.name)
+            return (s, None)
+
+        (s, task) = self._get_next_task_from_state(s, host=host)
+
+        if not peek:
+            self.set_state_for_host(host.name, s)
+
+        display.debug("done getting next task for host %s" % host.name)
+        display.debug(" ^ task is: %s" % task)
+        display.debug(" ^ state is: %s" % s)
+        return (s, task)
+```
+
+### lib/ansible/executor/play_iterator.py — HostState
+```
+class HostState:
+    def __init__(self, blocks):
+        self._blocks = blocks[:]
+        self.handlers = []
+
+        self.handler_notifications = []
+
+        self.cur_block = 0
+        self.cur_regular_task = 0
+        self.cur_rescue_task = 0
+        self.cur_always_task = 0
+        self.cur_handlers_task = 0
+        self.run_state = IteratingStates.SETUP
+        self.fail_state = FailedStates.NONE
+        self.pre_flushing_run_state = None
+        self.update_handlers = True
+        self.pending_setup = False
+        self.tasks_child_state = None
+        self.rescue_child_state = None
+        self.always_child_state = None
+        self.did_rescue = False
+        self.did_start_at_task = False
+
+    def __repr__(self):
+        return "HostState(%r)" % self._blocks
+
+    def __str__(self):
+        return ("HOST STATE: block=%d, task=%d, rescue=%d, always=%d, handlers=%d, run_state=%s, fail_state=%s, "
+                "pre_flushing_run_state=%s, update_handlers=%s, pending_setup=%s, "
+                "tasks child state? (%s), rescue child state? (%s), always child state? (%s), "
+                "did rescue? %s, did start at task? %s" % (
+                    self.cur_block,
+                    self.cur_regular_task,
+                    self.cur_rescue_task,
+                    self.cur_always_task,
+                    self.cur_handlers_task,
+                    self.run_state,
+                    self.fail_state,
+                    self.pre_flushing_run_state,
+                    self.update_handlers,
+                    self.pending_setup,
+                    self.tasks_child_state,
+                    self.rescue_child_state,
+                    self.always_child_state,
+                    self.did_rescue,
+                    self.did_start_at_task,
+                ))
+
+    def __eq__(self, other):
+        if not isinstance(other, HostState):
+            return False
+
+        for attr in ('_blocks',
+                     'cur_block', 'cur_regular_task', 'cur_rescue_task', 'cur_always_task', 'cur_handlers_task',
+                     'run_state', 'fail_state', 'pre_flushing_run_state', 'update_handlers', 'pending_setup',
+                     'tasks_child_state', 'rescue_child_state', 'always_child_state'):
+            if getattr(self, attr) != getattr(other, attr):
+                return False
+
+        return True
+
+    def get_current_block(self):
+        return self._blocks[self.cur_block]
+
+    def copy(self):
+        new_state = HostState(self._blocks)
+        new_state.handlers = self.handlers[:]
+        new_state.handler_notifications = self.handler_notifications[:]
+        new_state.cur_block = self.cur_block
+        new_state.cur_regular_task = self.cur_regular_task
+        new_state.cur_rescue_task = self.cur_rescue_task
+        new_state.cur_always_task = self.cur_always_task
+        new_state.cur_handlers_task = self.cur_handlers_task
+        new_state.run_state = self.run_state
+        new_state.fail_state = self.fail_state
+        new_state.pre_flushing_run_state = self.pre_flushing_run_state
+        new_state.update_handlers = self.update_handlers
+        new_state.pending_setup = self.pending_setup
+        new_state.did_rescue = self.did_rescue
+        new_state.did_start_at_task = self.did_start_at_task
+        if self.tasks_child_state is not None:
+            new_state.tasks_child_state = self.tasks_child_state.copy()
+        if self.rescue_child_state is not None:
+            new_state.rescue_child_state = self.rescue_child_state.copy()
+        if self.always_child_state is not None:
+            new_state.always_child_state = self.always_child_state.copy()
+        return new_state
+```
+
+### lib/ansible/plugins/strategy/__init__.py — _execute_meta
+```
+def _execute_meta(self, task, play_context, iterator, target_host):
+
+        # meta tasks store their args in the _raw_params field of args,
+        # since they do not use k=v pairs, so get that
+        meta_action = task.args.get('_raw_params')
+
+        def _evaluate_conditional(h):
+            all_vars = self._variable_manager.get_vars(play=iterator._play, host=h, task=task,
+                                                       _hosts=self._hosts_cache, _hosts_all=self._hosts_cache_all)
+            templar = Templar(loader=self._loader, variables=all_vars)
+            return task.evaluate_conditional(templar, all_vars)
+
+        skipped = False
+        msg = meta_action
+        skip_reason = '%s conditional evaluated to False' % meta_action
+        if isinstance(task, Handler):
+            self._tqm.send_callback('v2_playbook_on_handler_task_start', task)
+        else:
+            self._tqm.send_callback('v2_playbook_on_task_start', task, is_conditional=False)
+
+        # These don't support "when" conditionals
+        if meta_action in ('noop', 'refresh_inventory', 'reset_connection') and task.when:
+            self._cond_not_supported_warn(meta_action)
+
+        if meta_action == 'noop':
+            msg = "noop"
+        elif meta_action == 'flush_handlers':
+            if _evaluate_conditional(target_host):
+                host_state = iterator.get_state_for_host(target_host.name)
+                # actually notify proper handlers based on all notifications up to this point
+                for notification in list(host_state.handler_notifications):
+                    for handler in self.search_handlers_by_notification(notification, iterator):
+                        if handler.notify_host(target_host):
+                            # NOTE even with notifications deduplicated this can still happen in case of handlers being
+                            # notified multiple times using different names, like role name or fqcn
+                            self._tqm.send_callback('v2_playbook_on_notify', handler, target_host)
+                    iterator.clear_notification(target_host.name, notification)
+
+                if host_state.run_state == IteratingStates.HANDLERS:
+                    raise AnsibleError('flush_handlers cannot be used as a handler')
+                if target_host.name not in self._tqm._unreachable_hosts:
+                    host_state.pre_flushing_run_state = host_state.run_state
+                    host_state.run_state = IteratingStates.HANDLERS
+                msg = "triggered running handlers for %s" % target_host.name
+            else:
+                skipped = True
+                skip_reason += ', not running handlers for %s' % target_host.name
+        elif meta_action == 'refresh_inventory':
+            self._inventory.refresh_inventory()
+            self._set_hosts_cache(iterator._play)
+            msg = "inventory successfully refreshed"
+        elif meta_action == 'clear_facts':
+            if _evaluate_conditional(target_host):
+                for host in self._inventory.get_hosts(iterator._play.hosts):
+                    hostname = host.get_name()
+                    self._variable_manager.clear_facts(hostname)
+                msg = "facts cleared"
+            else:
+                skipped = True
+                skip_reason += ', not clearing facts and fact cache for %s' % target_host.name
+        elif meta_action == 'clear_host_errors':
+            if _evaluate_conditional(target_host):
+                for host in self._inventory.get_hosts(iterator._play.hosts):
+                    self._tqm._failed_hosts.pop(host.name, False)
+                    self._tqm._unreachable_hosts.pop(host.name, False)
+                    iterator.clear_host_errors(host)
+                msg = "cleared host errors"
+            else:
+                skipped = True
+                skip_reason += ', not clearing host error state for %s' % target_host.name
+        elif meta_action == 'end_batch':
+            if _evaluate_conditional(target_host):
+                for host in self._inventory.get_hosts(iterator._play.hosts):
+                    if host.name not in self._tqm._unreachable_hosts:
+                        iterator.end_host(host.name)
+                msg = "ending batch"
+            else:
+                skipped = True
+                skip_reason += ', continuing current batch'
+        elif meta_action == 'end_play':
+            if _evaluate_conditional(target_host):
+                for host in self._inventory.get_hosts(iterator._play.hosts):
+                    if host.name not in self._tqm._unreachable_hosts:
+                        iterator.end_host(host.name)
+                        # end_play is used in PlaybookExecutor/TQM to indicate that
+                        # the whole play is supposed to be ended as opposed to just a batch
+                        iterator.end_play = True
+                msg = "ending play"
+            else:
+                skipped = True
+                skip_reason += ', continuing play'
+        elif meta_action == 'end_host':
+            if _evaluate_conditional(target_host):
+                iterator.end_host(target_host.name)
+                msg = "ending play for %s" % target_host.name
+            else:
+                skipped = True
+                skip_reason += ", continuing execution for %s" % target_host.name
+                # TODO: Nix msg here? Left for historical reasons, but skip_reason exists now.
+                msg = "end_host conditional evaluated to false, continuing execution for %s" % target_host.name
+        elif meta_action == 'role_complete':
+            if task.implicit:
+                role_obj = self._get_cached_role(task, iterator._play)
+                if target_host.name in role_obj._had_task_run:
+                    role_obj._completed[target_host.name] = True
+                    msg = 'role_complete for %s' % target_host.name
+        elif meta_action == 'end_role':
+            if _evaluate_conditional(target_host):
+                while True:
+                    state, task = iterator.get_next_task_for_host(target_host, peek=True)
+                    if task.action in C._ACTION_META and task.args.get("_raw_params") == "role_complete":
+                        break
+                    iterator.set_state_for_host(target_host.name, state)
+                    display.debug("'%s' skipped because role has been ended via 'end_role'" % task)
+                msg = 'ending role %s for %s' % (task._role.get_name(), target_host.name)
+            else:
+                skipped = True
+                skip_reason += 'continuing role %s for %s' % (task._role.get_name(), target_host.name)
+        elif meta_action == 'reset_connection':
+            all_vars = self._variable_manager.get_vars(play=iterator._play, host=target_host, task=task,
+                                                       _hosts=self._hosts_cache, _hosts_all=self._hosts_cache_all)
+            templar = Templar(loader=self._loader, variables=all_vars)
+
+            # apply the given task's information to the connection info,
+            # which may override some fields already set by the play or
+            # the options specified on the command line
+            play_context = play_context.set_task_and_variable_override(task=task, variables=all_vars, templar=templar)
+
+            # fields set from the play/task may be based on variables, so we have to
+            # do the same kind of post validation step on it here before we use it.
+            play_context.post_validate(templar=templar)
+
+            # now that the play context is finalized, if the remote_addr is not set
+            # default to using the host's address field as the remote address
+            if not play_context.remote_addr:
+                play_context.remote_addr = target_host.address
+
+            # We also add "magic" variables back into the variables dict to make sure
+            # a certain subset of variables exist. This 'mostly' works here cause meta
+            # disregards the loop, but should not really use play_context at all
+            play_context.update_vars(all_vars)
+
+            if target_host in self._active_connections:
+                connection = Connection(self._active_connections[target_host])
+                del self._active_connections[target_host]
+            else:
+                connection = plugin_loader.connection_loader.get(play_context.connection, play_context, os.devnull)
+                connection.set_options(task_keys=task.dump_attrs(), var_options=all_vars)
+                play_context.set_attributes_from_plugin(connection)
+
+            if connection:
+                try:
+                    connection.reset()
+                    msg = 'reset connection'
+                except ConnectionError as e:
+                    # most likely socket is already closed
+                    display.debug("got an error while closing persistent connection: %s" % e)
+            else:
+                msg = 'no connection, nothing to reset'
+        else:
+            raise AnsibleError("invalid meta action requested: %s" % meta_action, obj=task._ds)
+
+        result = {'msg': msg}
+        if skipped:
+            result['skipped'] = True
+            result['skip_reason'] = skip_reason
+        else:
+            result['changed'] = False
+
+        if not task.implicit:
+            header = skip_reason if skipped else msg
+            display.vv(f"META: {header}")
+
+        res = TaskResult(target_host, task, result)
+        if skipped:
+            self._tqm.send_callback('v2_runner_on_skipped', res)
+        return [res]
+```
+
+### lib/ansible/executor/play_iterator.py — IteratingStates
+```
+class IteratingStates(IntEnum):
+    SETUP = 0
+    TASKS = 1
+    RESCUE = 2
+    ALWAYS = 3
+    HANDLERS = 4
+    COMPLETE = 5
+```
+
+### lib/ansible/playbook/role/__init__.py — compile
+```
+def compile(self, play, dep_chain=None):
+        '''
+        Returns the task list for this role, which is created by first
+        recursively compiling the tasks for all direct dependencies, and
+        then adding on the tasks for this role.
+
+        The role compile() also remembers and saves the dependency chain
+        with each task, so tasks know by which route they were found, and
+        can correctly take their parent's tags/conditionals into account.
+        '''
+        from ansible.playbook.block import Block
+        from ansible.playbook.task import Task
+
+        block_list = []
+
+        # update the dependency chain here
+        if dep_chain is None:
+            dep_chain = []
+        new_dep_chain = dep_chain + [self]
+
+        deps = self.get_direct_dependencies()
+        for dep in deps:
+            dep_blocks = dep.compile(play=play, dep_chain=new_dep_chain)
+            block_list.extend(dep_blocks)
+
+        for task_block in self._task_blocks:
+            new_task_block = task_block.copy()
+            new_task_block._dep_chain = new_dep_chain
+            new_task_block._play = play
+            block_list.append(new_task_block)
+
+        eor_block = Block(play=play)
+        eor_block._loader = self._loader
+        eor_block._role = self
+        eor_block._variable_manager = self._variable_manager
+        eor_block.run_once = False
+
+        eor_task = Task(block=eor_block)
+        eor_task._role = self
+        eor_task.action = 'meta'
+        eor_task.args = {'_raw_params': 'role_complete'}
+        eor_task.implicit = True
+        eor_task.tags = ['always']
+        eor_task.when = True
+
+        eor_block.block = [eor_task]
+        block_list.append(eor_block)
+
+        return block_list
+```
+
+### lib/ansible/executor/play_iterator.py — <module>
+```
+# (c) 2012-2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+from __future__ import annotations
+
+import fnmatch
+
+from enum import IntEnum, IntFlag
+
+from ansible import constants as C
+from ansible.errors import AnsibleAssertionError
+from ansible.module_utils.parsing.convert_bool import boolean
+from ansible.playbook.block import Block
+from ansible.playbook.task import Task
+from ansible.utils.display import Display
+# … lines 30-653 elided by DevLoops (extracted as separate symbols: display [variable] @32, __all__ [variable] @35, IteratingStates [ClassDef] @38, SETUP [constant] @39, TASKS [constant] @40, RESCUE [constant] @41, ALWAYS [constant] @42, HANDLERS [constant] @43, +39 more) …
+```
+
+### test/units/plugins/strategy/test_linear.py — <module>
+```
+# Copyright (c) 2018 Ansible Project
+# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch, MagicMock
+
+from ansible.executor.play_iterator import PlayIterator
+from ansible.playbook import Playbook
+from ansible.playbook.play_context import PlayContext
+from ansible.plugins.strategy.linear import StrategyModule
+from ansible.executor.task_queue_manager import TaskQueueManager
+
+from units.mock.loader import DictDataLoader
+from units.mock.path import mock_unfrackpath_noop
+# … lines 18-318 elided by DevLoops (extracted as separate symbols: TestStrategyLinear [ClassDef] @20, test_noop [FunctionDef] @23, test_noop_64999 [FunctionDef] @177) …
+```
+
+### test/integration/targets/handlers/test_flush_handlers_rescue_always.yml — <module>
+```
+- hosts: A,B
+  gather_facts: false
+  tasks:
+    - block:
+        - command: echo
+          notify: sometimes_fail
+
+        - meta: flush_handlers
+      rescue:
+        - debug:
+            msg: 'rescue ran'
+      always:
+        - debug:
+            msg: 'always ran'
+
+    - debug:
+        msg: 'should run for both hosts'
+
+  handlers:
+    - name: sometimes_fail
+      fail:
+      when: inventory_hostname == 'A'
+```
+
+### lib/ansible/executor/play_iterator.py — __init__
+```
+def __init__(self, blocks):
+        self._blocks = blocks[:]
+        self.handlers = []
+
+        self.handler_notifications = []
+
+        self.cur_block = 0
+        self.cur_regular_task = 0
+        self.cur_rescue_task = 0
+        self.cur_always_task = 0
+        self.cur_handlers_task = 0
+        self.run_state = IteratingStates.SETUP
+        self.fail_state = FailedStates.NONE
+        self.pre_flushing_run_state = None
+        self.update_handlers = True
+        self.pending_setup = False
+        self.tasks_child_state = None
+        self.rescue_child_state = None
+        self.always_child_state = None
+        self.did_rescue = False
+        self.did_start_at_task = False
+```
+
+### test/units/executor/test_play_iterator.py — <module>
+```
+# (c) 2012-2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+from __future__ import annotations
+
+import unittest
+from unittest.mock import patch, MagicMock
+
+from ansible.executor.play_iterator import HostState, PlayIterator, IteratingStates, FailedStates
+from ansible.playbook import Playbook
+from ansible.playbook.play_context import PlayContext
+from ansible.plugins.loader import init_plugin_loader
+
+from units.mock.loader import DictDataLoader
+from units.mock.path import mock_unfrackpath_noop
+# … lines 30-462 elided by DevLoops (extracted as separate symbols: TestPlayIterator [ClassDef] @32, test_host_state [FunctionDef] @34, test_play_iterator [FunctionDef] @52, test_play_iterator_nested_blocks [FunctionDef] @288, test_play_iterator_add_tasks [FunctionDef] @379) …
+```
+
+### test/integration/targets/handlers/handlers_lockstep_82307.yml — <module>
+```
+- hosts: A,B
+  gather_facts: false
+  tasks:
+    - block:
+        - command: echo
+          notify:
+            - handler1
+            - handler2
+
+        - fail:
+          when: inventory_hostname == "B"
+
+        - meta: flush_handlers
+      always:
+        - name: always
+          debug:
+            msg: always
+  handlers:
+    - name: handler1
+      debug:
+        msg: handler1
+
+    - name: handler2
+      debug:
+        msg: handler2
+```
+
+### test/integration/targets/handlers/test_skip_flush.yml — <module>
+```
+- hosts: A
+  gather_facts: false
+  tasks:
+    - command: echo
+      notify:
+        - handler
+    - meta: flush_handlers
+      when: false
+    - fail:
+  handlers:
+    - name: handler
+      debug:
+        msg: handler ran
+```
+
+### test/integration/targets/handlers/nested_flush_handlers_failure_force.yml — <module>
+```
+- hosts: A,B
+  gather_facts: false
+  force_handlers: true
+  tasks:
+    - block:
+        - command: echo
+          notify: h
+
+        - meta: flush_handlers
+      rescue:
+        - debug:
+            msg: flush_handlers_rescued
+      always:
+        - debug:
+            msg: flush_handlers_always
+  handlers:
+    - name: h
+      fail:
+      when: inventory_hostname == "A"
+```
+
+### lib/ansible/plugins/strategy/linear.py — <module>
+```
+# (c) 2012-2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+from __future__ import annotations
+# … lines 18-31 elided by DevLoops (extracted as separate symbols: DOCUMENTATION [constant] @19) …
+from ansible import constants as C
+from ansible.errors import AnsibleError, AnsibleAssertionError, AnsibleParserError
+from ansible.module_utils.common.text.converters import to_text
+from ansible.playbook.handler import Handler
+from ansible.playbook.included_file import IncludedFile
+from ansible.playbook.task import Task
+from ansible.plugins.loader import action_loader
+from ansible.plugins.strategy import StrategyBase
+from ansible.template import Templar
+from ansible.utils.display import Display
+# … lines 42-378 elided by DevLoops (extracted as separate symbols: display [variable] @43, StrategyModule [ClassDef] @46, _get_next_task_lockstep [FunctionDef] @48, run [FunctionDef] @101) …
+```
+
+### lib/ansible/executor/play_iterator.py — _set_failed_state
+```
+def _set_failed_state(self, state):
+        if state.run_state == IteratingStates.SETUP:
+            state.fail_state |= FailedStates.SETUP
+            state.run_state = IteratingStates.COMPLETE
+        elif state.run_state == IteratingStates.TASKS:
+            if state.tasks_child_state is not None:
+                state.tasks_child_state = self._set_failed_state(state.tasks_child_state)
+            else:
+                state.fail_state |= FailedStates.TASKS
+                if state._blocks[state.cur_block].rescue:
+                    state.run_state = IteratingStates.RESCUE
+                elif state._blocks[state.cur_block].always:
+                    state.run_state = IteratingStates.ALWAYS
+                else:
+                    state.run_state = IteratingStates.COMPLETE
+        elif state.run_state == IteratingStates.RESCUE:
+            if state.rescue_child_state is not None:
+                state.rescue_child_state = self._set_failed_state(state.rescue_child_state)
+            else:
+                state.fail_state |= FailedStates.RESCUE
+                if state._blocks[state.cur_block].always:
+                    state.run_state = IteratingStates.ALWAYS
+                else:
+                    state.run_state = IteratingStates.COMPLETE
+        elif state.run_state == IteratingStates.ALWAYS:
+            if state.always_child_state is not None:
+                state.always_child_state = self._set_failed_state(state.always_child_state)
+            else:
+                state.fail_state |= FailedStates.ALWAYS
+                state.run_state = IteratingStates.COMPLETE
+        return state
+```
+
+### lib/ansible/executor/play_iterator.py — get_active_state
+```
+def get_active_state(self, state):
+        '''
+        Finds the active state, recursively if necessary when there are child states.
+        '''
+        if state.run_state == IteratingStates.TASKS and state.tasks_child_state is not None:
+            return self.get_active_state(state.tasks_child_state)
+        elif state.run_state == IteratingStates.RESCUE and state.rescue_child_state is not None:
+            return self.get_active_state(state.rescue_child_state)
+        elif state.run_state == IteratingStates.ALWAYS and state.always_child_state is not None:
+            return self.get_active_state(state.always_child_state)
+        return state
+```
+
+### lib/ansible/executor/play_iterator.py — __init__
+```
+def __init__(self, inventory, play, play_context, variable_manager, all_vars, start_at_done=False):
+        self._play = play
+        self._blocks = []
+        self._variable_manager = variable_manager
+
+        setup_block = Block(play=self._play)
+        # Gathering facts with run_once would copy the facts from one host to
+        # the others.
+        setup_block.run_once = False
+        setup_task = Task(block=setup_block)
+        setup_task.action = 'gather_facts'
+        # TODO: hardcoded resolution here, but should use actual resolution code in the end,
+        #       in case of 'legacy' mismatch
+        setup_task.resolved_action = 'ansible.builtin.gather_facts'
+        setup_task.name = 'Gathering Facts'
+        setup_task.args = {}
+
+        # Unless play is specifically tagged, gathering should 'always' run
+        if not self._play.tags:
+            setup_task.tags = ['always']
+
+        # Default options to gather
+        for option in ('gather_subset', 'gather_timeout', 'fact_path'):
+            value = getattr(self._play, option, None)
+            if value is not None:
+                setup_task.args[option] = value
+
+        setup_task.set_loader(self._play._loader)
+        # short circuit fact gathering if the entire playbook is conditional
+        if self._play._included_conditional is not None:
+            setup_task.when = self._play._included_conditional[:]
+        setup_block.block = [setup_task]
+
+        setup_block = setup_block.filter_tagged_tasks(all_vars)
+        self._blocks.append(setup_block)
+
+        # keep flatten (no blocks) list of all tasks from the play
+        # used for the lockstep mechanism in the linear strategy
+        self.all_tasks = setup_block.get_tasks()
+
+        for block in self._play.compile():
+            new_block = block.filter_tagged_tasks(all_vars)
+            if new_block.has_tasks():
+                self._blocks.append(new_block)
+                self.all_tasks.extend(new_block.get_tasks())
+
+        # keep list of all handlers, it is copied into each HostState
+        # at the beginning of IteratingStates.HANDLERS
+        # the copy happens at each flush in order to restore the original
+        # list and remove any included handlers that might not be notified
+        # at the particular flush
+        self.handlers = [h for b in self._play.handlers for h in b.block]
+
+        self._host_states = {}
+        start_at_matched = False
+        batch = inventory.get_hosts(self._play.hosts, order=self._play.order)
+        self.batch_size = len(batch)
+        for host in batch:
+            self.set_state_for_host(host.name, HostState(blocks=self._blocks))
+            # if we're looking to start at a specific task, iterate through
+            # the tasks for this host until we find the specified task
+            if play_context.start_at_task is not None and not start_at_done:
+                while True:
+                    (s, task) = self.get_next_task_for_host(host, peek=True)
+                    if s.run_state == IteratingStates.COMPLETE:
+                        break
+                    if task.name == play_context.start_at_task or (task.name and fnmatch.fnmatch(task.name, play_context.start_at_task)) or \
+                       task.get_name() == play_context.start_at_task or fnmatch.fnmatch(task.get_name(), play_context.start_at_task):
+                        start_at_matched = True
+                        break
+                    self.set_state_for_host(host.name, s)
+
+                # finally, reset the host's state to IteratingStates.SETUP
+                if start_at_matched:
+                    self._host_states[host.name].did_start_at_task = True
+                    self._host_states[host.name].run_state = IteratingStates.SETUP
+
+        if start_at_matched:
+            # we have our match, so clear the start_at_task field on the
+            # play context to flag that we've started at a task (and future
+            # plays won't try to advance)
+            play_context.start_at_task = None
+
+        self.end_play = False
+        self.cur_task = 0
+```
+
+### lib/ansible/playbook/block.py — Block
+```
+class Block(Base, Conditional, CollectionSearch, Taggable, Notifiable, Delegatable):
+    block = NonInheritableFieldAttribute(isa='list', default=list)
+    rescue = NonInheritableFieldAttribute(isa='list', default=list)
+    always = NonInheritableFieldAttribute(isa='list', default=list)
+    def __init__(self, play=None, parent_block=None, role=None, task_include=None, use_handlers=False, implicit=False):
+        self._play = play
+        self._role = role
+        self._parent = None
+        self._dep_chain = None
+        self._use_handlers = use_handlers
+        self._implicit = implicit
+
+        if task_include:
+            self._parent = task_include
+        elif parent_block:
+            self._parent = parent_block
+
+        super(Block, self).__init__()
+    def __repr__(self):
+        ...
+    def __eq__(self, other):
+        ...
+    def __ne__(self, other):
+        ...
+    def get_vars(self):
+        ...
+    @staticmethod
+    def load(data, play=None, parent_block=None, role=None, task_include=None, use_handlers=False, variable_manager=None, loader=None):
+        ...
+    @staticmethod
+    def is_block(ds):
+        ...
+    def preprocess_data(self, ds):
+        ...
+    def _load_block(self, attr, ds):
+        ...
+    def _load_rescue(self, attr, ds):
+        ...
+    def _load_always(self, attr, ds):
+        ...
+    def _validate_always(self, attr, name, value):
+        ...
+    _validate_rescue = _validate_always
+    def get_dep_chain(self):
+        ...
+    def copy(self, exclude_parent=False, exclude_tasks=False):
+        ...
+    def serialize(self):
+        ...
+    def deserialize(self, data):
+        ...
+    def set_loader(self, loader):
+        ...
+    def _get_parent_attribute(self, attr, omit=False):
+        ...
+    def filter_tagged_tasks(self, all_vars):
+        ...
+    def get_tasks(self):
+        ...
+    def has_tasks(self):
+        ...
+    def get_include_params(self):
+        ...
+    def all_parents_static(self):
+        ...
+    def get_first_parent_include(self):
+        ...
+```
+
+### lib/ansible/plugins/strategy/__init__.py — StrategyBase
+```
+class StrategyBase:
+    '''
+    This is the base class for strategy plugins, which contains some common
+    code useful to all strategies like running handlers, cleanup actions, etc.
+    '''
+    ALLOW_BASE_THROTTLING = True
+    def __init__(self, tqm):
+        self._tqm = tqm
+        self._inventory = tqm.get_inventory()
+        self._workers = tqm._workers
+        self._variable_manager = tqm.get_variable_manager()
+        self._loader = tqm.get_loader()
+        self._final_q = tqm._final_q
+        self._step = context.CLIARGS.get('step', False)
+        self._diff = context.CLIARGS.get('diff', False)
+
+        # the task cache is a dictionary of tuples of (host.name, task._uuid)
+        # used to find the original task object of in-flight tasks and to store
+        # the task args/vars and play context info used to queue the task.
+        self._queued_task_cache = {}
+
+        # Backwards compat: self._display isn't really needed, just import the global display and use that.
+        self._display = display
+
+        # internal counters
+        self._pending_results = 0
+        self._cur_worker = 0
+
+        # this dictionary is used to keep track of hosts that have
+        # outstanding tasks still in queue
+        self._blocked_hosts = dict()
+
+        self._results = deque()
+        self._results_lock = threading.Condition(threading.Lock())
+
+        self._worker_queues = dict()
+
+        # create the result processing thread for reading results in the background
+        self._results_thread = threading.Thread(target=results_thread_main, args=(self,))
+        self._results_thread.daemon = True
+        self._results_thread.start()
+
+        # holds the list of active (persistent) connections to be shutdown at
+        # play completion
+        self._active_connections = dict()
+
+        # Caches for get_host calls, to avoid calling excessively
+        # These values should be set at the top of the ``run`` method of each
+        # strategy plugin. Use ``_set_hosts_cache`` to set these values
+        self._hosts_cache = []
+        self._hosts_cache_all = []
+
+        self.debugger_active = C.ENABLE_TASK_DEBUGGER
+    def _set_hosts_cache(self, play, refresh=True):
+        ...
+    def cleanup(self):
+        ...
+    def run(self, iterator, play_context, result=0):
+        ...
+    def get_hosts_remaining(self, play):
+        ...
+    def get_failed_hosts(self, play):
+        ...
+    def add_tqm_variables(self, vars, play):
+        ...
+    def _queue_task(self, host, task, task_vars, play_context):
+        ...
+    def get_task_hosts(self, iterator, task_host, task):
+        ...
+    def get_delegated_hosts(self, result, task):
+        ...
+    def _set_always_delegated_facts(self, result, task):
+        ...
+    def normalize_task_result(self, task_result):
+        ...
+    def search_handlers_by_notification(self, notification: str, iterator: PlayIterator) -> t.Generator[Handler, None, None]:
+        ...
+    @debug_closure
+    def _process_pending_results(self, iterator, one_pass=False, max_passes=None):
+        ...
+    def _wait_on_pending_results(self, iterator):
+        ...
+    def _copy_included_file(self, included_file):
+        ...
+    def _load_included_file(self, included_file, iterator, is_handler=False, handle_stats_and_callbacks=True):
+        ...
+    def _take_step(self, task, host=None):
+        ...
+    def _cond_not_supported_warn(self, task_name):
+        ...
+    def _execute_meta(self, task, play_context, iterator, target_host):
+        ...
+    def _get_cached_role(self, task, play):
+        ...
+    def get_hosts_left(self, iterator):
+        ...
+    def update_active_connections(self, results):
+        ...
+```
+
+### lib/ansible/executor/play_iterator.py — _insert_tasks_into_state
+```
+def _insert_tasks_into_state(self, state, task_list):
+        # if we've failed at all, or if the task list is empty, just return the current state
+        if (state.fail_state != FailedStates.NONE and state.run_state == IteratingStates.TASKS) or not task_list:
+            return state
+
+        if state.run_state == IteratingStates.TASKS:
+            if state.tasks_child_state:
+                state.tasks_child_state = self._insert_tasks_into_state(state.tasks_child_state, task_list)
+            else:
+                target_block = state._blocks[state.cur_block].copy()
+                before = target_block.block[:state.cur_regular_task]
+                after = target_block.block[state.cur_regular_task:]
+                target_block.block = before + task_list + after
+                state._blocks[state.cur_block] = target_block
+        elif state.run_state == IteratingStates.RESCUE:
+            if state.rescue_child_state:
+                state.rescue_child_state = self._insert_tasks_into_state(state.rescue_child_state, task_list)
+            else:
+                target_block = state._blocks[state.cur_block].copy()
+                before = target_block.rescue[:state.cur_rescue_task]
+                after = target_block.rescue[state.cur_rescue_task:]
+                target_block.rescue = before + task_list + after
+                state._blocks[state.cur_block] = target_block
+        elif state.run_state == IteratingStates.ALWAYS:
+            if state.always_child_state:
+                state.always_child_state = self._insert_tasks_into_state(state.always_child_state, task_list)
+            else:
+                target_block = state._blocks[state.cur_block].copy()
+                before = target_block.always[:state.cur_always_task]
+                after = target_block.always[state.cur_always_task:]
+                target_block.always = before + task_list + after
+                state._blocks[state.cur_block] = target_block
+        elif state.run_state == IteratingStates.HANDLERS:
+            state.handlers[state.cur_handlers_task:state.cur_handlers_task] = [h for b in task_list for h in b.block]
+
+        return state
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- lib/ansible/plugins/strategy/__init__.py `get_hosts_left`
+- test/integration/targets/handlers/runme.sh `<module>`
+- test/integration/targets/strategy_host_pinned/callback_plugins/callback_host_count.py `<module>`
+- lib/ansible/plugins/strategy/free.py `run`
+- lib/ansible/plugins/strategy/__init__.py `_queue_task`
+- lib/ansible/executor/play_iterator.py `_check_failed_state`
+- lib/ansible/executor/play_iterator.py `mark_host_failed`
+- lib/ansible/executor/play_iterator.py `add_notification`
+- lib/ansible/executor/play_iterator.py `is_any_block_rescuing`
+- lib/ansible/executor/play_iterator.py `add_tasks`
+- lib/ansible/executor/play_iterator.py `_clear_state_errors`
+- lib/ansible/executor/play_iterator.py `FailedStates`
+- lib/ansible/playbook/play.py `_compile_roles`
+- lib/ansible/executor/play_iterator.py `end_host`
+- lib/ansible/plugins/strategy/__init__.py `_process_pending_results`
+- lib/ansible/executor/play_iterator.py `clear_notification`
+- lib/ansible/executor/play_iterator.py `get_host_state`
+- test/units/executor/test_play_iterator.py `test_play_iterator_add_tasks`
+- lib/ansible/executor/play_iterator.py `clear_host_errors`
+- lib/ansible/plugins/strategy/__init__.py `run`
+- test/integration/targets/strategy_host_pinned/runme.sh `<module>`
+- lib/ansible/plugins/strategy/__init__.py `_wait_on_pending_results`
+- test/units/executor/test_play_iterator.py `test_host_state`
+- lib/ansible/playbook/block.py `get_tasks`
+- lib/ansible/executor/play_iterator.py `copy`
+- test/units/executor/test_play_iterator.py `TestPlayIterator`
+- lib/ansible/plugins/strategy/__init__.py `debug_closure`
+- lib/ansible/playbook/play.py `get_tasks`
+- lib/ansible/executor/play_iterator.py `is_failed`
+- lib/ansible/executor/task_queue_manager.py `run`
+- test/integration/targets/handlers/handlers_lockstep_83019.yml `<module>`
+
+## Your changes
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff:
+
+diff --git a/changelogs/fragments/skip-implicit-flush-handlers-noop.yml b/changelogs/fragments/skip-implicit-flush-handlers-noop.yml
+new file mode 100644
+index 0000000..18e5fee
+--- /dev/null
++++ b/changelogs/fragments/skip-implicit-flush-handlers-noop.yml
+@@ -0,0 +1,3 @@
++bugfixes:
++  - "Performance - the implicit ``meta: flush_handlers`` task is no longer yielded for hosts when there are no handlers notified."
++  - "linear strategy - do not send ``meta: noop`` tasks to hosts that do not run the current task in order to keep hosts in lock step."
+diff --git a/lib/ansible/executor/play_iterator.py b/lib/ansible/executor/play_iterator.py
+index deae3ea..38db8ae 100644
+--- a/lib/ansible/executor/play_iterator.py
++++ b/lib/ansible/executor/play_iterator.py
+@@ -447,10 +447,41 @@ class PlayIterator:
+ 
+             # if something above set the task, break out of the loop now
+             if task:
++                # skip the implicit flush_handlers if there is nothing to flush
++                if self._should_skip_implicit_flush(task, host):
++                    task = None
++                    continue
+                 break
+ 
+         return (state, task)
+ 
++    def _should_skip_implicit_flush(self, task, host):
++        '''
++        Returns True when the given task is an implicit ``meta: flush_handlers``
++        and there are no handlers pending to be run.
++        '''
++        if not getattr(task, 'implicit', False):
++            return False
++        if task.action not in C._ACTION_META:
++            return False
++        if task.args.get('_raw_params', None) != 'flush_handlers':
++            return False
++
++        # the state passed into _get_next_task_from_state could be a nested
++        # (child) state, notifications are always stored in the top level state
++        top_state = self._host_states.get(host.name)
++        if top_state is not None and top_state.handler_notifications:
++            return False
++
++        # handlers notifying other handlers do not store notifications in
++        # handler_notifications, instead they notify the handlers directly,
++        # so check whether any handler has been notified
++        for handler in self.handlers:
++            if getattr(handler, 'notified_hosts', None):
++                return False
++
++        return True
++
+     def _set_failed_state(self, state):
+         if state.run_state == IteratingStates.SETUP:
+             state.fail_state |= FailedStates.SETUP
+diff --git a/lib/ansible/plugins/strategy/linear.py b/lib/ansible/plugins/strategy/linear.py
+index 3c974e9..66421f0 100644
+--- a/lib/ansible/plugins/strategy/linear.py
++++ b/lib/ansible/plugins/strategy/linear.py
+@@ -34,7 +34,6 @@ from ansible.errors import AnsibleError, AnsibleAssertionError, AnsibleParserErr
+ from ansible.module_utils.common.text.converters import to_text
+ from ansible.playbook.handler import Handler
+ from ansible.playbook.included_file import IncludedFile
+-from ansible.playbook.task import Task
+ from ansible.plugins.loader import action_loader
+ from ansible.plugins.strategy import StrategyBase
+ from ansible.template import Templar
+@@ -47,16 +46,11 @@ class StrategyModule(StrategyBase):
+ 
+     def _get_next_task_lockstep(self, hosts, iterator):
+         '''
+-        Returns a list of (host, task) tuples, where the task may
+-        be a noop task to keep the iterator in lock step across
+-        all hosts.
++        Returns a list of (host, task) tuples for hosts that are to run
++        the current task in lock step. Hosts that do not run the current
++        task are omitted. An empty list is returned when there is no
++        task left to run for any of the hosts.
+         '''
+-        noop_task = Task()
+-        noop_task.action = 'meta'
+-        noop_task.args['_raw_params'] = 'noop'
+-        noop_task.implicit = True
+-        noop_task.set_loader(iterator._play._loader)
+-
+         state_task_per_host = {}
+         for host in hosts:
+             state, task = iterator.get_next_task_for_host(host, peek=True)
+@@ -64,7 +58,7 @@ class StrategyModule(StrategyBase):
+                 state_task_per_host[host] = state, task
+ 
+         if not state_task_per_host:
+-            return [(h, None) for h in hosts]
++            return []
+ 
+         task_uuids = {t._uuid for s, t in state_task_per_host.values()}
+         _loop_cnt = 0
+@@ -90,8 +84,6 @@ class StrategyModule(StrategyBase):
+             if cur_task._uuid == task._uuid:
+                 iterator.set_state_for_host(host.name, state)
+                 host_tasks.append((host, task))
+-            else:
+-                host_tasks.append((host, noop_task))
+ 
+         if cur_task.action in C._ACTION_META and cur_task.args.get('_raw_params') == 'flush_handlers':
+             iterator.all_tasks[iterator.cur_task:iterator.cur_task] = [h for b in iterator._play.handlers for h in b.block]
+@@ -133,9 +125,6 @@ class StrategyModule(StrategyBase):
+ 
+                 results = []
+                 for (host, task) in host_tasks:
+-                    if not task:
+-                        continue
+-
+                     if self._tqm._terminated:
+                         break
+ 
+
+
+## Tests and fixtures of the repository
+
+These pieces of the repository's own tests, fixtures and test helpers were gathered for what you changed. They show how this repository builds the objects its tests work on.
+
+### lib/ansible/executor/play_iterator.py — _should_skip_implicit_flush (starts at line 458)
+```
+def _should_skip_implicit_flush(self, task, host):
+        '''
+        Returns True when the given task is an implicit ``meta: flush_handlers``
+        and there are no handlers pending to be run.
+        '''
+        if not getattr(task, 'implicit', False):
+            return False
+        if task.action not in C._ACTION_META:
+            return False
+        if task.args.get('_raw_params', None) != 'flush_handlers':
+            return False
+
+        # the state passed into _get_next_task_from_state could be a nested
+        # (child) state, notifications are always stored in the top level state
+        top_state = self._host_states.get(host.name)
+        if top_state is not None and top_state.handler_notifications:
+            return False
+
+        # handlers notifying other handlers do not store notifications in
+        # handler_notifications, instead they notify the handlers directly,
+        # so check whether any handler has been notified
+        for handler in self.handlers:
+            if getattr(handler, 'notified_hosts', None):
+                return False
+
+        return True
+```
+
+### lib/ansible/executor/play_iterator.py — _get_next_task_from_state (starts at line 262)
+```
+def _get_next_task_from_state(self, state, host):
+
+        task = None
+
+        # try and find the next task, given the current state.
+        while True:
+            # try to get the current block from the list of blocks, and
+            # if we run past the end of the list we know we're done with
+            # this block
+            try:
+                block = state._blocks[state.cur_block]
+            except IndexError:
+                state.run_state = IteratingStates.COMPLETE
+                return (state, None)
+
+            if state.run_state == IteratingStates.SETUP:
+                # First, we check to see if we were pending setup. If not, this is
+                # the first trip through IteratingStates.SETUP, so we set the pending_setup
+                # flag and try to determine if we do in fact want to gather facts for
+                # the specified host.
+                if not state.pending_setup:
+                    state.pending_setup = True
+
+                    # Gather facts if the default is 'smart' and we have not yet
+                    # done it for this host; or if 'explicit' and the play sets
+                    # gather_facts to True; or if 'implicit' and the play does
+                    # NOT explicitly set gather_facts to False.
+
+                    gathering = C.DEFAULT_GATHERING
+                    implied = self._play.gather_facts is None or boolean(self._play.gather_facts, strict=False)
+
+                    if (gathering == 'implicit' and implied) or \
+                       (gathering == 'explicit' and boolean(self._play.gather_facts, strict=False)) or \
+                       (gathering == 'smart' and implied and not (self._variable_manager._fact_cache.get(host.name, {}).get('_ansible_facts_gathered', False))):
+                        # The setup block is always self._blocks[0], as we inject it
+                        # during the play compilation in __init__ above.
+                        setup_block = self._blocks[0]
+                        if setup_block.has_tasks() and len(setup_block.block) > 0:
+                            task = setup_block.block[0]
+                else:
+                    # This is the second trip through IteratingStates.SETUP, so we clear
+                    # the flag and move onto the next block in the list while setting
+                    # the run state to IteratingStates.TASKS
+                    state.pending_setup = False
+
+                    state.run_state = IteratingStates.TASKS
+                    if not state.did_start_at_task:
+                        state.cur_block += 1
+                        state.cur_regular_task = 0
+                        state.cur_rescue_task = 0
+                        state.cur_always_task = 0
+                        state.tasks_child_state = None
+                        state.rescue_child_state = None
+                        state.always_child_state = None
+
+            elif state.run_state == IteratingStates.TASKS:
+                # clear the pending setup flag, since we're past that and it didn't fail
+                if state.pending_setup:
+                    state.pending_setup = False
+
+                # First, we check for a child task state that is not failed, and if we
+                # have one recurse into it for the next task. If we're done with the child
+                # state, we clear it and drop back to getting the next task from the list.
+                if state.tasks_child_state:
+                    (state.tasks_child_state, task) = self._get_next_task_from_state(state.tasks_child_state, host=host)
+                    if self._check_failed_state(state.tasks_child_state):
+                        # failed child state, so clear it and move into the rescue portion
+                        state.tasks_child_state = None
+                        self._set_failed_state(state)
+                    else:
+                        # get the next task recursively
+                        if task is None or state.tasks_child_state.run_state == IteratingStates.COMPLETE:
+                            # we're done with the child state, so clear it and continue
+                            # back to the top of the loop to get the next task
+                            state.tasks_child_state = None
+                            continue
+                else:
+                    # First here, we check to see if we've failed anywhere down the chain
+                    # of states we have, and if so we move onto the rescue portion. Otherwise,
+                    # we check to see if we've moved past the end of the list of tasks. If so,
+                    # we move into the always portion of the block, otherwise we get the next
+                    # task from the list.
+                    if self._check_failed_state(state):
+                        state.run_state = IteratingStates.RESCUE
+                    elif state.cur_regular_task >= len(block.block):
+                        state.run_state = IteratingStates.ALWAYS
+                    else:
+                        task = block.block[state.cur_regular_task]
+                        # if the current task is actually a child block, create a child
+                        # state for us to recurse into on the next pass
+                        if isinstance(task, Block):
+                            state.tasks_child_state = HostState(blocks=[task])
+                            state.tasks_child_state.run_state = IteratingStates.TASKS
+                            # since we've created the child state, clear the task
+                            # so we can pick up the child state on the next pass
+                            task = None
+                        state.cur_regular_task += 1
+
+            elif state.run_state == IteratingStates.RESCUE:
+                # The process here is identical to IteratingStates.TASKS, except instead
+                # we move into the always portion of the block.
+                if state.rescue_child_state:
+                    (state.rescue_child_state, task) = self._get_next_task_from_state(state.rescue_child_state, host=host)
+                    if self._check_failed_state(state.rescue_child_state):
+                        state.rescue_child_state = None
+                        self._set_failed_state(state)
+                    else:
+                        if task is None or state.rescue_child_state.run_state == IteratingStates.COMPLETE:
+                            state.rescue_child_state = None
+                            continue
+                else:
+                    if state.fail_state & FailedStates.RESCUE == FailedStates.RESCUE:
+                        state.run_state = IteratingStates.ALWAYS
+                    elif state.cur_rescue_task >= len(block.rescue):
+                        if len(block.rescue) > 0:
+                            state.fail_state = FailedStates.NONE
+                        state.run_state = IteratingStates.ALWAYS
+                        state.did_rescue = True
+                    else:
+                        task = block.rescue[state.cur_rescue_task]
+                        if isinstance(task, Block):
+                            state.rescue_child_state = HostState(blocks=[task])
+                            state.rescue_child_state.run_state = IteratingStates.TASKS
+                            task = None
+                        state.cur_rescue_task += 1
+
+            elif state.run_state == IteratingStates.ALWAYS:
+                # And again, the process here is identical to IteratingStates.TASKS, except
+                # instead we either move onto the next block in the list, or we set the
+                # run state to IteratingStates.COMPLETE in the event of any errors, or when we
+                # have hit the end of the list of blocks.
+                if state.always_child_state:
+                    (state.always_child_state, task) = self._get_next_task_from_state(state.always_child_state, host=host)
+                    if self._check_failed_state(state.always_child_state):
+                        state.always_child_state = None
+                        self._set_failed_state(state)
+                    else:
+                        if task is None or state.always_child_state.run_state == IteratingStates.COMPLETE:
+                            state.always_child_state = None
+                            continue
+                else:
+                    if state.cur_always_task >= len(block.always):
+                        if state.fail_state != FailedStates.NONE:
+                            state.run_state = IteratingStates.COMPLETE
+                        else:
+                            state.cur_block += 1
+                            state.cur_regular_task = 0
+                            state.cur_rescue_task = 0
+                            state.cur_always_task = 0
+                            state.run_state = IteratingStates.TASKS
+                            state.tasks_child_state = None
+                            state.rescue_child_state = None
+                            state.always_child_state = None
+                            state.did_rescue = False
+                    else:
+                        task = block.always[state.cur_always_task]
+                        if isinstance(task, Block):
+                            state.always_child_state = HostState(blocks=[task])
+                            state.always_child_state.run_state = IteratingStates.TASKS
+                            task = None
+                        state.cur_always_task += 1
+
+            elif state.run_state == IteratingStates.HANDLERS:
+                if state.update_handlers:
+                    # reset handlers for HostState since handlers from include_tasks
+                    # might be there from previous flush
+                    state.handlers = self.handlers[:]
+                    state.update_handlers = False
+
+                while True:
+                    try:
+                        task = state.handlers[state.cur_handlers_task]
+                    except IndexError:
+                        task = None
+                        state.cur_handlers_task = 0
+                        state.run_state = state.pre_flushing_run_state
+                        state.update_handlers = True
+                        break
+                    else:
+                        state.cur_handlers_task += 1
+                        if task.is_host_notified(host):
+                            break
+
+            elif state.run_state == IteratingStates.COMPLETE:
+                return (state, None)
+
+            # if something above set the task, break out of the loop now
+            if task:
+                # skip the implicit flush_handlers if there is nothing to flush
+                if self._should_skip_implicit_flush(task, host):
+                    task = None
+                    continue
+                break
+
+        return (state, task)
+```
+
+### lib/ansible/executor/play_iterator.py — mark_host_failed (starts at line 517)
+```
+def mark_host_failed(self, host):
+        s = self.get_host_state(host)
+        display.debug("marking host %s failed, current state: %s" % (host, s))
+        if s.run_state == IteratingStates.HANDLERS:
+            # we are failing `meta: flush_handlers`, so just reset the state to whatever
+            # it was before and let `_set_failed_state` figure out the next state
+            s.run_state = s.pre_flushing_run_state
+            s.update_handlers = True
+        s = self._set_failed_state(s)
+        display.debug("^ failed state is now: %s" % s)
+        self.set_state_for_host(host.name, s)
+        self._play._removed_hosts.append(host.name)
+```
+
+### lib/ansible/executor/play_iterator.py — PlayIterator (starts at line 145)
+```
+class PlayIterator:
+    def __init__(self, inventory, play, play_context, variable_manager, all_vars, start_at_done=False):
+        self._play = play
+        self._blocks = []
+        self._variable_manager = variable_manager
+
+        setup_block = Block(play=self._play)
+        # Gathering facts with run_once would copy the facts from one host to
+        # the others.
+        setup_block.run_once = False
+        setup_task = Task(block=setup_block)
+        setup_task.action = 'gather_facts'
+        # TODO: hardcoded resolution here, but should use actual resolution code in the end,
+        #       in case of 'legacy' mismatch
+        setup_task.resolved_action = 'ansible.builtin.gather_facts'
+        setup_task.name = 'Gathering Facts'
+        setup_task.args = {}
+
+        # Unless play is specifically tagged, gathering should 'always' run
+        if not self._play.tags:
+            setup_task.tags = ['always']
+
+        # Default options to gather
+        for option in ('gather_subset', 'gather_timeout', 'fact_path'):
+            value = getattr(self._play, option, None)
+            if value is not None:
+                setup_task.args[option] = value
+
+        setup_task.set_loader(self._play._loader)
+        # short circuit fact gathering if the entire playbook is conditional
+        if self._play._included_conditional is not None:
+            setup_task.when = self._play._included_conditional[:]
+        setup_block.block = [setup_task]
+
+        setup_block = setup_block.filter_tagged_tasks(all_vars)
+        self._blocks.append(setup_block)
+
+        # keep flatten (no blocks) list of all tasks from the play
+        # used for the lockstep mechanism in the linear strategy
+        self.all_tasks = setup_block.get_tasks()
+
+        for block in self._play.compile():
+            new_block = block.filter_tagged_tasks(all_vars)
+            if new_block.has_tasks():
+                self._blocks.append(new_block)
+                self.all_tasks.extend(new_block.get_tasks())
+
+        # keep list of all handlers, it is copied into each HostState
+        # at the beginning of IteratingStates.HANDLERS
+        # the copy happens at each flush in order to restore the original
+        # list and remove any included handlers that might not be notified
+        # at the particular flush
+        self.handlers = [h for b in self._play.handlers for h in b.block]
+
+        self._host_states = {}
+        start_at_matched = False
+        batch = inventory.get_hosts(self._play.hosts, order=self._play.order)
+        self.batch_size = len(batch)
+        for host in batch:
+            self.set_state_for_host(host.name, HostState(blocks=self._blocks))
+            # if we're looking to start at a specific task, iterate through
+            # the tasks for this host until we find the specified task
+            if play_context.start_at_task is not None and not start_at_done:
+                while True:
+                    (s, task) = self.get_next_task_for_host(host, peek=True)
+                    if s.run_state == IteratingStates.COMPLETE:
+                        break
+                    if task.name == play_context.start_at_task or (task.name and fnmatch.fnmatch(task.name, play_context.start_at_task)) or \
+                       task.get_name() == play_context.start_at_task or fnmatch.fnmatch(task.get_name(), play_context.start_at_task):
+                        start_at_matched = True
+                        break
+                    self.set_state_for_host(host.name, s)
+
+                # finally, reset the host's state to IteratingStates.SETUP
+                if start_at_matched:
+                    self._host_states[host.name].did_start_at_task = True
+                    self._host_states[host.name].run_state = IteratingStates.SETUP
+
+        if start_at_matched:
+            # we have our match, so clear the start_at_task field on the
+            # play context to flag that we've started at a task (and future
+            # plays won't try to advance)
+            play_context.start_at_task = None
+
+        self.end_play = False
+        self.cur_task = 0
+    def get_host_state(self, host):
+        ...
+    def get_next_task_for_host(self, host, peek=False):
+        ...
+    def _get_next_task_from_state(self, state, host):
+        ...
+    def _should_skip_implicit_flush(self, task, host):
+        ...
+    def _set_failed_state(self, state):
+        ...
+    def mark_host_failed(self, host):
+        ...
+    def get_failed_hosts(self):
+        ...
+    def _check_failed_state(self, state):
+        ...
+    def is_failed(self, host):
+        ...
+    def clear_host_errors(self, host):
+        ...
+    def _clear_state_errors(self, state: HostState) -> None:
+        ...
+    def get_active_state(self, state):
+        ...
+    def is_any_block_rescuing(self, state):
+        ...
+    def _insert_tasks_into_state(self, state, task_list):
+        ...
+    def add_tasks(self, host, task_list):
+        ...
+    @property
+    def host_states(self):
+        ...
+    def get_state_for_host(self, hostname: str) -> HostState:
+        ...
+    def set_state_for_host(self, hostname: str, state: HostState) -> None:
+        ...
+    def set_run_state_for_host(self, hostname: str, run_state: IteratingStates) -> None:
+        ...
+    def set_fail_state_for_host(self, hostname: str, fail_state: FailedStates) -> None:
+        ...
+    def add_notification(self, hostname: str, notification: str) -> None:
+        ...
+    def clear_notification(self, hostname: str, notification: str) -> None:
+        ...
+    def end_host(self, hostname: str) -> None:
+        ...
+```
+
+### test/units/executor/test_play_iterator.py — TestPlayIterator (starts at line 32)
+```
+class TestPlayIterator(unittest.TestCase):
+    def test_host_state(self):
+        ...
+    @patch('ansible.playbook.role.definition.unfrackpath', mock_unfrackpath_noop)
+    def test_play_iterator(self):
+        ...
+    def test_play_iterator_nested_blocks(self):
+        ...
+    def test_play_iterator_add_tasks(self):
+        ...
+```
+
+### test/units/executor/test_play_iterator.py — test_play_iterator_add_tasks
+```
+def test_play_iterator_add_tasks(self):
+        fake_loader = DictDataLoader({
+            'test_play.yml': """
+            - hosts: all
+              gather_facts: no
+              tasks:
+              - debug: msg="dummy task"
+            """,
+        })
+
+        mock_var_manager = MagicMock()
+        mock_var_manager._fact_cache = dict()
+        mock_var_manager.get_vars.return_value = dict()
+
+        p = Playbook.load('test_play.yml', loader=fake_loader, variable_manager=mock_var_manager)
+
+        hosts = []
+        for i in range(0, 10):
+            host = MagicMock()
+            host.name = host.get_name.return_value = 'host%02d' % i
+            hosts.append(host)
+
+        inventory = MagicMock()
+        inventory.get_hosts.return_value = hosts
+        inventory.filter_hosts.return_value = hosts
+
+        play_context = PlayContext(play=p._entries[0])
+
+        itr = PlayIterator(
+            inventory=inventory,
+            play=p._entries[0],
+            play_context=play_context,
+            variable_manager=mock_var_manager,
+            all_vars=dict(),
+        )
+
+        # test the high-level add_tasks() method
+        s = HostState(blocks=[0, 1, 2])
+        itr._insert_tasks_into_state = MagicMock(return_value=s)
+        itr.add_tasks(hosts[0], [MagicMock(), MagicMock(), MagicMock()])
+        self.assertEqual(itr._host_states[hosts[0].name], s)
+
+        # now actually test the lower-level method that does the work
+        itr = PlayIterator(
+            inventory=inventory,
+            play=p._entries[0],
+            play_context=play_context,
+            variable_manager=mock_var_manager,
+            all_vars=dict(),
+        )
+
+        # iterate past first task
+        dummy, task = itr.get_next_task_for_host(hosts[0])
+        while (task and task.action != 'debug'):
+            dummy, task = itr.get_next_task_for_host(hosts[0])
+
+        self.assertIsNotNone(task, 'iterated past end of play while looking for place to insert tasks')
+
+        # get the current host state and copy it so we can mutate it
+        s = itr.get_host_state(hosts[0])
+        s_copy = s.copy()
+
+        # assert with an empty task list, or if we're in a failed state, we simply return the state as-is
+        res_state = itr._insert_tasks_into_state(s_copy, task_list=[])
+        self.assertEqual(res_state, s_copy)
+
+        s_copy.fail_state = FailedStates.TASKS
+        res_state = itr._insert_tasks_into_state(s_copy, task_list=[MagicMock()])
+        self.assertEqual(res_state, s_copy)
+
+        # but if we've failed with a rescue/always block
+        mock_task = MagicMock()
+        s_copy.run_state = IteratingStates.RESCUE
+        res_state = itr._insert_tasks_into_state(s_copy, task_list=[mock_task])
+        self.assertEqual(res_state, s_copy)
+        self.assertIn(mock_task, res_state._blocks[res_state.cur_block].rescue)
+        itr.set_state_for_host(hosts[0].name, res_state)
+        (next_state, next_task) = itr.get_next_task_for_host(hosts[0], peek=True)
+        self.assertEqual(next_task, mock_task)
+        itr.set_state_for_host(hosts[0].name, s)
+
+        # test a regular insertion
+        s_copy = s.copy()
+        res_state = itr._insert_tasks_into_state(s_copy, task_list=[MagicMock()])
+```
+
+### lib/ansible/executor/play_iterator.py — _check_failed_state
+```
+def _check_failed_state(self, state):
+        if state is None:
+            return False
+        elif state.run_state == IteratingStates.RESCUE and self._check_failed_state(state.rescue_child_state):
+            return True
+        elif state.run_state == IteratingStates.ALWAYS and self._check_failed_state(state.always_child_state):
+            return True
+        elif state.fail_state != FailedStates.NONE:
+            if state.run_state == IteratingStates.RESCUE and state.fail_state & FailedStates.RESCUE == 0:
+                return False
+            elif state.run_state == IteratingStates.ALWAYS and state.fail_state & FailedStates.ALWAYS == 0:
+                return False
+            else:
+                return not (state.did_rescue and state.fail_state & FailedStates.ALWAYS == 0)
+        elif state.run_state == IteratingStates.TASKS and self._check_failed_state(state.tasks_child_state):
+            cur_block = state._blocks[state.cur_block]
+            if len(cur_block.rescue) > 0 and state.fail_state & FailedStates.RESCUE == 0:
+                return False
+            else:
+                return True
+        return False
+```
+
+### test/units/executor/test_play_iterator.py — test_host_state
+```
+def test_host_state(self):
+        hs = HostState(blocks=list(range(0, 10)))
+        hs.tasks_child_state = HostState(blocks=[0])
+        hs.rescue_child_state = HostState(blocks=[1])
+        hs.always_child_state = HostState(blocks=[2])
+        repr(hs)
+        hs.run_state = 100
+        repr(hs)
+        hs.fail_state = 15
+        repr(hs)
+
+        for i in range(0, 10):
+            hs.cur_block = i
+            self.assertEqual(hs.get_current_block(), i)
+
+        new_hs = hs.copy()
+```
+
+### test/units/plugins/strategy/test_linear.py — TestStrategyLinear
+```
+class TestStrategyLinear(unittest.TestCase):
+    @patch('ansible.playbook.role.definition.unfrackpath', mock_unfrackpath_noop)
+    def test_noop(self):
+        ...
+    def test_noop_64999(self):
+        ...
+```
+
+### lib/ansible/plugins/strategy/linear.py — _get_next_task_lockstep
+```
+def _get_next_task_lockstep(self, hosts, iterator):
+        '''
+        Returns a list of (host, task) tuples for hosts that are to run
+        the current task in lock step. Hosts that do not run the current
+        task are omitted. An empty list is returned when there is no
+        task left to run for any of the hosts.
+        '''
+        state_task_per_host = {}
+        for host in hosts:
+            state, task = iterator.get_next_task_for_host(host, peek=True)
+            if task is not None:
+                state_task_per_host[host] = state, task
+
+        if not state_task_per_host:
+            return []
+
+        task_uuids = {t._uuid for s, t in state_task_per_host.values()}
+        _loop_cnt = 0
+        while _loop_cnt <= 1:
+            try:
+                cur_task = iterator.all_tasks[iterator.cur_task]
+            except IndexError:
+                # pick up any tasks left after clear_host_errors
+                iterator.cur_task = 0
+                _loop_cnt += 1
+            else:
+                iterator.cur_task += 1
+                if cur_task._uuid in task_uuids:
+                    break
+        else:
+            # prevent infinite loop
+            raise AnsibleAssertionError(
+                'BUG: There seems to be a mismatch between tasks in PlayIterator and HostStates.'
+            )
+
+        host_tasks = []
+        for host, (state, task) in state_task_per_host.items():
+            if cur_task._uuid == task._uuid:
+                iterator.set_state_for_host(host.name, state)
+                host_tasks.append((host, task))
+
+        if cur_task.action in C._ACTION_META and cur_task.args.get('_raw_params') == 'flush_handlers':
+            iterator.all_tasks[iterator.cur_task:iterator.cur_task] = [h for b in iterator._play.handlers for h in b.block]
+
+        return host_tasks
+```
+
+### lib/ansible/plugins/strategy/linear.py — run
+```
+def run(self, iterator, play_context):
+        '''
+        The linear strategy is simple - get the next task and queue
+        it for all hosts, then wait for the queue to drain before
+        moving on to the next task
+        '''
+
+        # iterate over each task, while there is one left to run
+        result = self._tqm.RUN_OK
+        work_to_do = True
+
+        self._set_hosts_cache(iterator._play)
+
+        while work_to_do and not self._tqm._terminated:
+
+            try:
+                display.debug("getting the remaining hosts for this loop")
+                hosts_left = self.get_hosts_left(iterator)
+                display.debug("done getting the remaining hosts for this loop")
+
+                # queue up this task for each host in the inventory
+                callback_sent = False
+                work_to_do = False
+
+                host_tasks = self._get_next_task_lockstep(hosts_left, iterator)
+
+                # skip control
+                skip_rest = False
+                choose_step = True
+
+                # flag set if task is set to any_errors_fatal
+                any_errors_fatal = False
+
+                results = []
+                for (host, task) in host_tasks:
+                    if self._tqm._terminated:
+                        break
+
+                    run_once = False
+                    work_to_do = True
+
+                    # check to see if this task should be skipped, due to it being a member of a
+                    # role which has already run (and whether that role allows duplicate execution)
+                    if not isinstance(task, Handler) and task._role:
+                        role_obj = self._get_cached_role(task, iterator._play)
+                        if role_obj.has_run(host) and task._role._metadata.allow_duplicates is False:
+                            display.debug("'%s' skipped because role has already run" % task)
+                            continue
+
+                    display.debug("getting variables")
+                    task_vars = self._variable_manager.get_vars(play=iterator._play, host=host, task=task,
+                                                                _hosts=self._hosts_cache, _hosts_all=self._hosts_cache_all)
+                    self.add_tqm_variables(task_vars, play=iterator._play)
+                    templar = Templar(loader=self._loader, variables=task_vars)
+                    display.debug("done getting variables")
+
+                    # test to see if the task across all hosts points to an action plugin which
+                    # sets BYPASS_HOST_LOOP to true, or if it has run_once enabled. If so, we
+                    # will only send this task to the first host in the list.
+
+                    task_action = templar.template(task.action)
+
+                    try:
+                        action = action_loader.get(task_action, class_only=True, collection_list=task.collections)
+                    except KeyError:
+                        # we don't care here, because the action may simply not have a
+                        # corresponding action plugin
+                        action = None
+
+                    if task_action in C._ACTION_META:
+                        # for the linear strategy, we run meta tasks just once and for
+                        # all hosts currently being iterated over rather than one host
+                        results.extend(self._execute_meta(task, play_context, iterator, host))
+                        if task.args.get('_raw_params', None) not in ('noop', 'reset_connection', 'end_host', 'role_complete', 'flush_handlers'):
+                            run_once = True
+                        if (task.any_errors_fatal or run_once) and not task.ignore_errors:
+                            any_errors_fatal = True
+                    else:
+                        # handle step if needed, skip meta actions as they are used internally
+                        if self._step and choose_step:
+                            if self._take_step(task):
+                                choose_step = False
+                            else:
+                                skip_rest = True
+                                break
+
+                        run_once = action and getattr(action, 'BYPASS_HOST_LOOP', False) or templar.template(task.run_once)
+                        try:
+                            task.name = to_text(templar.template(task.name, fail_on_undefined=False), nonstring='empty')
+                        except Exception as e:
+                            display.debug(f"Failed to templalte task name ({task.name}), ignoring error and continuing: {e}")
+
+                        if (task.any_errors_fatal or run_once) and not task.ignore_errors:
+                            any_errors_fatal = True
+
+                        if not callback_sent:
+                            if isinstance(task, Handler):
+                                self._tqm.send_callback('v2_playbook_on_handler_task_start', task)
+                            else:
+                                self._tqm.send_callback('v2_playbook_on_task_start', task, is_conditional=False)
+                            callback_sent = True
+
+                        self._blocked_hosts[host.get_name()] = True
+                        self._queue_task(host, task, task_vars, play_context)
+                        del task_vars
+
+                    if isinstance(task, Handler):
+                        if run_once:
+                            task.clear_hosts()
+                        else:
+                            task.remove_host(host)
+
+                    # if we're bypassing the host loop, break out now
+                    if run_once:
+                        break
+
+                    results.extend(self._process_pending_results(iterator, max_passes=max(1, int(len(self._tqm._workers) * 0.1))))
+
+                # go to next host/task group
+                if skip_rest:
+                    continue
+
+                display.debug("done queuing things up, now waiting for results queue to drain")
+                if self._pending_results > 0:
+                    results.extend(self._wait_on_pending_results(iterator))
+
+                self.update_active_connections(results)
+
+                included_files = IncludedFile.process_include_results(
+                    results,
+                    iterator=iterator,
+                    loader=self._loader,
+                    variable_manager=self._variable_manager
+                )
+
+                if len(included_files) > 0:
+                    display.debug("we have included files to process")
+
+                    display.debug("generating all_blocks data")
+                    all_blocks = dict((host, []) for host in hosts_left)
+                    display.debug("done generating all_blocks data")
+                    included_tasks = []
+                    failed_includes_hosts = set()
+                    for included_file in included_files:
+                        display.debug("processing included file: %s" % included_file._filename)
+                        is_handler = False
+                        try:
+                            if included_file._is_role:
+                                new_ir = self._copy_included_file(included_file)
+
+                                new_blocks, handler_blocks = new_ir.get_block_list(
+                                    play=iterator._play,
+                                    variable_manager=self._variable_manager,
+                                    loader=self._loader,
+                                )
+                            else:
+                                is_handler = isinstance(included_file._task, Handler)
+                                new_blocks = self._load_included_file(
+                                    included_file,
+                                    iterator=iterator,
+                                    is_handler=is_handler,
+                                    handle_stats_and_callbacks=False,
+                                )
+
+                            # let PlayIterator know about any new handlers included via include_role or
+                            # import_role within include_role/include_taks
+                            iterator.handlers = [h for b in iterator._play.handlers for h in b.block]
+
+                            display.debug("iterating over new_blocks loaded from include file")
+                            for new_block in new_blocks:
+                                if is_handler:
+                                    for task in new_block.block:
+                                        task.notified_hosts = included_file._hosts[:]
+                                    final_block = new_block
+                                else:
+                                    task_vars = self._variable_manager.get_vars(
+                                        play=iterator._play,
+                                        task=new_block.get_first_parent_include(),
+                                        _hosts=self._hosts_cache,
+                                        _hosts_all=self._hosts_cache_all,
+                                    )
+                                    display.debug("filtering new block on tags")
+                                    final_block = new_block.filter_tagged_tasks(task_vars)
+                                    display.debug("done filtering new block on tags")
+
+                                included_tasks.extend(final_block.get_tasks())
+
+                                for host in hosts_left:
+                                    if host in included_file._hosts:
+                                        all_blocks[host].append(final_block)
+
+                            display.debug("done iterating over new_blocks loaded from include file")
+                        except AnsibleParserError:
+                            raise
+                        except AnsibleError as e:
+                            display.error(to_text(e), wrap_text=False)
+                            for r in included_file._results:
+                                r._result['failed'] = True
+                                r._result['reason'] = str(e)
+                                self._tqm._stats.increment('failures', r._host.name)
+                                self._tqm.send_callback('v2_runner_on_failed', r)
+                                failed_includes_hosts.add(r._host)
+                        else:
+                            # since we skip incrementing the stats when the task result is
+                            # first processed, we do so now for each host in the list
+                            for host in included_file._hosts:
+                                self._tqm._stats.increment('ok', host.name)
+                            self._tqm.send_callback('v2_playbook_on_include', included_file)
+
+                    for host in failed_includes_hosts:
+                        self._tqm._failed_hosts[host.name] = True
+                        iterator.mark_host_failed(host)
+
+                    # finally go through all of the hosts and append the
+                    # accumulated blocks to their list of tasks
+                    display.debug("extending task lists for all hosts with included blocks")
+
+                    for host in hosts_left:
+                        iterator.add_tasks(host, all_blocks[host])
+
+                    iterator.all_tasks[iterator.cur_task:iterator.cur_task] = included_tasks
+
+                    display.debug("done extending task lists")
+                    display.debug("done processing included files")
+
+                display.debug("results queue empty")
+
+                display.debug("checking for any_errors_fatal")
+                failed_hosts = []
+                unreachable_hosts = []
+                for res in results:
+                    if res.is_failed():
+                        failed_hosts.append(res._host.name)
+                    elif res.is_unreachable():
+                        unreachable_hosts.append(res._host.name)
+
+                if any_errors_fatal and (failed_hosts or unreachable_hosts):
+                    for host in hosts_left:
+                        if host.name not in failed_hosts:
+                            self._tqm._failed_hosts[host.name] = True
+                            iterator.mark_host_failed(host)
+                display.debug("done checking for any_errors_fatal")
+
+                display.debug("checking for max_fail_percentage")
+                if iterator._play.max_fail_percentage is not None and len(results) > 0:
+                    percentage = iterator._play.max_fail_percentage / 100.0
+
+                    if (len(self._tqm._failed_hosts) / iterator.batch_size) > percentage:
+                        for host in hosts_left:
+                            # don't double-mark hosts, or the iterator will potentially
+                            # fail them out of the rescue/always states
+                            if host.name not in failed_hosts:
+                                self._tqm._failed_hosts[host.name] = True
+                                iterator.mark_host_failed(host)
+                        self._tqm.send_callback('v2_playbook_on_no_hosts_remaining')
+                        result |= self._tqm.RUN_FAILED_BREAK_PLAY
+                    display.debug('(%s failed / %s total )> %s max fail' % (len(self._tqm._failed_hosts), iterator.batch_size, percentage))
+                display.debug("done checking for max_fail_percentage")
+
+                display.debug("checking to see if all hosts have failed and the running result is not ok")
+                if result != self._tqm.RUN_OK and len(self._tqm._failed_hosts) >= len(hosts_left):
+                    display.debug("^ not ok, so returning result now")
+                    self._tqm.send_callback('v2_playbook_on_no_hosts_remaining')
+                    return result
+                display.debug("done checking to see if all hosts have failed")
+
+            except (IOError, EOFError) as e:
+                display.debug("got IOError/EOFError in task loop: %s" % e)
+                # most likely an abort, return failed
+                return self._tqm.RUN_UNKNOWN_ERROR
+
+        # run the base class run() method, which executes the cleanup function
+        # and runs any outstanding handlers which have been triggered
+
+        return super(StrategyModule, self).run(iterator, play_context, result)
+```
+
+### lib/ansible/plugins/strategy/__init__.py — _process_pending_results
+```
+                    state_when_failed = iterator.get_state_for_host(original_host.name)
+                    display.debug("marking %s as failed" % original_host.name)
+                    if original_task.run_once:
+                        # if we're using run_once, we have to fail every host here
+                        for h in self._inventory.get_hosts(iterator._play.hosts):
+                            if h.name not in self._tqm._unreachable_hosts:
+                                iterator.mark_host_failed(h)
+                    else:
+                        iterator.mark_host_failed(original_host)
+
+                    state, dummy = iterator.get_next_task_for_host(original_host, peek=True)
+
+                    if iterator.is_failed(original_host) and state and state.run_state == IteratingStates.COMPLETE:
+                        self._tqm._failed_hosts[original_host.name] = True
+
+                    # if we're iterating on the rescue portion of a block then
+                    # we save the failed task in a special var for use
+                    # within the rescue/always
+                    if iterator.is_any_block_rescuing(state_when_failed):
+                        self._tqm._stats.increment('rescued', original_host.name)
+                        iterator._play._removed_hosts.remove(original_host.name)
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### test/units/mock/loader.py — DictDataLoader
+```
+class DictDataLoader(DataLoader):
+
+    def __init__(self, file_mapping=None):
+        file_mapping = {} if file_mapping is None else file_mapping
+        assert isinstance(file_mapping, dict)
+
+        super(DictDataLoader, self).__init__()
+
+        self._file_mapping = file_mapping
+        self._build_known_directories()
+        self._vault_secrets = None
+
+    def load_from_file(self, path, cache='all', unsafe=False):
+        data = None
+        path = to_text(path)
+        if path in self._file_mapping:
+            data = self.load(self._file_mapping[path], path)
+        return data
+
+    # TODO: the real _get_file_contents returns a bytestring, so we actually convert the
+    #       unicode/text it's created with to utf-8
+    def _get_file_contents(self, file_name):
+        return to_bytes(self._file_mapping[file_name]), False
+
+    def path_exists(self, path):
+        path = to_text(path)
+        return path in self._file_mapping or path in self._known_directories
+
+    def is_file(self, path):
+        path = to_text(path)
+        return path in self._file_mapping
+
+    def is_directory(self, path):
+        path = to_text(path)
+        return path in self._known_directories
+
+    def list_directory(self, path):
+        ret = []
+        path = to_text(path)
+        for x in (list(self._file_mapping.keys()) + self._known_directories):
+            if x.startswith(path):
+                if os.path.dirname(x) == path:
+                    ret.append(os.path.basename(x))
+        return ret
+
+    def is_executable(self, path):
+        # FIXME: figure out a way to make paths return true for this
+        return False
+
+    def _add_known_directory(self, directory):
+        if directory not in self._known_directories:
+            self._known_directories.append(directory)
+
+    def _build_known_directories(self):
+        self._known_directories = []
+        for path in self._file_mapping:
+            dirname = os.path.dirname(path)
+            while dirname not in ('/', ''):
+                self._add_known_directory(dirname)
+                dirname = os.path.dirname(dirname)
+
+    def get_basedir(self):
+        return os.getcwd()
+
+    def set_vault_secrets(self, vault_secrets):
+        self._vault_secrets = vault_secrets
+```
+
+### test/integration/targets/gathering/runme.sh — <module>
+```
+#!/usr/bin/env bash
+
+set -eux
+
+ANSIBLE_GATHERING=smart ansible-playbook smart.yml --flush-cache -i ../../inventory -v "$@"
+ANSIBLE_GATHERING=implicit ansible-playbook implicit.yml --flush-cache -i ../../inventory -v "$@"
+ANSIBLE_GATHERING=explicit ansible-playbook explicit.yml --flush-cache -i ../../inventory -v "$@"
+```
+
+### test/integration/targets/meta_tasks/test_end_host_rescue_rc.yml — <module>
+```
+- hosts: localhost
+  gather_facts: false
+  tasks:
+    - block:
+        - fail:
+      rescue:
+        - meta: end_host
+```
+
+### test/integration/targets/meta_tasks/test_end_host_all_fqcn.yml — <module>
+```
+- name: "Testing end_host all hosts with strategy={{ test_strategy | default('linear') }}"
+  hosts:
+    - testhost
+    - testhost2
+  gather_facts: no
+  strategy: "{{ test_strategy | default('linear') }}"
+  tasks:
+    - debug:
+
+    - ansible.builtin.meta: end_host
+
+    - debug:
+        msg: "play not ended {{ inventory_hostname }}"
+```
+
+### test/integration/targets/meta_tasks/runme.sh — <module>
+```
+#!/usr/bin/env bash
+
+set -eux
+
+# test end_host meta task, with when conditional
+for test_strategy in linear free; do
+  out="$(ansible-playbook test_end_host.yml -i inventory.yml -e test_strategy=$test_strategy -vv "$@")"
+
+  grep -q "META: end_host conditional evaluated to False, continuing execution for testhost" <<< "$out"
+  grep -q "META: ending play for testhost2" <<< "$out"
+  grep -q '"skip_reason": "end_host conditional evaluated to False, continuing execution for testhost"' <<< "$out"
+  grep -q "play not ended for testhost" <<< "$out"
+  grep -qv "play not ended for testhost2" <<< "$out"
+
+  out="$(ansible-playbook test_end_host_fqcn.yml -i inventory.yml -e test_strategy=$test_strategy -vv "$@")"
+
+  grep -q "META: end_host conditional evaluated to False, continuing execution for testhost" <<< "$out"
+  grep -q "META: ending play for testhost2" <<< "$out"
+  grep -q '"skip_reason": "end_host conditional evaluated to False, continuing execution for testhost"' <<< "$out"
+  grep -q "play not ended for testhost" <<< "$out"
+  grep -qv "play not ended for testhost2" <<< "$out"
+done
+
+# test end_host meta task, on all hosts
+for test_strategy in linear free; do
+  out="$(ansible-playbook test_end_host_all.yml -i inventory.yml -e test_strategy=$test_strategy -vv "$@")"
+
+  grep -q "META: ending play for testhost" <<< "$out"
+  grep -q "META: ending play for testhost2" <<< "$out"
+  grep -qv "play not ended for testhost" <<< "$out"
+  grep -qv "play not ended for testhost2" <<< "$out"
+
+  out="$(ansible-playbook test_end_host_all_fqcn.yml -i inventory.yml -e test_strategy=$test_strategy -vv "$@")"
+
+  grep -q "META: ending play for testhost" <<< "$out"
+  grep -q "META: ending play for testhost2" <<< "$out"
+  grep -qv "play not ended for testhost" <<< "$out"
+  grep -qv "play not ended for testhost2" <<< "$out"
+done
+
+# test end_play meta task
+for test_strategy in linear free; do
+  out="$(ansible-playbook test_end_play.yml -i inventory.yml -e test_strategy=$test_strategy -vv "$@")"
+
+  grep -q "META: ending play" <<< "$out"
+  grep -qv 'Failed to end using end_play' <<< "$out"
+
+  out="$(ansible-playbook test_end_play_fqcn.yml -i inventory.yml -e test_strategy=$test_strategy -vv "$@")"
+
+  grep -q "META: ending play" <<< "$out"
+  grep -qv 'Failed to end using end_play' <<< "$out"
+
+  out="$(ansible-playbook test_end_play_serial_one.yml -i inventory.yml -e test_strategy=$test_strategy -vv "$@")"
+
+  [ "$(grep -c "Testing end_play on host" <<< "$out" )" -eq 1 ]
+  grep -q "META: ending play" <<< "$out"
+  grep -qv 'Failed to end using end_play' <<< "$out"
+
+  out="$(ansible-playbook test_end_play_multiple_plays.yml -i inventory.yml -e test_strategy=$test_strategy -vv "$@")"
+
+  grep -q "META: ending play" <<< "$out"
+  grep -q "Play 1" <<< "$out"
+  grep -q "Play 2" <<< "$out"
+  grep -qv 'Failed to end using end_play' <<< "$out"
+done
+
+# test end_batch meta task
+for test_strategy in linear free; do
+  out="$(ansible-playbook test_end_batch.yml -i inventory.yml -e test_strategy=$test_strategy -vv "$@")"
+
+  [ "$(grep -c "Using end_batch" <<< "$out" )" -eq 2 ]
+  [ "$(grep -c "META: ending batch" <<< "$out" )" -eq 2 ]
+  grep -qv 'Failed to end_batch' <<< "$out"
+done
+
+# test refresh
+ansible-playbook -i inventory_refresh.yml refresh.yml "$@"
+ansible-playbook -i inventory_refresh.yml refresh_preserve_dynamic.yml "$@"
+
+# test rc when end_host in the rescue section
+ANSIBLE_FORCE_HANDLERS=0 ansible-playbook test_end_host_rescue_rc.yml
+```
+
+### test/units/mock/path.py — <module>
+```
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+from ansible.utils.path import unfrackpath
+# … lines 5-7 elided by DevLoops (extracted as separate symbols: mock_unfrackpath_noop [variable] @7) …
+```
+
+### test/integration/targets/meta_tasks/test_end_host.yml — <module>
+```
+- name: "Testing end_host with strategy={{ test_strategy | default('linear') }}"
+  hosts:
+    - testhost
+    - testhost2
+  gather_facts: no
+  strategy: "{{ test_strategy | default('linear') }}"
+  tasks:
+    - debug:
+
+    - meta: end_host
+      when: "host_var_role_name == 'role2'"  # end play for testhost2, see inventory
+
+    - debug:
+        msg: "play not ended for {{ inventory_hostname }}"
+```
+
+### lib/ansible/executor/task_queue_manager.py — run
+```
+def run(self, play):
+        '''
+        Iterates over the roles/tasks in a play, using the given (or default)
+        strategy for queueing tasks. The default is the linear strategy, which
+        operates like classic Ansible by keeping all hosts in lock-step with
+        a given task (meaning no hosts move on to the next task until all hosts
+        are done with the current task).
+        '''
+
+        if not self._callbacks_loaded:
+            self.load_callbacks()
+
+        all_vars = self._variable_manager.get_vars(play=play)
+        templar = Templar(loader=self._loader, variables=all_vars)
+        warn_if_reserved(all_vars, templar.environment.globals.keys())
+
+        new_play = play.copy()
+        new_play.post_validate(templar)
+        new_play.handlers = new_play.compile_roles_handlers() + new_play.handlers
+
+        self.hostvars = HostVars(
+            inventory=self._inventory,
+            variable_manager=self._variable_manager,
+            loader=self._loader,
+        )
+
+        play_context = PlayContext(new_play, self.passwords, self._connection_lockfile.fileno())
+        if (self._stdout_callback and
+                hasattr(self._stdout_callback, 'set_play_context')):
+            self._stdout_callback.set_play_context(play_context)
+
+        for callback_plugin in self._callback_plugins:
+            if hasattr(callback_plugin, 'set_play_context'):
+                callback_plugin.set_play_context(play_context)
+
+        self.send_callback('v2_playbook_on_play_start', new_play)
+
+        # build the iterator
+        iterator = PlayIterator(
+            inventory=self._inventory,
+            play=new_play,
+            play_context=play_context,
+            variable_manager=self._variable_manager,
+            all_vars=all_vars,
+            start_at_done=self._start_at_done,
+        )
+
+        # adjust to # of workers to configured forks or size of batch, whatever is lower
+        self._initialize_processes(min(self._forks, iterator.batch_size))
+
+        # load the specified strategy (or the default linear one)
+        strategy = strategy_loader.get(new_play.strategy, self)
+        if strategy is None:
+            raise AnsibleError("Invalid play strategy specified: %s" % new_play.strategy, obj=play._ds)
+
+        # Because the TQM may survive multiple play runs, we start by marking
+        # any hosts as failed in the iterator here which may have been marked
+        # as failed in previous runs. Then we clear the internal list of failed
+        # hosts so we know what failed this round.
+        for host_name in self._failed_hosts.keys():
+            host = self._inventory.get_host(host_name)
+            iterator.mark_host_failed(host)
+        for host_name in self._unreachable_hosts.keys():
+            iterator._play._removed_hosts.append(host_name)
+
+        self.clear_failed_hosts()
+
+        # during initialization, the PlayContext will clear the start_at_task
+        # field to signal that a matching task was found, so check that here
+        # and remember it so we don't try to skip tasks on future plays
+        if context.CLIARGS.get('start_at_task') is not None and play_context.start_at_task is None:
+            self._start_at_done = True
+
+        # and run the play using the strategy and cleanup on way out
+        try:
+            play_return = strategy.run(iterator, play_context)
+        finally:
+            strategy.cleanup()
+            self._cleanup_processes()
+
+        # now re-save the hosts that failed from the iterator to our internal list
+        for host_name in iterator.get_failed_hosts():
+            self._failed_hosts[host_name] = True
+
+        if iterator.end_play:
+            raise AnsibleEndPlay(play_return)
+
+        return play_return
+```
+
+### test/integration/targets/meta_tasks/test_end_host_all.yml — <module>
+```
+- name: "Testing end_host all hosts with strategy={{ test_strategy | default('linear') }}"
+  hosts:
+    - testhost
+    - testhost2
+  gather_facts: no
+  strategy: "{{ test_strategy | default('linear') }}"
+  tasks:
+    - debug:
+
+    - meta: end_host
+
+… [excerpt only: the part around the link is shown; the rest of this body is not shown in this run] …
+```
+
+### test/integration/targets/meta_tasks/test_end_host_fqcn.yml — <module>
+```
+- name: "Testing end_host with strategy={{ test_strategy | default('linear') }}"
+  hosts:
+    - testhost
+    - testhost2
+  gather_facts: no
+  strategy: "{{ test_strategy | default('linear') }}"
+  tasks:
+    - debug:
+
+    - ansible.builtin.meta: end_host
+      when: "host_var_role_name == 'role2'"  # end play for testhost2, see inventory
+
+    - debug:
+        msg: "play not ended for {{ inventory_hostname }}"
+```
+
+### lib/ansible/executor/play_iterator.py — <module>
+```
+# (c) 2012-2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+
+from __future__ import annotations
+
+import fnmatch
+
+from enum import IntEnum, IntFlag
+
+from ansible import constants as C
+from ansible.errors import AnsibleAssertionError
+from ansible.module_utils.parsing.convert_bool import boolean
+from ansible.playbook.block import Block
+from ansible.playbook.task import Task
+from ansible.utils.display import Display
+# … lines 30-684 elided by DevLoops (extracted as separate symbols: display [variable] @32, __all__ [variable] @35, IteratingStates [ClassDef] @38, SETUP [constant] @39, TASKS [constant] @40, RESCUE [constant] @41, ALWAYS [constant] @42, HANDLERS [constant] @43, +40 more) …
+```
+
+### lib/ansible/plugins/strategy/linear.py — <module>
+```
+# (c) 2012-2014, Michael DeHaan <michael.dehaan@gmail.com>
+#
+# This file is part of Ansible
+#
+# Ansible is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, either version 3 of the License, or
+# (at your option) any later version.
+#
+# Ansible is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with Ansible.  If not, see <http://www.gnu.org/licenses/>.
+from __future__ import annotations
+# … lines 18-31 elided by DevLoops (extracted as separate symbols: DOCUMENTATION [constant] @19) …
+from ansible import constants as C
+from ansible.errors import AnsibleError, AnsibleAssertionError, AnsibleParserError
+from ansible.module_utils.common.text.converters import to_text
+from ansible.playbook.handler import Handler
+from ansible.playbook.included_file import IncludedFile
+from ansible.plugins.loader import action_loader
+from ansible.plugins.strategy import StrategyBase
+from ansible.template import Templar
+from ansible.utils.display import Display
+# … lines 41-367 elided by DevLoops (extracted as separate symbols: display [variable] @42, StrategyModule [ClassDef] @45, _get_next_task_lockstep [FunctionDef] @47, run [FunctionDef] @93) …
+```
+
+## Now write a test of your own
+
+For this one answer the rule "Do not write or change tests" does not apply. Write one new test file that checks what the task asks for. It will be run now, with the repository's own test runner, on the code as it is with your changes.
+
+- Put the file where the repository keeps its tests and name it the way they are named, so the runner finds it. Follow the tests shown above: the same imports, fixtures and helpers. Use nothing that is not in the repository.
+- Build the test on the fixtures and helpers of the repository that you were shown. Do not make a stand-in of your own for an object that the repository's fixtures give you: a stand-in behaves the way you expect, and the real object may not.
+- Take every expected result from the text of the task, not from your diff. The diff only tells you where things are and what they are called.
+- Check each thing the task demands, and each example the task gives.
+- Keep it small and quick: no network, no waiting.
+
+You have no tools here: you cannot run commands, list folders or open files, and a request to do so is not carried out. Everything you can see of the repository is above. Write the test from that, in this answer.
+
+Answer with one edit block that makes the file: its FILE line, an empty SEARCH part, and the whole file as the new text. Change no other file.

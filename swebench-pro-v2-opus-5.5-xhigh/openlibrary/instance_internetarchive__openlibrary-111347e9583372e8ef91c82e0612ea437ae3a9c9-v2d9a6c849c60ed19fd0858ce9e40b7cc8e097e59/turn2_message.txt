@@ -1,0 +1,950 @@
+A code repository is available in the `/app` directory. Your task is to implement the changes necessary to satisfy the following Pull Request (PR) description:
+
+<pr_description>
+## Title MARC XML parsing does not resolve alternate-script linkages consistently with MARC Binary
+
+
+## Description
+MARC XML records that use `$6` subfields to link standard fields (such as `100` or `245`) to alternate-script `880` fields are not parsed the same way as equivalent MARC Binary records. Linked alternate-script titles and author names can be missing from the resulting edition metadata.
+When a `245` field is linked to an `880` alternate-script field, both title forms should be preserved in the edition output. Alternate titles contributed by `246` or `740` fields should also remain available in `other_titles` rather than being replaced by linkage-derived values. Without this parity, MARC XML and MARC Binary imports of the same linkage data produce inconsistent edition records.
+
+## Requirements
+- MARC XML records must resolve `$6` linkages between standard fields and alternate-script `880` fields in the same way as MARC Binary records.
+
+- When a `100` field is linked to an `880` field, the edition author data must preserve the original author name and include the linked alternate-script author name in `alternate_names`.
+
+- When a `245` field is linked to an `880` field, the edition output must preserve both title forms: one as `title` and the other in `other_titles`.
+
+- `other_titles` must include all applicable title sources, including alternate-script titles from linked `245`/`880` fields and titles from `246` or `740` fields. One source must not overwrite or remove titles contributed by another source.
+
+- Subtitle data from `$b` subfields must be preserved in the edition output as `subtitle` whenever present in the source MARC record.
+
+- Records with multiple `$6` linkages must resolve each linked field independently so that title and author metadata are associated with the correct corresponding `880` fields.
+
+- If no matching alternate-script linkage exists for a field, parsing should continue using the available non-linked field data rather than dropping unrelated metadata.
+
+- When a `245` field is linked to an `880` field, the linked `880` alternate-script form becomes `title` and the original romanized `245 $a` is appended to `other_titles`, matching what MARC Binary parsing already does. The checked-in expectation file `openlibrary/catalog/marc/tests/test_data/xml_expect/nybc200247.json` reflects the old behavior and should be updated accordingly.
+
+- For a linked `100` field, `alternate_names` must contain only the `880 $a` name with trailing punctuation removed (a single element, no dates or other subfields), e.g. `['דובנאוו, שמעון']`.
+
+- `read_author_person` must only consult `rec.get_linkage` when the field has a `$6` subfield; a field object may be constructed with `rec` set to `None`, and such a field without `$6` must still parse.
+
+## New Interfaces
+- Path: `openlibrary/catalog/marc/marc_base.py`
+- Name: `MarcFieldBase`
+- Type: class
+- Input: `N/A`
+- Output: `N/A`
+- Description: Public base class for MARC field implementations, used to provide a shared type/interface for field objects returned by MARC XML and MARC Binary parsers.
+
+- Path: `openlibrary/catalog/marc/marc_base.py`
+- Name: `MarcBase.get_linkage`
+- Type: method
+- Input: `self`, `original: str`, `link: str`
+- Output: `MarcFieldBase | None`
+- Description: Public method that finds the linked alternate-script `880` field for a given original MARC field and `$6` linkage value. It returns the matching linked field when present, or `None` when no matching linkage exists.
+</pr_description>
+
+Constraints:
+* Do not reference, look up, or copy existing solutions, external PRs, or online workarounds. The implementation must be entirely your own independent work.
+
+
+## Code from the repository
+
+### openlibrary/catalog/marc/marc_binary.py — MarcBinary (starts at line 100)
+```
+class MarcBinary(MarcBase):
+    def __init__(self, data: bytes) -> None:
+        try:
+            assert len(data)
+            assert isinstance(data, bytes)
+            length = int(data[:5])
+        except Exception:
+            raise BadMARC("No MARC data found")
+        if len(data) != length:
+            raise BadLength(
+                f"Record length {len(data)} does not match reported length {length}."
+            )
+        self.data = data
+        self.directory_end = data.find(b'\x1e')
+        if self.directory_end == -1:
+            raise BadMARC("MARC directory not found")
+
+    def iter_directory(self):
+        data = self.data
+        directory = data[24 : self.directory_end]
+        if len(directory) % 12 != 0:
+            # directory is the wrong size
+            # sometimes the leader includes some utf-8 by mistake
+            directory = data[: self.directory_end].decode('utf-8')[24:]
+            if len(directory) % 12 != 0:
+                raise BadMARC("MARC directory invalid length")
+        iter_dir = (
+            directory[i * 12 : (i + 1) * 12] for i in range(len(directory) // 12)
+        )
+        return iter_dir
+
+    def leader(self):
+        """
+        :rtype: str
+        """
+        return self.data[:24].decode('utf-8', errors='replace')
+
+    def marc8(self) -> bool:
+        """
+        Is this binary MARC21 MARC8 encoded? (utf-8 if False)
+        """
+        return self.leader()[9] == ' '
+
+    def all_fields(self):
+        return self.read_fields()
+
+    def read_fields(self, want: list[str] | None = None) -> Iterator[tuple[str, str | BinaryDataField]]:
+        """
+        :param want list | None: list of str, 3 digit MARC field ids, or None for all fields (no limit)
+        :rtype: generator
+        :return: Generator of (tag (str), field (str if 00x, otherwise BinaryDataField))
+        """
+        if want is None:
+            fields = self.get_all_tag_lines()
+        else:
+            fields = self.get_tag_lines(want)
+
+        for tag, line in handle_wrapped_lines(fields):
+            if want and tag not in want:
+                continue
+            if tag.startswith('00'):
+                # marc_upei/marc-for-openlibrary-bigset.mrc:78997353:588
+                if tag == '008' and line == b'':
+                    continue
+                assert line[-1] == b'\x1e'[0]
+                # Tag contents should be strings in utf-8 by this point
+                # if not, the MARC is corrupt in some way. Attempt to rescue
+                # using 'replace' error handling. We don't want to change offsets
+                # in positionaly defined control fields like 008
+                yield tag, line[:-1].decode('utf-8', errors='replace')
+            else:
+                yield tag, BinaryDataField(self, line)
+
+    def get_linkage(self, original: str, link: str) -> BinaryDataField | None:
+        """
+        :param original str: The original field e.g. '245'
+        :param link str: The linkage {original}$6 value e.g. '880-01'
+        :rtype: BinaryDataField | None
+        :return: alternate script field (880) corresponding to original or None
+        """
+        linkages = self.read_fields(['880'])
+        target = link.replace('880', original)
+        for tag, f in linkages:
+            if f.get_subfield_values(['6'])[0].startswith(target):
+                return f
+        return None
+
+    def get_all_tag_lines(self):
+        for line in self.iter_directory():
+            yield (line[:3].decode(), self.get_tag_line(line))
+
+    def get_tag_lines(self, want):
+        """
+        Returns a list of selected fields, (tag, field contents)
+
+        :param want list: List of str, 3 digit MARC field ids
+        :rtype: list
+        :return: list of tuples (MARC tag (str), field contents ... bytes or str?)
+        """
+        want = set(want)
+        return [
+            (line[:3].decode(), self.get_tag_line(line))
+            for line in self.iter_directory()
+            if line[:3].decode() in want
+        ]
+
+    def get_tag_line(self, line):
+        length = int(line[3:7])
+        offset = int(line[7:12])
+        data = self.data[self.directory_end :]
+        # handle off-by-one errors in MARC records
+        try:
+            if data[offset] != b'\x1e':
+                offset += data[offset:].find(b'\x1e')
+            last = offset + length
+            if data[last] != b'\x1e':
+                length += data[last:].find(b'\x1e')
+        except IndexError:
+            pass
+        tag_line = data[offset + 1 : offset + length + 1]
+        if line[0:2] != '00':
+            # marc_western_washington_univ/wwu_bibs.mrc_revrev.mrc:636441290:1277
+            if tag_line[1:8] == b'{llig}\x1f':
+                tag_line = tag_line[0] + '\uFE20' + tag_line[7:]
+        return tag_line
+
+    def decode_field(self, field):
+        # noop on MARC binary
+        return field
+```
+
+### openlibrary/catalog/marc/marc_binary.py — get_linkage (starts at line 173)
+```
+def get_linkage(self, original: str, link: str) -> BinaryDataField | None:
+        """
+        :param original str: The original field e.g. '245'
+        :param link str: The linkage {original}$6 value e.g. '880-01'
+        :rtype: BinaryDataField | None
+        :return: alternate script field (880) corresponding to original or None
+        """
+        linkages = self.read_fields(['880'])
+        target = link.replace('880', original)
+        for tag, f in linkages:
+            if f.get_subfield_values(['6'])[0].startswith(target):
+                return f
+        return None
+```
+
+### openlibrary/catalog/marc/parse.py — read_title (starts at line 228)
+```
+def read_title(rec):
+    fields = rec.get_fields('245') or rec.get_fields('740')
+    if not fields:
+        raise NoTitle('No Title found in either 245 or 740 fields.')
+    # example MARC record with multiple titles:
+    # https://openlibrary.org/show-marc/marc_western_washington_univ/wwu_bibs.mrc_revrev.mrc:299505697:862
+    contents = fields[0].get_contents(['a', 'c', 'h'])
+    linkages = fields[0].get_contents(['6'])
+    bnps = [f for f in fields[0].get_subfield_values(['b', 'n', 'p', 's']) if f]
+    ret = {}
+    title = alternate = None
+    if '6' in linkages:
+        alternate = rec.get_linkage('245', linkages['6'][0])
+    # MARC record with 245$a missing:
+    # https://openlibrary.org/show-marc/marc_western_washington_univ/wwu_bibs.mrc_revrev.mrc:516779055:1304
+    if 'a' in contents:
+        title = title_from_list(contents['a'])
+    elif bnps:
+        title = title_from_list([bnps.pop(0)])
+    # talis_openlibrary_contribution/talis-openlibrary-contribution.mrc:183427199:255
+    if title in ('See', 'See also'):
+        raise SeeAlsoAsTitle(f'Title is: {title}')
+    # talis_openlibrary_contribution/talis-openlibrary-contribution.mrc:5654086:483
+    if title is None:
+        subfields = list(fields[0].get_lower_subfield_values())
+        title = title_from_list(subfields)
+        if not title:  # ia:scrapbooksofmoun03tupp
+            raise NoTitle('No title found from joining subfields.')
+    if alternate:
+        ret['other_titles'] = [title]
+        ret['title'] = title_from_list(alternate.get_subfield_values(['a']))
+    else:
+        ret['title'] = title
+
+    # Subtitle
+    if bnps:
+        ret['subtitle'] = title_from_list(bnps, delim=' : ')
+    elif alternate:
+        subtitle = alternate.get_subfield_values(['b', 'n', 'p', 's'])
+        if subtitle:
+            ret['subtitle'] = title_from_list(subtitle, delim=' : ')
+
+    # By statement
+    if 'c' in contents:
+        ret['by_statement'] = remove_trailing_dot(' '.join(contents['c']))
+    # Physical format
+    if 'h' in contents:
+        h = ' '.join(contents['h']).strip(' ')
+        m = re_bracket_field.match(h)
+        if m:
+            h = m.group(1)
+        assert h
+        ret['physical_format'] = h
+    return ret
+```
+
+### openlibrary/catalog/marc/parse.py — read_author_person (starts at line 387)
+```
+def read_author_person(field, tag: str = '100') -> dict | None:
+    """
+    This take either a MARC 100 Main Entry - Personal Name (non-repeatable) field
+      or
+    700 Added Entry - Personal Name (repeatable)
+      or
+    720 Added Entry - Uncontrolled Name (repeatable)
+    and returns an author import dict.
+    """
+    author = {}
+    contents = field.get_contents(['a', 'b', 'c', 'd', 'e', '6'])
+    if 'a' not in contents and 'c' not in contents:
+        return None  # should at least be a name or title
+    if 'd' in contents:
+        author = pick_first_date(strip_foc(d).strip(',[]') for d in contents['d'])
+        if 'death_date' in author and author['death_date']:
+            death_date = author['death_date']
+            if re_number_dot.search(death_date):
+                author['death_date'] = death_date[:-1]
+    author['name'] = name_from_list(field.get_subfield_values(['a', 'b', 'c']))
+    author['entity_type'] = 'person'
+    subfields = [
+        ('a', 'personal_name'),
+        ('b', 'numeration'),
+        ('c', 'title'),
+        ('e', 'role'),
+    ]
+    for subfield, field_name in subfields:
+        if subfield in contents:
+            author[field_name] = name_from_list(contents[subfield])
+    if '6' in contents:  # alternate script name exists
+        if link := field.rec.get_linkage(tag, contents['6'][0]):
+            if alt_name := link.get_subfield_values(['a']):
+                author['alternate_names'] = [name_from_list(alt_name)]
+    return author
+```
+
+### openlibrary/catalog/marc/parse.py — read_other_titles (starts at line 546)
+```
+def read_other_titles(rec):
+    return (
+        [' '.join(f.get_subfield_values(['a'])) for f in rec.get_fields('246')]
+        + [' '.join(f.get_lower_subfield_values()) for f in rec.get_fields('730')]
+        + [
+            ' '.join(f.get_subfield_values(['a', 'p', 'n']))
+            for f in rec.get_fields('740')
+        ]
+    )
+```
+
+### openlibrary/catalog/marc/marc_binary.py — <module>
+```
+from pymarc import MARC8ToUnicode
+from unicodedata import normalize
+from typing import Iterator
+
+from openlibrary.catalog.marc import mnemonics
+from openlibrary.catalog.marc.marc_base import MarcBase, MarcException, BadMARC
+# … lines 7-228 elided by DevLoops (extracted as separate symbols: marc8 [variable] @9, BadLength [ClassDef] @12, handle_wrapped_lines [FunctionDef] @16, BinaryDataField [ClassDef] @42, __init__ [FunctionDef] @43, translate [FunctionDef] @54, ind1 [FunctionDef] @65, ind2 [FunctionDef] @68, +17 more) …
+```
+
+### openlibrary/catalog/merge/names.py — remove_trailing_dot
+```
+def remove_trailing_dot(s):
+    s = s.strip()
+    if len(s) < 3 or not s.endswith('.') or s[-3] == ' ' or s[-3] == '.':
+        return s
+    return s[:-1]
+```
+
+### openlibrary/catalog/marc/marc_binary.py — BinaryDataField
+```
+class BinaryDataField:
+    def __init__(self, rec, line):
+        """
+        :param rec MarcBinary:
+        :param line bytes: Content of a MARC21 binary field
+        """
+        self.rec = rec
+        if line:
+            while line[-2] == b'\x1e'[0]:  # ia:engineercorpsofhe00sher
+                line = line[:-1]
+        self.line = line
+
+    def translate(self, data: bytes) -> str:
+        """
+        :param data bytes: raw MARC21 field data content, in either utf8 or marc8 encoding
+        :rtype: str
+        :return: A NFC normalized unicode str
+        """
+        if self.rec.marc8():
+            data = mnemonics.read(data)
+            return marc8.translate(data)
+        return normalize('NFC', data.decode('utf8'))
+
+    def ind1(self):
+        return self.line[0]
+
+    def ind2(self):
+        return self.line[1]
+
+    def get_subfields(self, want: list[str]) -> Iterator[tuple[str, str]]:
+        want = set(want)
+        for i in self.line[3:-1].split(b'\x1f'):
+            code = i and (chr(i[0]) if isinstance(i[0], int) else i[0])
+            if i and code in want:
+                yield code, self.translate(i[1:])
+
+    def get_contents(self, want: list[str]) -> dict:
+        contents = {}
+        for k, v in self.get_subfields(want):
+            if v:
+                contents.setdefault(k, []).append(v)
+        return contents
+
+    def get_subfield_values(self, want: list[str]) -> list[str]:
+        return [v for k, v in self.get_subfields(want)]
+
+    def get_all_subfields(self) -> Iterator[tuple[str, str]]:
+        for i in self.line[3:-1].split(b'\x1f'):
+            if i:
+                j = self.translate(i)
+                yield j[0], j[1:]
+
+    def get_lower_subfield_values(self) -> Iterator[str]:
+        for k, v in self.get_all_subfields():
+            if k.islower():
+                yield v
+```
+
+### openlibrary/catalog/marc/marc_xml.py — DataField
+```
+class DataField:
+    def __init__(self, rec, element: etree._Element) -> None:
+        assert element.tag == data_tag
+        self.element = element
+        self.rec = rec
+
+    def remove_brackets(self) -> None:
+        first = self.element[0]
+        last = self.element[-1]
+        if (
+            first.text
+            and last.text
+            and first.text.startswith('[')
+            and last.text.endswith(']')
+        ):
+            first.text = first.text[1:]
+            last.text = last.text[:-1]
+
+    def ind1(self):
+        return self.element.attrib['ind1']
+
+    def ind2(self):
+        return self.element.attrib['ind2']
+
+    def read_subfields(self):
+        for i in self.element:
+            assert i.tag == subfield_tag
+            k = i.attrib['code']
+            if k == '':
+                raise BadSubtag
+            yield k, i
+
+    def get_lower_subfield_values(self):
+        for k, v in self.read_subfields():
+            if k.islower():
+                yield get_text(v)
+
+    def get_all_subfields(self):
+        for k, v in self.read_subfields():
+            yield k, get_text(v)
+
+    def get_subfields(self, want):
+        want = set(want)
+        for k, v in self.read_subfields():
+            if k not in want:
+                continue
+            yield k, get_text(v)
+
+    def get_subfield_values(self, want: list[str]) -> list[str]:
+        return [v for k, v in self.get_subfields(want)]
+
+    def get_contents(self, want):
+        contents = {}
+        for k, v in self.get_subfields(want):
+            if v:
+                contents.setdefault(k, []).append(v)
+        return contents
+```
+
+### openlibrary/catalog/marc/tests/test_parse.py — <module>
+```
+import pytest
+
+from openlibrary.catalog.marc.parse import (
+    read_author_person,
+    read_edition,
+    NoTitle,
+    SeeAlsoAsTitle,
+)
+from openlibrary.catalog.marc.marc_binary import MarcBinary
+from openlibrary.catalog.marc.marc_xml import DataField, MarcXml
+from lxml import etree
+import os
+import json
+from collections.abc import Iterable
+# … lines 15-169 elided by DevLoops (extracted as separate symbols: collection_tag [variable] @16, record_tag [variable] @17, xml_samples [variable] @19, bin_samples [variable] @37, test_data [variable] @81, TestParseMARCXML [ClassDef] @84, test_xml [FunctionDef] @86, TestParseMARCBinary [ClassDef] @111, +5 more) …
+```
+
+### openlibrary/catalog/marc/parse.py — read_authors
+```
+def read_authors(rec) -> list | None:
+    count = 0
+    fields_100 = rec.get_fields('100')
+    fields_110 = rec.get_fields('110')
+    fields_111 = rec.get_fields('111')
+    if not any([fields_100, fields_110, fields_111]):
+        return None
+    # talis_openlibrary_contribution/talis-openlibrary-contribution.mrc:11601515:773 has two authors:
+    # 100 1  $aDowling, James Walter Frederick.
+    # 111 2  $aConference on Civil Engineering Problems Overseas.
+    found = [a for a in (read_author_person(f, tag='100') for f in fields_100) if a]
+    for f in fields_110:
+        name = name_from_list(f.get_subfield_values(['a', 'b']))
+        found.append({'entity_type': 'org', 'name': name})
+    for f in fields_111:
+        name = name_from_list(f.get_subfield_values(['a', 'c', 'd', 'n']))
+        found.append({'entity_type': 'event', 'name': name})
+    return found or None
+```
+
+### openlibrary/catalog/marc/marc_binary.py — read_fields
+```
+def read_fields(self, want: list[str] | None = None) -> Iterator[tuple[str, str | BinaryDataField]]:
+        """
+        :param want list | None: list of str, 3 digit MARC field ids, or None for all fields (no limit)
+        :rtype: generator
+        :return: Generator of (tag (str), field (str if 00x, otherwise BinaryDataField))
+        """
+        if want is None:
+            fields = self.get_all_tag_lines()
+        else:
+            fields = self.get_tag_lines(want)
+
+        for tag, line in handle_wrapped_lines(fields):
+            if want and tag not in want:
+                continue
+            if tag.startswith('00'):
+                # marc_upei/marc-for-openlibrary-bigset.mrc:78997353:588
+                if tag == '008' and line == b'':
+                    continue
+                assert line[-1] == b'\x1e'[0]
+                # Tag contents should be strings in utf-8 by this point
+                # if not, the MARC is corrupt in some way. Attempt to rescue
+                # using 'replace' error handling. We don't want to change offsets
+                # in positionaly defined control fields like 008
+                yield tag, line[:-1].decode('utf-8', errors='replace')
+            else:
+                yield tag, BinaryDataField(self, line)
+```
+
+### openlibrary/catalog/marc/parse.py — read_edition
+```
+def read_edition(rec):
+    """
+    Converts MARC record object into a dict representation of an edition
+    suitable for importing into Open Library.
+
+    :param (MarcBinary | MarcXml) rec:
+    :rtype: dict
+    :return: Edition representation
+    """
+    handle_missing_008 = True
+    rec.build_fields(FIELDS_WANTED)
+    edition = {}
+    tag_008 = rec.get_fields('008')
+    if len(tag_008) == 0:
+        if not handle_missing_008:
+            raise BadMARC("single '008' field required")
+    if len(tag_008) > 1:
+        len_40 = [f for f in tag_008 if len(f) == 40]
+        if len_40:
+            tag_008 = len_40
+        tag_008 = [min(tag_008, key=lambda f: f.count(' '))]
+    if len(tag_008) == 1:
+        # assert len(tag_008[0]) == 40
+        f = re_bad_char.sub(' ', tag_008[0])
+        if not f:
+            raise BadMARC("'008' field must not be blank")
+        publish_date = f[7:11]
+
+        if publish_date.isdigit() and publish_date != '0000':
+            edition["publish_date"] = publish_date
+        if f[6] == 't':
+            edition["copyright_date"] = f[11:15]
+        publish_country = f[15:18]
+        if publish_country not in ('|||', '   ', '\x01\x01\x01', '???'):
+            edition["publish_country"] = publish_country.strip()
+        languages = read_languages(rec, lang_008=f[35:38].lower())
+        if languages:
+            edition['languages'] = languages
+    else:
+        assert handle_missing_008
+        update_edition(rec, edition, read_languages, 'languages')
+        update_edition(rec, edition, read_pub_date, 'publish_date')
+
+    update_edition(rec, edition, read_lccn, 'lccn')
+    update_edition(rec, edition, read_dnb, 'identifiers')
+    update_edition(rec, edition, read_issn, 'identifiers')
+    update_edition(rec, edition, read_authors, 'authors')
+    update_edition(rec, edition, read_oclc, 'oclc_numbers')
+    update_edition(rec, edition, read_lc_classification, 'lc_classifications')
+    update_edition(rec, edition, read_dewey, 'dewey_decimal_class')
+    update_edition(rec, edition, read_work_titles, 'work_titles')
+    update_edition(rec, edition, read_other_titles, 'other_titles')
+    update_edition(rec, edition, read_edition_name, 'edition_name')
+    update_edition(rec, edition, read_series, 'series')
+    update_edition(rec, edition, read_notes, 'notes')
+    update_edition(rec, edition, read_description, 'description')
+    update_edition(rec, edition, read_location, 'location')
+    update_edition(rec, edition, read_toc, 'table_of_contents')
+    update_edition(rec, edition, read_url, 'links')
+    update_edition(rec, edition, read_original_languages, 'translated_from')
+
+    edition.update(read_contributions(rec))
+    edition.update(subjects_for_work(rec))
+
+    try:
+        edition.update(read_title(rec))
+    except NoTitle:
+        if 'work_titles' in edition:
+            assert len(edition['work_titles']) == 1
+            edition['title'] = edition['work_titles'][0]
+            del edition['work_titles']
+        else:
+            raise
+
+    for func in (read_publisher, read_isbn, read_pagination):
+        v = func(rec)
+        if v:
+            edition.update(v)
+    return edition
+```
+
+### openlibrary/catalog/marc/marc_base.py — MarcBase
+```
+class MarcBase:
+    def read_isbn(self, f):
+        found = []
+        for k, v in f.get_subfields(['a', 'z']):
+            m = re_isbn_and_price.match(v)
+            if not m:
+                m = re_isbn.match(v)
+            if not m:
+                continue
+            found.append(m.group(1))
+        return found
+
+    def build_fields(self, want: list[str]) -> None:
+        self.fields = {}
+        want = set(want)
+        for tag, line in self.read_fields(want):
+            self.fields.setdefault(tag, []).append(line)
+
+    def get_fields(self, tag: str) -> list:
+        return [self.decode_field(f) for f in self.fields.get(tag, [])]
+```
+
+### openlibrary/catalog/marc/marc_xml.py — decode_field
+```
+def decode_field(self, field) -> str | DataField:
+        if field.tag == control_tag:
+            return get_text(field)
+        if field.tag == data_tag:
+            return DataField(self, field)
+```
+
+### openlibrary/catalog/marc/marc_base.py — <module>
+```
+import re
+# … lines 2-40 elided by DevLoops (extracted as separate symbols: re_isbn [variable] @3, re_isbn_and_price [variable] @4, MarcException [ClassDef] @8, BadMARC [ClassDef] @13, NoTitle [ClassDef] @17, MarcBase [ClassDef] @21, read_isbn [FunctionDef] @22, build_fields [FunctionDef] @33, +1 more) …
+```
+
+### openlibrary/catalog/marc/marc_xml.py — <module>
+```
+from lxml import etree
+from unicodedata import normalize
+
+from openlibrary.catalog.marc.marc_base import MarcBase, MarcException
+# … lines 5-145 elided by DevLoops (extracted as separate symbols: data_tag [variable] @6, control_tag [variable] @7, subfield_tag [variable] @8, leader_tag [variable] @9, record_tag [variable] @10, collection_tag [variable] @11, BlankTag [ClassDef] @14, BadSubtag [ClassDef] @18, +20 more) …
+```
+
+### Places reached but not read
+The engine reached these places but did not read them. They are not evidence.
+- openlibrary/catalog/marc/parse.py `read_work_titles`
+- openlibrary/catalog/marc/parse.py `read_publisher`
+- openlibrary/catalog/marc/tests/test_parse.py `test_read_author_person`
+- openlibrary/catalog/marc/tests/test_parse.py `TestParse`
+- openlibrary/catalog/marc/tests/test_marc.py `test_read_title`
+- openlibrary/catalog/marc/parse.py `read_contributions`
+- openlibrary/catalog/marc/marc_base.py `build_fields`
+- openlibrary/catalog/marc/tests/test_marc.py `TestMarcParse`
+- openlibrary/catalog/marc/parse.py `last_name_in_245c`
+
+## Your changes so far
+
+You already edited the repository for this task. The code above is the original. The repository now differs from it by this diff, and where the diff changed a file, the file reads as in the diff:
+
+diff --git a/openlibrary/catalog/marc/marc_base.py b/openlibrary/catalog/marc/marc_base.py
+index 76057d9..c718472 100644
+--- a/openlibrary/catalog/marc/marc_base.py
++++ b/openlibrary/catalog/marc/marc_base.py
+@@ -18,6 +18,45 @@ class NoTitle(MarcException):
+     pass
+ 
+ 
++class MarcFieldBase:
++    """
++    Base class for MARC data fields (non-control fields),
++    implemented by MARC XML and MARC Binary field classes.
++    """
++
++    rec = None
++
++    def ind1(self):
++        raise NotImplementedError
++
++    def ind2(self):
++        raise NotImplementedError
++
++    def get_all_subfields(self):
++        raise NotImplementedError
++
++    def get_subfields(self, want):
++        want = set(want)
++        for k, v in self.get_all_subfields():
++            if k in want:
++                yield k, v
++
++    def get_contents(self, want) -> dict:
++        contents: dict = {}
++        for k, v in self.get_subfields(want):
++            if v:
++                contents.setdefault(k, []).append(v)
++        return contents
++
++    def get_subfield_values(self, want) -> list:
++        return [v for k, v in self.get_subfields(want)]
++
++    def get_lower_subfield_values(self):
++        for k, v in self.get_all_subfields():
++            if k.islower():
++                yield v
++
++
+ class MarcBase:
+     def read_isbn(self, f):
+         found = []
+@@ -38,3 +77,28 @@ class MarcBase:
+ 
+     def get_fields(self, tag: str) -> list:
+         return [self.decode_field(f) for f in self.fields.get(tag, [])]
++
++    def get_linkage(self, original: str, link: str) -> MarcFieldBase | None:
++        """
++        :param original str: The original field e.g. '245'
++        :param link str: The linkage {original}$6 value e.g. '880-01'
++        :rtype: MarcFieldBase | None
++        :return: alternate script field (880) corresponding to original or None
++        """
++        if not link:
++            return None
++        link_id = link.split('/')[0].strip()
++        if not link_id:
++            return None
++        target = link_id.replace('880', original, 1)
++        for tag, f in self.read_fields(['880']):
++            if not isinstance(f, MarcFieldBase):
++                f = self.decode_field(f)
++            if not isinstance(f, MarcFieldBase):
++                continue
++            values = f.get_subfield_values(['6'])
++            if not values:
++                continue
++            if values[0].strip().startswith(target):
++                return f
++        return None
+diff --git a/openlibrary/catalog/marc/marc_binary.py b/openlibrary/catalog/marc/marc_binary.py
+index 5249857..5325006 100644
+--- a/openlibrary/catalog/marc/marc_binary.py
++++ b/openlibrary/catalog/marc/marc_binary.py
+@@ -3,7 +3,12 @@ from unicodedata import normalize
+ from typing import Iterator
+ 
+ from openlibrary.catalog.marc import mnemonics
+-from openlibrary.catalog.marc.marc_base import MarcBase, MarcException, BadMARC
++from openlibrary.catalog.marc.marc_base import (
++    MarcBase,
++    MarcFieldBase,
++    MarcException,
++    BadMARC,
++)
+ 
+ 
+ marc8 = MARC8ToUnicode(quiet=True)
+@@ -39,7 +44,7 @@ def handle_wrapped_lines(_iter):
+     assert not cur_lines
+ 
+ 
+-class BinaryDataField:
++class BinaryDataField(MarcFieldBase):
+     def __init__(self, rec, line):
+         """
+         :param rec MarcBinary:
+@@ -170,20 +175,6 @@ class MarcBinary(MarcBase):
+             else:
+                 yield tag, BinaryDataField(self, line)
+ 
+-    def get_linkage(self, original: str, link: str) -> BinaryDataField | None:
+-        """
+-        :param original str: The original field e.g. '245'
+-        :param link str: The linkage {original}$6 value e.g. '880-01'
+-        :rtype: BinaryDataField | None
+-        :return: alternate script field (880) corresponding to original or None
+-        """
+-        linkages = self.read_fields(['880'])
+-        target = link.replace('880', original)
+-        for tag, f in linkages:
+-            if f.get_subfield_values(['6'])[0].startswith(target):
+-                return f
+-        return None
+-
+     def get_all_tag_lines(self):
+         for line in self.iter_directory():
+             yield (line[:3].decode(), self.get_tag_line(line))
+diff --git a/openlibrary/catalog/marc/marc_xml.py b/openlibrary/catalog/marc/marc_xml.py
+index 9dcff98..bbd95c6 100644
+--- a/openlibrary/catalog/marc/marc_xml.py
++++ b/openlibrary/catalog/marc/marc_xml.py
+@@ -1,7 +1,7 @@
+ from lxml import etree
+ from unicodedata import normalize
+ 
+-from openlibrary.catalog.marc.marc_base import MarcBase, MarcException
++from openlibrary.catalog.marc.marc_base import MarcBase, MarcFieldBase, MarcException
+ 
+ data_tag = '{http://www.loc.gov/MARC21/slim}datafield'
+ control_tag = '{http://www.loc.gov/MARC21/slim}controlfield'
+@@ -33,7 +33,7 @@ def get_text(e: etree._Element) -> str:
+     return norm(e.text) if e.text else ''
+ 
+ 
+-class DataField:
++class DataField(MarcFieldBase):
+     def __init__(self, rec, element: etree._Element) -> None:
+         assert element.tag == data_tag
+         self.element = element
+diff --git a/openlibrary/catalog/marc/parse.py b/openlibrary/catalog/marc/parse.py
+index 61cf5f3..37bb44a 100644
+--- a/openlibrary/catalog/marc/parse.py
++++ b/openlibrary/catalog/marc/parse.py
+@@ -253,9 +253,12 @@ def read_title(rec):
+         title = title_from_list(subfields)
+         if not title:  # ia:scrapbooksofmoun03tupp
+             raise NoTitle('No title found from joining subfields.')
++    alt_title = None
+     if alternate:
++        alt_title = title_from_list(alternate.get_subfield_values(['a']))
++    if alt_title:
++        ret['title'] = alt_title
+         ret['other_titles'] = [title]
+-        ret['title'] = title_from_list(alternate.get_subfield_values(['a']))
+     else:
+         ret['title'] = title
+ 
+@@ -415,9 +418,15 @@ def read_author_person(field, tag: str = '100') -> dict | None:
+         if subfield in contents:
+             author[field_name] = name_from_list(contents[subfield])
+     if '6' in contents:  # alternate script name exists
+-        if link := field.rec.get_linkage(tag, contents['6'][0]):
+-            if alt_name := link.get_subfield_values(['a']):
+-                author['alternate_names'] = [name_from_list(alt_name)]
++        rec = getattr(field, 'rec', None)
++        if rec is not None:
++            link = rec.get_linkage(tag, contents['6'][0])
++            if link:
++                alt_name = link.get_subfield_values(['a'])
++                if alt_name:
++                    alt = name_from_list(alt_name)
++                    if alt:
++                        author['alternate_names'] = [alt]
+     return author
+ 
+ 
+@@ -739,7 +748,13 @@ def read_edition(rec):
+     edition.update(subjects_for_work(rec))
+ 
+     try:
+-        edition.update(read_title(rec))
++        title_data = read_title(rec)
++        linked_other_titles = title_data.pop('other_titles', None)
++        if linked_other_titles:
++            edition['other_titles'] = (
++                list(edition.get('other_titles') or []) + linked_other_titles
++            )
++        edition.update(title_data)
+     except NoTitle:
+         if 'work_titles' in edition:
+             assert len(edition['work_titles']) == 1
+
+
+## What a check of these changes found
+
+Tests that were already in the repository and touch the files you changed were run on the original code and on the code as it is now. These tests passed on the original code and do not pass now:
+- openlibrary/catalog/marc/tests/test_parse.py::TestParseMARCBinary::test_binary[880_arabic_french_many_linkages.mrc]
+
+What the test run printed about them:
+
+_____ TestParseMARCBinary.test_binary[880_arabic_french_many_linkages.mrc] _____
+openlibrary/catalog/marc/tests/test_parse.py:134: in test_binary
+    assert len(value) == len(j[key]), msg
+E   AssertionError: Processed binary MARC values do not match expectations in /app/openlibrary/catalog/marc/tests/test_data/bin_expect/880_arabic_french_many_linkages.json
+E   assert 2 == 1
+E    +  where 2 = len(['Transmission des idées et des techniques au Maghreb et en Méditerranée', 'Intiqāl al-afkār wa-al-taqnīyāt fī al-Maghārib wa-al-ʻālam al-mutawassiṭī'])
+E    +  and   1 = len(['Intiqāl al-afkār wa-al-taqnīyāt fī al-Maghārib wa-al-ʻālam al-mutawassiṭī'])
+
+For each of them: if the test checks behaviour that the task asks you to change or remove, it is expected to fail. Say so in one sentence and change nothing for it. Otherwise your edits broke something that must keep working: write the edit blocks that fix your code.
+
+The test you wrote for this task (openlibrary/catalog/marc/tests/test_marc_xml_linkage.py) was run on the code as it is now. 5 of its checks passed. These did not:
+- openlibrary/catalog/marc/tests/test_marc_xml_linkage.py::test_linked_author_alternate_names
+- openlibrary/catalog/marc/tests/test_marc_xml_linkage.py::test_linked_title
+- openlibrary/catalog/marc/tests/test_marc_xml_linkage.py::test_multiple_linkages_resolved_independently
+- openlibrary/catalog/marc/tests/test_marc_xml_linkage.py::test_nybc200247_linked_author
+- openlibrary/catalog/marc/tests/test_marc_xml_linkage.py::test_nybc200247_linked_title
+- openlibrary/catalog/marc/tests/test_marc_xml_linkage.py::test_other_titles_combined_with_246_and_740
+- openlibrary/catalog/marc/tests/test_marc_xml_linkage.py::test_subtitle_from_linked_field_when_245_has_no_b
+
+What the test run printed about them:
+
+______________________ test_linked_author_alternate_names ______________________
+openlibrary/catalog/marc/tests/test_marc_xml_linkage.py:96: in test_linked_author_alternate_names
+    edition = read_edition(rec)
+openlibrary/catalog/marc/parse.py:767: in read_edition
+    v = func(rec)
+openlibrary/catalog/marc/parse.py:371: in read_publisher
+    contents = f.get_contents(['a', 'b'])
+E   AttributeError: 'NoneType' object has no attribute 'get_contents'
+
+The same failure (the same line of code and the same kind of error) in 4 more test(s). Each with the first line of its error:
+- test_linked_title: AttributeError: 'NoneType' object has no attribute 'get_contents'
+- test_subtitle_from_linked_field_when_245_has_no_b: AttributeError: 'NoneType' object has no attribute 'get_contents'
+- test_other_titles_combined_with_246_and_740: AttributeError: 'NoneType' object has no attribute 'get_contents'
+- test_multiple_linkages_resolved_independently: AttributeError: 'NoneType' object has no attribute 'get_contents'
+
+_________________________ test_nybc200247_linked_title _________________________
+openlibrary/catalog/marc/tests/test_marc_xml_linkage.py:206: in test_nybc200247_linked_title
+    assert has_hebrew(edition['title'])
+E   AssertionError: assert False
+E    +  where False = has_hebrew('Tsum hundertsṭn geboyrnṭog fun Shimon Dubnoṿ')
+
+________________________ test_nybc200247_linked_author _________________________
+openlibrary/catalog/marc/tests/test_marc_xml_linkage.py:217: in test_nybc200247_linked_author
+    assert [AUTHOR_HEB] in alt_names
+E   AssertionError: assert ['דובנאוו, שמעון'] in []
+
+The test can be wrong as well as the code. For each of them decide which it is. If the code is wrong, write the edit blocks that fix the code. If the test is wrong, say so in one sentence and change nothing for it. Do not edit the test file.
+
+Do not edit test files. The SEARCH text of a block must match the file as it is now. If nothing needs fixing, write no edit blocks.
+
+To delete a file, write one line outside any block:
+DELETE: path/from/repository/root
+
+## A second look
+
+This is a second look at your own work, with the code as it stands now. Nothing has to change. If your changes already do everything the task asks for, say so in one sentence and write no edit blocks.
+
+If something the task asks for is not done yet, or only in part, finish it now.
+
+If you left something out because you were not shown the code for it, do not guess that code: name it, as described below.
+
+If you need to see code that is not shown above, to finish the task or to fix a failure, do not guess it. End your answer with one line for each thing you need, in one of these forms, with nothing else on the line:
+NEED FILE: path/from/repository/root
+NEED NAME: exact_name
+NEED NAME: exact_name in path/from/repository/root
+NEED SEARCH: a few words saying which code you need
+FILE gives you that file whole, as it is now. NAME gives you the whole definition of the function, class or method with exactly that name. Use SEARCH only when you know neither the file nor the name. You will get one more turn with that code. Ask only for what you will use.

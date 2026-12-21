@@ -1,0 +1,279 @@
+diff --git a/src/database/mongo/hash.js b/src/database/mongo/hash.js
+index 732a3e2..79ee0b0 100644
+--- a/src/database/mongo/hash.js
++++ b/src/database/mongo/hash.js
+@@ -261,4 +261,78 @@ module.exports = function (module) {
+ 			throw err;
+ 		}
+ 	};
++
++	function getDuplicateKeyFailures(err, ops) {
++		if (!err) {
++			return null;
++		}
++		let writeErrors = [];
++		if (err.result && typeof err.result.getWriteErrors === 'function') {
++			writeErrors = err.result.getWriteErrors() || [];
++		} else if (err.writeErrors) {
++			writeErrors = [].concat(err.writeErrors);
++		}
++		if (!writeErrors.length) {
++			return null;
++		}
++		const allDuplicates = writeErrors.every(
++			e => e && e.code === 11000 && typeof e.index === 'number' && ops[e.index]
++		);
++		if (!allDuplicates) {
++			return null;
++		}
++		return writeErrors.map(e => ops[e.index]);
++	}
++
++	async function executeIncrBulk(ops) {
++		const bulk = module.client.collection('objects').initializeUnorderedBulkOp();
++		ops.forEach((op) => {
++			bulk.find({ _key: op.key }).upsert().updateOne({ $inc: op.increment });
++		});
++		try {
++			await bulk.execute();
++		} catch (err) {
++			// only retry the operations that failed due to a duplicate key race on upsert,
++			// successful operations must not be applied twice
++			const failed = getDuplicateKeyFailures(err, ops);
++			if (failed && failed.length) {
++				return await executeIncrBulk(failed);
++			}
++			throw err;
++		}
++	}
++
++	module.incrObjectFieldByBulk = async function (data) {
++		if (!Array.isArray(data) || !data.length) {
++			return;
++		}
++
++		const ops = [];
++		data.forEach((item) => {
++			if (!Array.isArray(item) || !item[0] || !item[1] || typeof item[1] !== 'object') {
++				return;
++			}
++			const increment = {};
++			for (const [field, value] of Object.entries(item[1])) {
++				const parsed = parseInt(value, 10);
++				if (field !== '' && !isNaN(parsed)) {
++					increment[helpers.fieldToString(field)] = parsed;
++				}
++			}
++			if (!Object.keys(increment).length) {
++				return;
++			}
++			ops.push({ key: item[0], increment: increment });
++		});
++
++		if (!ops.length) {
++			return;
++		}
++
++		try {
++			await executeIncrBulk(ops);
++		} finally {
++			cache.del(ops.map(op => op.key));
++		}
++	};
+ };
+diff --git a/src/database/postgres/hash.js b/src/database/postgres/hash.js
+index 519a8e6..44bab4c 100644
+--- a/src/database/postgres/hash.js
++++ b/src/database/postgres/hash.js
+@@ -372,4 +372,44 @@ RETURNING ("data"->>$2::TEXT)::NUMERIC v`,
+ 			return Array.isArray(key) ? res.rows.map(r => parseFloat(r.v)) : parseFloat(res.rows[0].v);
+ 		});
+ 	};
++
++	module.incrObjectFieldByBulk = async function (data) {
++		if (!Array.isArray(data) || !data.length) {
++			return;
++		}
++
++		const ops = [];
++		data.forEach((item) => {
++			if (!Array.isArray(item) || !item[0] || !item[1] || typeof item[1] !== 'object') {
++				return;
++			}
++			for (const [field, value] of Object.entries(item[1])) {
++				const parsed = parseInt(value, 10);
++				if (field !== '' && !isNaN(parsed)) {
++					ops.push([item[0], field, parsed]);
++				}
++			}
++		});
++		if (!ops.length) {
++			return;
++		}
++
++		const keys = Array.from(new Set(ops.map(op => op[0])));
++
++		await module.transaction(async (client) => {
++			await helpers.ensureLegacyObjectsType(client, keys, 'hash');
++			for (const [key, field, value] of ops) {
++				// eslint-disable-next-line no-await-in-loop
++				await client.query({
++					name: 'incrObjectFieldByBulk',
++					text: `
++INSERT INTO "legacy_hash" ("_key", "data")
++VALUES ($1::TEXT, jsonb_build_object($2::TEXT, $3::NUMERIC))
++ON CONFLICT ("_key")
++DO UPDATE SET "data" = jsonb_set("legacy_hash"."data", ARRAY[$2::TEXT], to_jsonb(COALESCE(("legacy_hash"."data"->>$2::TEXT)::NUMERIC, 0) + $3::NUMERIC))`,
++					values: [key, field, value],
++				});
++			}
++		});
++	};
+ };
+diff --git a/src/database/redis/hash.js b/src/database/redis/hash.js
+index 1afdccd..121e8f5 100644
+--- a/src/database/redis/hash.js
++++ b/src/database/redis/hash.js
+@@ -219,4 +219,30 @@ module.exports = function (module) {
+ 		cache.del(key);
+ 		return Array.isArray(result) ? result.map(value => parseInt(value, 10)) : parseInt(result, 10);
+ 	};
++
++	module.incrObjectFieldByBulk = async function (data) {
++		if (!Array.isArray(data) || !data.length) {
++			return;
++		}
++
++		const batch = module.client.batch();
++		let hasOps = false;
++		data.forEach((item) => {
++			if (!Array.isArray(item) || !item[0] || !item[1] || typeof item[1] !== 'object') {
++				return;
++			}
++			for (const [field, value] of Object.entries(item[1])) {
++				const parsed = parseInt(value, 10);
++				if (field !== '' && !isNaN(parsed)) {
++					batch.hincrby(item[0], field, parsed);
++					hasOps = true;
++				}
++			}
++		});
++		if (!hasOps) {
++			return;
++		}
++		await helpers.execBatch(batch);
++		cache.del(data.filter(item => Array.isArray(item) && item[0]).map(item => item[0]));
++	};
+ };
+diff --git a/test/database-incr-bulk.js b/test/database-incr-bulk.js
+new file mode 100644
+index 0000000..61dfdaa
+--- /dev/null
++++ b/test/database-incr-bulk.js
+@@ -0,0 +1,106 @@
++'use strict';
++
++const assert = require('assert');
++
++const db = require('./mocks/databasemock');
++
++describe('Hash methods - incrObjectFieldByBulk()', () => {
++	before(async () => {
++		await db.setObject('incrBulkTestObject1', { age: 100 });
++		await db.setObject('incrBulkTestObject3', { score: 10, other: 'foo' });
++	});
++
++	it('should do nothing and not error if data is not an array or is empty', async () => {
++		assert.strictEqual(await db.incrObjectFieldByBulk(), undefined);
++		assert.strictEqual(await db.incrObjectFieldByBulk(null), undefined);
++		assert.strictEqual(await db.incrObjectFieldByBulk([]), undefined);
++		assert.strictEqual(await db.incrObjectFieldByBulk('incrBulkNotAnArray'), undefined);
++		assert.strictEqual(await db.exists('incrBulkNotAnArray'), false);
++	});
++
++	it('should increment multiple fields of the same object in a single call and return nothing', async () => {
++		const result = await db.incrObjectFieldByBulk([
++			['incrBulkTestObject1', { age: 5, newField: 10 }],
++		]);
++		assert.strictEqual(result, undefined);
++		const data = await db.getObject('incrBulkTestObject1');
++		assert.strictEqual(parseInt(data.age, 10), 105);
++		assert.strictEqual(parseInt(data.newField, 10), 10);
++	});
++
++	it('should increment fields across multiple objects and create missing objects', async () => {
++		assert.strictEqual(await db.exists('incrBulkTestObject2'), false);
++		await db.incrObjectFieldByBulk([
++			['incrBulkTestObject1', { age: 1 }],
++			['incrBulkTestObject2', { a: 1, b: -2 }],
++		]);
++		assert.strictEqual(await db.exists('incrBulkTestObject2'), true);
++		const data = await db.getObjects(['incrBulkTestObject1', 'incrBulkTestObject2']);
++		assert.strictEqual(parseInt(data[0].age, 10), 106);
++		assert.strictEqual(parseInt(data[0].newField, 10), 10);
++		assert.strictEqual(parseInt(data[1].a, 10), 1);
++		assert.strictEqual(parseInt(data[1].b, 10), -2);
++	});
++
++	it('should support negative increments and initialize missing fields to 0', async () => {
++		await db.incrObjectFieldByBulk([
++			['incrBulkTestObject3', { score: -3, missing: -7 }],
++		]);
++		const data = await db.getObject('incrBulkTestObject3');
++		assert.strictEqual(parseInt(data.score, 10), 7);
++		assert.strictEqual(parseInt(data.missing, 10), -7);
++		assert.strictEqual(data.other, 'foo');
++	});
++
++	it('should work for field names with "." in them', async () => {
++		await db.incrObjectFieldByBulk([
++			['incrBulkDotObject', { 'my.dot.field': 3 }],
++		]);
++		await db.incrObjectFieldByBulk([
++			['incrBulkDotObject', { 'my.dot.field': 2 }],
++		]);
++		const data = await db.getObject('incrBulkDotObject');
++		assert.strictEqual(parseInt(data['my.dot.field'], 10), 5);
++		const keys = await db.getObjectKeys('incrBulkDotObject');
++		assert.deepStrictEqual(keys, ['my.dot.field']);
++		const value = await db.getObjectField('incrBulkDotObject', 'my.dot.field');
++		assert.strictEqual(parseInt(value, 10), 5);
++	});
++
++	it('should invalidate cache so values read immediately after reflect the update', async () => {
++		await db.setObject('incrBulkCacheObject1', { count: 1 });
++		await db.setObject('incrBulkCacheObject2', { count: 20 });
++		// read once to populate any cache
++		const before = await db.getObjects(['incrBulkCacheObject1', 'incrBulkCacheObject2']);
++		assert.strictEqual(parseInt(before[0].count, 10), 1);
++		assert.strictEqual(parseInt(before[1].count, 10), 20);
++		const beforeField = await db.getObjectField('incrBulkCacheObject1', 'count');
++		assert.strictEqual(parseInt(beforeField, 10), 1);
++
++		await db.incrObjectFieldByBulk([
++			['incrBulkCacheObject1', { count: 2 }],
++			['incrBulkCacheObject2', { count: -5 }],
++		]);
++
++		const after = await db.getObjects(['incrBulkCacheObject1', 'incrBulkCacheObject2']);
++		assert.strictEqual(parseInt(after[0].count, 10), 3);
++		assert.strictEqual(parseInt(after[1].count, 10), 15);
++		const afterField = await db.getObjectField('incrBulkCacheObject1', 'count');
++		assert.strictEqual(parseInt(afterField, 10), 3);
++		const afterFields = await db.getObjectFields('incrBulkCacheObject2', ['count']);
++		assert.strictEqual(parseInt(afterFields.count, 10), 15);
++	});
++
++	it('should not lose increments when concurrent operations touch the same field', async () => {
++		await db.setObject('incrBulkConcurrentObject', { count: 0 });
++		const calls = [];
++		for (let i = 0; i < 5; i++) {
++			calls.push(db.incrObjectFieldByBulk([
++				['incrBulkConcurrentObject', { count: 1 }],
++			]));
++		}
++		await Promise.all(calls);
++		const value = await db.getObjectField('incrBulkConcurrentObject', 'count');
++		assert.strictEqual(parseInt(value, 10), 5);
++	});
++});

@@ -1,0 +1,557 @@
+diff --git a/src/DeviceListener.ts b/src/DeviceListener.ts
+index ef34746..aa67142 100644
+--- a/src/DeviceListener.ts
++++ b/src/DeviceListener.ts
+@@ -149,10 +149,44 @@ export default class DeviceListener {
+         this.recheck();
+     }
+ 
+-    private ensureDeviceIdsAtStartPopulated(): void {
++    /**
++     * Get the device IDs of the current user's devices, as reported by the crypto layer.
++     * Returns an empty set if crypto is unavailable or there is no entry for our user.
++     */
++    private async getDeviceIds(): Promise<Set<string>> {
++        return (await this.fetchDeviceIds()) ?? new Set<string>();
++    }
++
++    /**
++     * Fetch the device IDs of the current user's devices from the crypto layer.
++     * Returns an empty set if crypto is unavailable or there is no entry for our user,
++     * and null if fetching the device list failed.
++     */
++    private async fetchDeviceIds(): Promise<Set<string> | null> {
++        const cli = MatrixClientPeg.get();
++        const crypto = cli?.getCrypto();
++        if (!crypto) return new Set<string>();
++        const userId = cli.getUserId();
++        if (!userId) return new Set<string>();
++        try {
++            const devices = await crypto.getUserDeviceInfo([userId]);
++            const userDevices = devices?.get(userId);
++            if (!userDevices) return new Set<string>();
++            return new Set<string>(userDevices.keys());
++        } catch (e) {
++            logger.warn("Failed to fetch the device list for the current user", e);
++            return null;
++        }
++    }
++
++    private async ensureDeviceIdsAtStartPopulated(): Promise<void> {
+         if (this.ourDeviceIdsAtStart === null) {
+-            const cli = MatrixClientPeg.get();
+-            this.ourDeviceIdsAtStart = new Set(cli.getStoredDevicesForUser(cli.getUserId()!).map((d) => d.deviceId));
++            const deviceIds = await this.fetchDeviceIds();
++            // don't record a snapshot if fetching failed; we'll retry on the next check.
++            // Also, another call may have populated it while we were waiting.
++            if (deviceIds !== null && this.ourDeviceIdsAtStart === null) {
++                this.ourDeviceIdsAtStart = deviceIds;
++            }
+         }
+     }
+ 
+@@ -163,7 +197,7 @@ export default class DeviceListener {
+         if (initialFetch) return;
+ 
+         const myUserId = MatrixClientPeg.get().getUserId()!;
+-        if (users.includes(myUserId)) this.ensureDeviceIdsAtStartPopulated();
++        if (users.includes(myUserId)) await this.ensureDeviceIdsAtStartPopulated();
+ 
+         // No need to do a recheck here: we just need to get a snapshot of our devices
+         // before we download any new ones.
+@@ -299,7 +333,7 @@ export default class DeviceListener {
+ 
+         // This needs to be done after awaiting on downloadKeys() above, so
+         // we make sure we get the devices after the fetch is done.
+-        this.ensureDeviceIdsAtStartPopulated();
++        await this.ensureDeviceIdsAtStartPopulated();
+ 
+         // Unverified devices that were there last time the app ran
+         // (technically could just be a boolean: we don't actually
+@@ -319,18 +353,17 @@ export default class DeviceListener {
+         // as long as cross-signing isn't ready,
+         // you can't see or dismiss any device toasts
+         if (crossSigningReady) {
+-            const devices = cli.getStoredDevicesForUser(cli.getUserId()!);
+-            for (const device of devices) {
+-                if (device.deviceId === cli.deviceId) continue;
+-
+-                const deviceTrust = await cli
+-                    .getCrypto()!
+-                    .getDeviceVerificationStatus(cli.getUserId()!, device.deviceId!);
+-                if (!deviceTrust?.crossSigningVerified && !this.dismissed.has(device.deviceId)) {
+-                    if (this.ourDeviceIdsAtStart?.has(device.deviceId)) {
+-                        oldUnverifiedDeviceIds.add(device.deviceId);
++            const deviceIds = await this.getDeviceIds();
++            for (const deviceId of deviceIds) {
++                if (deviceId === cli.deviceId) continue;
++                if (this.dismissed.has(deviceId)) continue;
++
++                const deviceTrust = await cli.getCrypto()?.getDeviceVerificationStatus(cli.getUserId()!, deviceId);
++                if (!deviceTrust?.crossSigningVerified) {
++                    if (this.ourDeviceIdsAtStart?.has(deviceId)) {
++                        oldUnverifiedDeviceIds.add(deviceId);
+                     } else {
+-                        newUnverifiedDeviceIds.add(device.deviceId);
++                        newUnverifiedDeviceIds.add(deviceId);
+                     }
+                 }
+             }
+diff --git a/test/DeviceListener-sessions-test.ts b/test/DeviceListener-sessions-test.ts
+new file mode 100644
+index 0000000..13e2755
+--- /dev/null
++++ b/test/DeviceListener-sessions-test.ts
+@@ -0,0 +1,452 @@
++/*
++Copyright 2023 The Matrix.org Foundation C.I.C.
++
++Licensed under the Apache License, Version 2.0 (the "License");
++you may not use this file except in compliance with the License.
++You may obtain a copy of the License at
++
++    http://www.apache.org/licenses/LICENSE-2.0
++
++Unless required by applicable law or agreed to in writing, software
++distributed under the License is distributed on an "AS IS" BASIS,
++WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++See the License for the specific language governing permissions and
++limitations under the License.
++*/
++
++import { Mocked, mocked } from "jest-mock";
++import { MatrixClient, DeviceVerificationStatus, CryptoApi } from "matrix-js-sdk/src/matrix";
++import { DeviceInfo } from "matrix-js-sdk/src/crypto/deviceinfo";
++import { CryptoEvent } from "matrix-js-sdk/src/crypto";
++
++import DeviceListener from "../src/DeviceListener";
++import { MatrixClientPeg } from "../src/MatrixClientPeg";
++import * as SetupEncryptionToast from "../src/toasts/SetupEncryptionToast";
++import * as UnverifiedSessionToast from "../src/toasts/UnverifiedSessionToast";
++import * as BulkUnverifiedSessionsToast from "../src/toasts/BulkUnverifiedSessionsToast";
++import SettingsStore from "../src/settings/SettingsStore";
++import { flushPromises, getMockClientWithEventEmitter, mockPlatformPeg } from "./test-utils";
++import { UIFeature } from "../src/settings/UIFeature";
++import { isBulkUnverifiedDeviceReminderSnoozed } from "../src/utils/device/snoozeBulkUnverifiedDeviceReminder";
++
++// don't litter test console with logs
++jest.mock("matrix-js-sdk/src/logger");
++
++jest.mock("../src/dispatcher/dispatcher", () => ({
++    dispatch: jest.fn(),
++    register: jest.fn(),
++}));
++
++jest.mock("../src/SecurityManager", () => ({
++    isSecretStorageBeingAccessed: jest.fn(),
++    accessSecretStorage: jest.fn(),
++}));
++
++jest.mock("../src/utils/device/snoozeBulkUnverifiedDeviceReminder", () => ({
++    isBulkUnverifiedDeviceReminderSnoozed: jest.fn(),
++}));
++
++const userId = "@user:server";
++const otherUserId = "@other:server";
++const currentDeviceId = "my-device";
++
++const deviceTrustVerified = new DeviceVerificationStatus({ crossSigningVerified: true });
++const deviceTrustUnverified = new DeviceVerificationStatus({});
++
++type DeviceMapLike = Map<string, Map<string, unknown>>;
++
++describe("DeviceListener sessions from the crypto user-device API", () => {
++    let mockClient: Mocked<MatrixClient>;
++    let mockCrypto: Mocked<CryptoApi>;
++    let instance: DeviceListener | undefined;
++
++    // device ids reported for our own user by getUserDeviceInfo; null means no entry for our user
++    let reportedDeviceIds: string[] | null;
++    // device ids reporting cross-signing verification
++    let verifiedDeviceIds: Set<string>;
++    // device ids with no verification status at all
++    let unknownStatusDeviceIds: Set<string>;
++
++    const buildDeviceMap = (): DeviceMapLike => {
++        const result: DeviceMapLike = new Map();
++        // another user's unverified device, which must never be considered
++        result.set(
++            otherUserId,
++            new Map<string, unknown>([["other-device", { deviceId: "other-device", userId: otherUserId }]]),
++        );
++        if (reportedDeviceIds !== null) {
++            result.set(
++                userId,
++                new Map<string, unknown>(reportedDeviceIds.map((id): [string, unknown] => [id, { deviceId: id, userId }])),
++            );
++        }
++        return result;
++    };
++
++    let getUserDeviceInfoImpl: () => Promise<DeviceMapLike>;
++
++    beforeEach(() => {
++        jest.resetAllMocks();
++
++        jest.spyOn(SetupEncryptionToast, "showToast").mockImplementation(() => {});
++        jest.spyOn(SetupEncryptionToast, "hideToast").mockImplementation(() => {});
++        jest.spyOn(BulkUnverifiedSessionsToast, "showToast").mockImplementation(() => {});
++        jest.spyOn(BulkUnverifiedSessionsToast, "hideToast").mockImplementation(() => {});
++        jest.spyOn(UnverifiedSessionToast, "showToast").mockResolvedValue(undefined);
++        jest.spyOn(UnverifiedSessionToast, "hideToast").mockImplementation(() => {});
++
++        mockPlatformPeg({
++            getAppVersion: jest.fn().mockResolvedValue("1.2.3"),
++        });
++
++        reportedDeviceIds = [currentDeviceId, "d2", "d3"];
++        verifiedDeviceIds = new Set([currentDeviceId, "d2", "d3"]);
++        unknownStatusDeviceIds = new Set();
++        getUserDeviceInfoImpl = async () => buildDeviceMap();
++
++        mockCrypto = {
++            getDeviceVerificationStatus: jest.fn().mockImplementation(async (_userId: string, deviceId: string) => {
++                if (unknownStatusDeviceIds.has(deviceId)) return null;
++                return verifiedDeviceIds.has(deviceId) ? deviceTrustVerified : deviceTrustUnverified;
++            }),
++            getUserDeviceInfo: jest.fn().mockImplementation(() => getUserDeviceInfoImpl()),
++        } as unknown as Mocked<CryptoApi>;
++
++        mockClient = getMockClientWithEventEmitter({
++            isGuest: jest.fn(),
++            getUserId: jest.fn().mockReturnValue(userId),
++            getKeyBackupVersion: jest.fn().mockResolvedValue(undefined),
++            getRooms: jest.fn().mockReturnValue([]),
++            isVersionSupported: jest.fn().mockResolvedValue(true),
++            isCrossSigningReady: jest.fn().mockResolvedValue(true),
++            isSecretStorageReady: jest.fn().mockResolvedValue(true),
++            isCryptoEnabled: jest.fn().mockReturnValue(true),
++            isInitialSyncComplete: jest.fn().mockReturnValue(true),
++            getKeyBackupEnabled: jest.fn(),
++            // legacy source: contains an unverified device that must never be considered
++            getStoredDevicesForUser: jest.fn().mockReturnValue([new DeviceInfo("legacy-device")]),
++            getCrossSigningId: jest.fn(),
++            getStoredCrossSigningForUser: jest.fn(),
++            waitForClientWellKnown: jest.fn(),
++            downloadKeys: jest.fn(),
++            isRoomEncrypted: jest.fn(),
++            getClientWellKnown: jest.fn(),
++            getDeviceId: jest.fn().mockReturnValue(currentDeviceId),
++            setAccountData: jest.fn(),
++            getAccountData: jest.fn(),
++            deleteAccountData: jest.fn(),
++            getCrypto: jest.fn().mockReturnValue(mockCrypto),
++        });
++        mockClient.deviceId = currentDeviceId;
++        jest.spyOn(MatrixClientPeg, "get").mockReturnValue(mockClient);
++        jest.spyOn(SettingsStore, "getValue").mockImplementation(
++            (settingName) => settingName === UIFeature.BulkUnverifiedSessionsReminder,
++        );
++        mocked(isBulkUnverifiedDeviceReminderSnoozed).mockReturnValue(false);
++    });
++
++    afterEach(() => {
++        instance?.stop();
++        instance = undefined;
++    });
++
++    const createAndStart = async (): Promise<DeviceListener> => {
++        instance = new DeviceListener();
++        instance.start();
++        await flushPromises();
++        return instance;
++    };
++
++    const emitDevicesUpdated = async (users: string[]): Promise<void> => {
++        mockClient.emit(CryptoEvent.DevicesUpdated, users, false);
++        await flushPromises();
++    };
++
++    describe("source of the session list", () => {
++        it("reads the current user's sessions from getUserDeviceInfo and never from stored devices", async () => {
++            verifiedDeviceIds = new Set([currentDeviceId, "d2"]);
++            await createAndStart();
++
++            expect(mockCrypto.getUserDeviceInfo).toHaveBeenCalled();
++            expect(mockCrypto.getUserDeviceInfo.mock.calls.some(([users]) => users.includes(userId))).toBe(true);
++            expect(mockClient.getStoredDevicesForUser).not.toHaveBeenCalled();
++
++            expect(BulkUnverifiedSessionsToast.showToast).toHaveBeenCalledWith(new Set<string>(["d3"]));
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalledWith(
++                expect.objectContaining({ has: expect.any(Function) }) &&
++                    new Set<string>(["d3", "legacy-device"]),
++            );
++        });
++
++        it("treats a missing entry for the current user as an empty set", async () => {
++            reportedDeviceIds = null;
++            await createAndStart();
++
++            expect(BulkUnverifiedSessionsToast.hideToast).toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalled();
++            expect(mockClient.getStoredDevicesForUser).not.toHaveBeenCalled();
++        });
++
++        it("treats unavailable crypto as an empty set", async () => {
++            mockClient.getCrypto.mockReturnValue(undefined);
++            await createAndStart();
++
++            expect(BulkUnverifiedSessionsToast.hideToast).toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalled();
++            expect(mockClient.getStoredDevicesForUser).not.toHaveBeenCalled();
++        });
++
++        it("waits for the session list to be obtained before classifying", async () => {
++            verifiedDeviceIds = new Set([currentDeviceId, "d2"]);
++            const pending: Array<() => void> = [];
++            getUserDeviceInfoImpl = () =>
++                new Promise<DeviceMapLike>((resolve) => {
++                    const map = buildDeviceMap();
++                    pending.push(() => resolve(map));
++                });
++
++            await createAndStart();
++
++            // the read has not completed yet, so nothing may be classified yet
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.hideToast).not.toHaveBeenCalled();
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalled();
++
++            let rounds = 0;
++            while (pending.length > 0 && rounds++ < 10) {
++                pending.shift()!();
++                await flushPromises();
++            }
++
++            expect(BulkUnverifiedSessionsToast.showToast).toHaveBeenCalledWith(new Set<string>(["d3"]));
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalled();
++        });
++    });
++
++    describe("bulk unverified sessions toast", () => {
++        it("shows toast covering exactly the pre-existing unverified sessions", async () => {
++            verifiedDeviceIds = new Set([currentDeviceId]);
++            await createAndStart();
++
++            expect(BulkUnverifiedSessionsToast.showToast).toHaveBeenCalledWith(new Set<string>(["d2", "d3"]));
++            expect(BulkUnverifiedSessionsToast.hideToast).not.toHaveBeenCalled();
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalled();
++        });
++
++        it("treats a session with no verification status as unverified", async () => {
++            verifiedDeviceIds = new Set([currentDeviceId, "d2"]);
++            unknownStatusDeviceIds = new Set(["d3"]);
++            await createAndStart();
++
++            expect(BulkUnverifiedSessionsToast.showToast).toHaveBeenCalledWith(new Set<string>(["d3"]));
++        });
++
++        it("hides toast when every session present at start is verified", async () => {
++            await createAndStart();
++
++            expect(BulkUnverifiedSessionsToast.hideToast).toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++        });
++
++        it("hides toast when there are no other sessions", async () => {
++            reportedDeviceIds = [currentDeviceId];
++            await createAndStart();
++
++            expect(BulkUnverifiedSessionsToast.hideToast).toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++        });
++
++        it("hides toast when the bulk reminder feature is disabled", async () => {
++            jest.spyOn(SettingsStore, "getValue").mockReturnValue(false);
++            verifiedDeviceIds = new Set([currentDeviceId, "d2"]);
++            await createAndStart();
++
++            expect(BulkUnverifiedSessionsToast.hideToast).toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++        });
++
++        it("hides toast when the current session is unverified", async () => {
++            verifiedDeviceIds = new Set(["d2"]);
++            await createAndStart();
++
++            expect(BulkUnverifiedSessionsToast.hideToast).toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++        });
++
++        it("hides toast when the reminder is snoozed", async () => {
++            mocked(isBulkUnverifiedDeviceReminderSnoozed).mockReturnValue(true);
++            verifiedDeviceIds = new Set([currentDeviceId, "d2"]);
++            await createAndStart();
++
++            expect(BulkUnverifiedSessionsToast.hideToast).toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++        });
++
++        it("hides toast when the pre-existing unverified sessions have been dismissed", async () => {
++            verifiedDeviceIds = new Set([currentDeviceId]);
++            const listener = await createAndStart();
++            expect(BulkUnverifiedSessionsToast.showToast).toHaveBeenCalledWith(new Set<string>(["d2", "d3"]));
++
++            await listener.dismissUnverifiedSessions(["d2", "d3"]);
++            await flushPromises();
++
++            expect(BulkUnverifiedSessionsToast.hideToast).toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.showToast).toHaveBeenCalledTimes(1);
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalled();
++        });
++
++        it("hides toast and does not classify anything when cross-signing is not ready", async () => {
++            mockClient.isCrossSigningReady.mockResolvedValue(false);
++            verifiedDeviceIds = new Set();
++            await createAndStart();
++
++            expect(BulkUnverifiedSessionsToast.hideToast).toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalled();
++        });
++    });
++
++    describe("sessions added after start", () => {
++        it("does not show the bulk toast for a session added later, but shows an individual toast", async () => {
++            reportedDeviceIds = [currentDeviceId, "d2"];
++            verifiedDeviceIds = new Set([currentDeviceId, "d2"]);
++            await createAndStart();
++            expect(BulkUnverifiedSessionsToast.hideToast).toHaveBeenCalled();
++
++            reportedDeviceIds = [currentDeviceId, "d2", "d3"];
++            await emitDevicesUpdated([userId]);
++
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.hideToast).toHaveBeenCalledTimes(2);
++            expect(UnverifiedSessionToast.showToast).toHaveBeenCalledWith("d3");
++        });
++
++        it("does not change the bulk toast when a session is added later", async () => {
++            reportedDeviceIds = [currentDeviceId, "d2"];
++            verifiedDeviceIds = new Set([currentDeviceId]);
++            await createAndStart();
++            expect(BulkUnverifiedSessionsToast.showToast).toHaveBeenCalledWith(new Set<string>(["d2"]));
++
++            reportedDeviceIds = [currentDeviceId, "d2", "d3"];
++            await emitDevicesUpdated([userId]);
++
++            const calls = mocked(BulkUnverifiedSessionsToast.showToast).mock.calls;
++            expect(calls.length).toBeGreaterThan(0);
++            for (const call of calls) {
++                expect(call[0]).toEqual(new Set<string>(["d2"]));
++            }
++            expect(UnverifiedSessionToast.showToast).toHaveBeenCalledWith("d3");
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalledWith("d2");
++        });
++
++        it("hides an individual toast once the session is dismissed", async () => {
++            reportedDeviceIds = [currentDeviceId];
++            verifiedDeviceIds = new Set([currentDeviceId]);
++            const listener = await createAndStart();
++
++            reportedDeviceIds = [currentDeviceId, "d3"];
++            await emitDevicesUpdated([userId]);
++            expect(UnverifiedSessionToast.showToast).toHaveBeenCalledWith("d3");
++
++            await listener.dismissUnverifiedSessions(["d3"]);
++            await flushPromises();
++
++            expect(UnverifiedSessionToast.hideToast).toHaveBeenCalledWith("d3");
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++        });
++
++        it("hides individual toasts when cross-signing becomes not ready", async () => {
++            reportedDeviceIds = [currentDeviceId, "d2"];
++            verifiedDeviceIds = new Set([currentDeviceId, "d2"]);
++            await createAndStart();
++
++            reportedDeviceIds = [currentDeviceId, "d2", "d3"];
++            await emitDevicesUpdated([userId]);
++            expect(UnverifiedSessionToast.showToast).toHaveBeenCalledWith("d3");
++            mocked(UnverifiedSessionToast.showToast).mockClear();
++            mocked(BulkUnverifiedSessionsToast.hideToast).mockClear();
++
++            mockClient.isCrossSigningReady.mockResolvedValue(false);
++            await emitDevicesUpdated([userId]);
++
++            expect(UnverifiedSessionToast.hideToast).toHaveBeenCalledWith("d3");
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.hideToast).toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++        });
++
++        it("does not re-evaluate when a device update does not report the current user", async () => {
++            verifiedDeviceIds = new Set([currentDeviceId, "d2", "d3"]);
++            await createAndStart();
++
++            mocked(BulkUnverifiedSessionsToast.hideToast).mockClear();
++            mocked(BulkUnverifiedSessionsToast.showToast).mockClear();
++            mockCrypto.getDeviceVerificationStatus.mockClear();
++
++            reportedDeviceIds = [currentDeviceId, "d2", "d3", "d4"];
++            await emitDevicesUpdated([otherUserId]);
++
++            expect(mockCrypto.getDeviceVerificationStatus).not.toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.hideToast).not.toHaveBeenCalled();
++            expect(BulkUnverifiedSessionsToast.showToast).not.toHaveBeenCalled();
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalled();
++        });
++    });
++
++    describe("recording sessions present at start on device updates", () => {
++        it("records the sessions present when a device update for the current user is about to happen", async () => {
++            mockClient.isInitialSyncComplete.mockReturnValue(false);
++            reportedDeviceIds = [currentDeviceId, "d2"];
++            verifiedDeviceIds = new Set([currentDeviceId]);
++            await createAndStart();
++
++            mockClient.emit(CryptoEvent.WillUpdateDevices, [userId], false);
++            await flushPromises();
++
++            reportedDeviceIds = [currentDeviceId, "d2", "d3"];
++            mockClient.isInitialSyncComplete.mockReturnValue(true);
++            await emitDevicesUpdated([userId]);
++
++            expect(BulkUnverifiedSessionsToast.showToast).toHaveBeenCalledWith(new Set<string>(["d2"]));
++            expect(UnverifiedSessionToast.showToast).toHaveBeenCalledWith("d3");
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalledWith("d2");
++            expect(mockClient.getStoredDevicesForUser).not.toHaveBeenCalled();
++        });
++
++        it("does not record the sessions on a device update for another user", async () => {
++            mockClient.isInitialSyncComplete.mockReturnValue(false);
++            reportedDeviceIds = [currentDeviceId, "d2"];
++            verifiedDeviceIds = new Set([currentDeviceId]);
++            await createAndStart();
++
++            mockClient.emit(CryptoEvent.WillUpdateDevices, [otherUserId], false);
++            await flushPromises();
++
++            reportedDeviceIds = [currentDeviceId, "d2", "d3"];
++            mockClient.isInitialSyncComplete.mockReturnValue(true);
++            await emitDevicesUpdated([userId]);
++
++            expect(BulkUnverifiedSessionsToast.showToast).toHaveBeenCalledWith(new Set<string>(["d2", "d3"]));
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalled();
++        });
++
++        it("does not record the sessions on the initial fetch", async () => {
++            mockClient.isInitialSyncComplete.mockReturnValue(false);
++            reportedDeviceIds = [currentDeviceId, "d2"];
++            verifiedDeviceIds = new Set([currentDeviceId]);
++            await createAndStart();
++
++            mockClient.emit(CryptoEvent.WillUpdateDevices, [userId], true);
++            await flushPromises();
++
++            reportedDeviceIds = [currentDeviceId, "d2", "d3"];
++            mockClient.isInitialSyncComplete.mockReturnValue(true);
++            await emitDevicesUpdated([userId]);
++
++            expect(BulkUnverifiedSessionsToast.showToast).toHaveBeenCalledWith(new Set<string>(["d2", "d3"]));
++            expect(UnverifiedSessionToast.showToast).not.toHaveBeenCalled();
++        });
++    });
++});

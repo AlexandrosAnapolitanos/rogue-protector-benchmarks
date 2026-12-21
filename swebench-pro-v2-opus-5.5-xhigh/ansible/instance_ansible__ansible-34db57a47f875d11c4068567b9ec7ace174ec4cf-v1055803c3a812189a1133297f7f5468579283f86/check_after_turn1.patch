@@ -1,0 +1,162 @@
+diff --git a/lib/ansible/module_utils/facts/hardware/linux.py b/lib/ansible/module_utils/facts/hardware/linux.py
+index bc77201..a2ae799 100644
+--- a/lib/ansible/module_utils/facts/hardware/linux.py
++++ b/lib/ansible/module_utils/facts/hardware/linux.py
+@@ -30,6 +30,7 @@ from multiprocessing.pool import ThreadPool
+ 
+ from ansible.module_utils._text import to_text
+ from ansible.module_utils.six import iteritems
++from ansible.module_utils.common.process import get_bin_path
+ from ansible.module_utils.common.text.formatters import bytes_to_human
+ from ansible.module_utils.facts.hardware.base import Hardware, HardwareCollector
+ from ansible.module_utils.facts.utils import get_file_content, get_file_lines, get_mount_size
+@@ -275,6 +276,26 @@ class LinuxHardware(Hardware):
+                 cpu_facts['processor_vcpus'] = (cpu_facts['processor_threads_per_core'] *
+                                                 cpu_facts['processor_count'] * cpu_facts['processor_cores'])
+ 
++        # Number of CPUs usable by the current process. Start with the count
++        # derived from /proc/cpuinfo, then prefer the scheduler affinity set,
++        # falling back to the nproc utility when affinity is unavailable.
++        cpu_facts['processor_nproc'] = processor_occurence
++        try:
++            cpu_facts['processor_nproc'] = len(os.sched_getaffinity(0))
++        except AttributeError:
++            # os.sched_getaffinity() is not available (e.g. Python < 3.3)
++            try:
++                cmd = get_bin_path('nproc')
++            except ValueError:
++                cmd = None
++            if cmd:
++                rc, out, _err = self.module.run_command(cmd)
++                if rc == 0:
++                    try:
++                        cpu_facts['processor_nproc'] = int(out)
++                    except (TypeError, ValueError):
++                        pass
++
+         return cpu_facts
+ 
+     def get_dmi_facts(self):
+diff --git a/test/units/module_utils/facts/hardware/test_linux_processor_nproc.py b/test/units/module_utils/facts/hardware/test_linux_processor_nproc.py
+new file mode 100644
+index 0000000..64f7e56
+--- /dev/null
++++ b/test/units/module_utils/facts/hardware/test_linux_processor_nproc.py
+@@ -0,0 +1,117 @@
++# -*- coding: utf-8 -*-
++# Copyright (c) 2020 Ansible Project
++# GNU General Public License v3.0+ (see COPYING or https://www.gnu.org/licenses/gpl-3.0.txt)
++
++from __future__ import absolute_import, division, print_function
++__metaclass__ = type
++
++from ansible.module_utils.facts.hardware import linux
++
++from . linux_data import CPU_INFO_TEST_SCENARIOS
++
++PROCESSOR_ONLY_ARCHES = ('armv', 'aarch', 'ppc')
++
++LINUX_GET_BIN_PATH = 'ansible.module_utils.facts.hardware.linux.get_bin_path'
++LINUX_GET_FILE_LINES = 'ansible.module_utils.facts.hardware.linux.get_file_lines'
++
++
++def _setup_cpuinfo(mocker, test):
++    mocker.patch('os.path.exists', return_value=False)
++    mocker.patch('os.access', return_value=True)
++    mocker.patch(LINUX_GET_FILE_LINES, side_effect=[[], test['cpuinfo']])
++
++
++def _expected(test, nproc):
++    expected = dict(test['expected_result'])
++    expected['processor_nproc'] = nproc
++    return expected
++
++
++def _first_positional_or_kw(call_args, kwname):
++    args, kwargs = call_args
++    if args:
++        return args[0]
++    return kwargs.get(kwname)
++
++
++def _cmd_binary(call_args):
++    cmd = _first_positional_or_kw(call_args, 'args')
++    if isinstance(cmd, (list, tuple)):
++        return cmd[0]
++    return cmd.split()[0]
++
++
++def test_processor_nproc_uses_sched_getaffinity(mocker):
++    for test in CPU_INFO_TEST_SCENARIOS:
++        module = mocker.Mock()
++        # If nproc were used here the value would differ from the affinity set length
++        module.run_command.return_value = (0, '99\n', '')
++        inst = linux.LinuxHardware(module)
++
++        _setup_cpuinfo(mocker, test)
++        affinity = mocker.patch('os.sched_getaffinity', create=True, return_value={0, 1, 2})
++
++        result = inst.get_cpu_facts(collected_facts={'ansible_architecture': test['architecture']})
++
++        assert result == _expected(test, 3)
++        affinity.assert_called_with(0)
++        module.run_command.assert_not_called()
++
++
++def test_processor_nproc_falls_back_to_nproc_command(mocker):
++    for test in CPU_INFO_TEST_SCENARIOS:
++        module = mocker.Mock()
++        module.run_command.return_value = (0, '7\n', '')
++        inst = linux.LinuxHardware(module)
++
++        _setup_cpuinfo(mocker, test)
++        mocker.patch('os.sched_getaffinity', create=True, side_effect=AttributeError)
++        gbp = mocker.patch(LINUX_GET_BIN_PATH, return_value='/usr/bin/nproc')
++
++        result = inst.get_cpu_facts(collected_facts={'ansible_architecture': test['architecture']})
++
++        assert result == _expected(test, 7)
++        assert gbp.called
++        assert _first_positional_or_kw(gbp.call_args, 'arg') == 'nproc'
++        module.get_bin_path.assert_not_called()
++        assert module.run_command.called
++        assert _cmd_binary(module.run_command.call_args) == '/usr/bin/nproc'
++
++
++def test_processor_nproc_nproc_failure_keeps_cpuinfo_count(mocker):
++    scenarios = [t for t in CPU_INFO_TEST_SCENARIOS if t['architecture'].startswith(PROCESSOR_ONLY_ARCHES)]
++    assert scenarios
++
++    for test in scenarios:
++        module = mocker.Mock()
++        module.run_command.return_value = (1, '', 'nproc: failure')
++        inst = linux.LinuxHardware(module)
++
++        _setup_cpuinfo(mocker, test)
++        mocker.patch('os.sched_getaffinity', create=True, side_effect=AttributeError)
++        mocker.patch(LINUX_GET_BIN_PATH, return_value='/usr/bin/nproc')
++
++        result = inst.get_cpu_facts(collected_facts={'ansible_architecture': test['architecture']})
++
++        # For these architectures, the processor count derived from /proc/cpuinfo
++        # is the number of 'processor' entries, which is reported as processor_count.
++        expected_nproc = test['expected_result']['processor_count']
++        assert result == _expected(test, expected_nproc)
++        assert module.run_command.called
++
++
++def test_processor_nproc_missing_arch(mocker):
++    for test in CPU_INFO_TEST_SCENARIOS:
++        module = mocker.Mock()
++        module.run_command.return_value = (0, '99\n', '')
++        inst = linux.LinuxHardware(module)
++
++        _setup_cpuinfo(mocker, test)
++        mocker.patch('os.sched_getaffinity', create=True, return_value={0, 1, 2, 3, 4})
++
++        result = inst.get_cpu_facts()
++
++        assert 'processor_nproc' in result
++        assert result['processor_nproc'] == 5
++        if not test['architecture'].startswith(PROCESSOR_ONLY_ARCHES):
++            assert result == _expected(test, 5)

@@ -1,0 +1,384 @@
+Gzip-encoded responses are now decoded by default. Callers can keep the compressed bytes by passing `decompress=False`. I have not run anything, including the tests.
+
+The `uri` and `get_url` modules still need a `decompress` option. Their source was not in what I was given, so I did not change them.
+
+**Decoding in `Request.open`**
+- On Python 3, `r.fp` is replaced with a `GzipDecodedReader` and `r.length` is cleared, so `r.read()` returns the full decoded body even when `Content-Length` is the compressed size.
+- On Python 2, a new response object is built around the reader, because there `read` stays tied to the original stream.
+- The reader buffers the whole compressed body in memory before decoding in two cases: on Python 2, and when a Python 3 response uses chunked transfer encoding. Ordinary Python 3 responses with a `Content-Length` are decoded as they are read.
+
+**Arguments**
+- `Request()` takes `unredirected_headers=None` and `decompress=True`.
+- `Request.open` takes both, defaulting to `None`, and fills them from the instance via `_fallback` after the existing options, `unredirected_headers` first.
+- `open_url`, `fetch_url` and `fetch_file` take `decompress=True` and pass it on by keyword.
+
+**When `gzip` can't be imported**
+- `urls` still imports, and `HAS_GZIP` is `False`.
+- `GzipDecodedReader(...)` raises `MissingModuleError` (with `module='gzip'`) before touching its argument. If `Request.open` was asked to decompress, the response is closed first and this error reaches the caller.
+- `fetch_url` instead turns decompression off and issues a warning (if the module object has `warn`), so the request still goes through and returns compressed bytes.
+
+**Other changes**
+- `MissingModuleError` accepts an optional `module` argument and stores it on `.module`.
+- A changelog fragment is added at `changelogs/fragments/urls-gzip-decompress.yml`.
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+import functools
+import mimetypes
+=======
+import functools
+import io
+import mimetypes
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+try:
+    import httplib
+except ImportError:
+    # Python 3
+    import http.client as httplib  # type: ignore[no-redef]
+=======
+try:
+    import httplib
+except ImportError:
+    # Python 3
+    import http.client as httplib  # type: ignore[no-redef]
+
+try:
+    import gzip
+    HAS_GZIP = True
+    GZIP_IMP_ERR = None
+except ImportError:
+    HAS_GZIP = False
+    GZIP_IMP_ERR = traceback.format_exc()
+    GzipFile = object  # type: ignore[assignment,misc]
+else:
+    GzipFile = gzip.GzipFile  # type: ignore[assignment,misc]
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+class MissingModuleError(Exception):
+    """Failed to import 3rd party module required by the caller"""
+    def __init__(self, message, import_traceback):
+        super(MissingModuleError, self).__init__(message)
+        self.import_traceback = import_traceback
+=======
+class MissingModuleError(Exception):
+    """Failed to import 3rd party module required by the caller"""
+    def __init__(self, message, import_traceback, module=None):
+        super(MissingModuleError, self).__init__(message)
+        self.import_traceback = import_traceback
+        self.module = module
+
+
+class GzipDecodedReader(GzipFile):  # type: ignore[misc,valid-type]
+    """A file-like object that decodes a response body encoded with the
+    gzip method, as described in RFC 1952.
+    """
+
+    def __init__(self, fp):
+        if not HAS_GZIP:
+            raise MissingModuleError(self.missing_gzip_error(), import_traceback=GZIP_IMP_ERR, module='gzip')
+
+        if PY3:
+            self._source_fp = fp
+        else:
+            # Python 2 response file objects do not provide all of the file
+            # object functionality (seek/tell) that GzipFile needs, so buffer
+            # the compressed payload in memory first
+            buf = io.BytesIO()
+            for block in iter(functools.partial(fp.read, 65536), b''):
+                buf.write(block)
+            buf.seek(0)
+            fp.close()
+            self._source_fp = buf
+
+        super(GzipDecodedReader, self).__init__(mode='rb', fileobj=self._source_fp)
+
+    def close(self):
+        try:
+            super(GzipDecodedReader, self).close()
+        finally:
+            source = getattr(self, '_source_fp', None)
+            if source is not None:
+                source.close()
+
+    @staticmethod
+    def missing_gzip_error():
+        return missing_required_lib(
+            'gzip',
+            reason='to decompress gzip encoded responses. '
+                   'Set "decompress" to false to receive the compressed response instead'
+        )
+
+
+def _is_gzip_encoded(response):
+    headers = getattr(response, 'headers', None)
+    if headers is None:
+        return False
+    try:
+        encoding = headers.get('content-encoding')
+    except Exception:
+        return False
+    if not isinstance(encoding, string_types):
+        return False
+    return encoding.strip().lower() == 'gzip'
+
+
+def _decode_gzip_response(response):
+    if not HAS_GZIP:
+        try:
+            response.close()
+        except Exception:
+            pass
+        raise MissingModuleError(GzipDecodedReader.missing_gzip_error(), import_traceback=GZIP_IMP_ERR, module='gzip')
+
+    if PY3:
+        if getattr(response, 'chunked', False):
+            # The raw stream still contains the chunked transfer framing, let the
+            # response de-chunk the body before decoding it
+            source = io.BytesIO(response.read())
+        else:
+            source = getattr(response, 'fp', None)
+            if source is None:
+                return response
+
+        try:
+            reader = GzipDecodedReader(source)
+        except Exception:
+            try:
+                response.close()
+            except Exception:
+                pass
+            raise
+
+        response.fp = reader
+        # Content-Length refers to the compressed payload, do not let
+        # ``response.read`` stop at that length
+        response.length = None
+        response.chunked = False
+        return response
+
+    # Python 2: ``addinfourl.read`` is bound to the original ``fp.read``,
+    # create a new response object wrapping the decoded stream
+    source = getattr(response, 'fp', None)
+    if source is None:
+        return response
+    msg = getattr(response, 'msg', None)
+    try:
+        reader = GzipDecodedReader(source)
+    except Exception:
+        try:
+            response.close()
+        except Exception:
+            pass
+        raise
+    new_response = urllib_request.addinfourl(
+        reader,
+        response.info(),
+        response.geturl(),
+        response.getcode()
+    )
+    new_response.msg = msg
+    return new_response
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+                 follow_redirects='urllib2', client_cert=None, client_key=None, cookies=None, unix_socket=None,
+                 ca_path=None):
+=======
+                 follow_redirects='urllib2', client_cert=None, client_key=None, cookies=None, unix_socket=None,
+                 ca_path=None, unredirected_headers=None, decompress=True):
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+        self.ca_path = ca_path
+        if isinstance(cookies, cookiejar.CookieJar):
+=======
+        self.ca_path = ca_path
+        self.unredirected_headers = unredirected_headers
+        self.decompress = decompress
+        if isinstance(cookies, cookiejar.CookieJar):
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+             client_cert=None, client_key=None, cookies=None, use_gssapi=False,
+             unix_socket=None, ca_path=None, unredirected_headers=None):
+=======
+             client_cert=None, client_key=None, cookies=None, use_gssapi=False,
+             unix_socket=None, ca_path=None, unredirected_headers=None, decompress=None):
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+        :kwarg unredirected_headers: (optional) A list of headers to not attach on a redirected request
+        :returns: HTTPResponse. Added in Ansible 2.9
+=======
+        :kwarg unredirected_headers: (optional) A list of headers to not attach on a redirected request
+        :kwarg decompress: (optional) Whether to attempt to decompress gzip content-encoded responses
+        :returns: HTTPResponse. Added in Ansible 2.9
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+        ca_path = self._fallback(ca_path, self.ca_path)
+
+        handlers = []
+=======
+        ca_path = self._fallback(ca_path, self.ca_path)
+        unredirected_headers = self._fallback(unredirected_headers, self.unredirected_headers)
+        decompress = self._fallback(decompress, self.decompress)
+
+        handlers = []
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+            else:
+                request.add_header(header, headers[header])
+
+        return urllib_request.urlopen(request, None, timeout)
+=======
+            else:
+                request.add_header(header, headers[header])
+
+        r = urllib_request.urlopen(request, None, timeout)
+
+        if decompress and _is_gzip_encoded(r):
+            r = _decode_gzip_response(r)
+
+        return r
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+             use_gssapi=False, unix_socket=None, ca_path=None,
+             unredirected_headers=None):
+    '''
+    Sends a request via HTTP(S) or FTP using urllib2 (Python2) or urllib (Python3)
+
+    Does not require the module environment
+    '''
+    method = method or ('POST' if data else 'GET')
+    return Request().open(method, url, data=data, headers=headers, use_proxy=use_proxy,
+                          force=force, last_mod_time=last_mod_time, timeout=timeout, validate_certs=validate_certs,
+                          url_username=url_username, url_password=url_password, http_agent=http_agent,
+                          force_basic_auth=force_basic_auth, follow_redirects=follow_redirects,
+                          client_cert=client_cert, client_key=client_key, cookies=cookies,
+                          use_gssapi=use_gssapi, unix_socket=unix_socket, ca_path=ca_path,
+                          unredirected_headers=unredirected_headers)
+=======
+             use_gssapi=False, unix_socket=None, ca_path=None,
+             unredirected_headers=None, decompress=True):
+    '''
+    Sends a request via HTTP(S) or FTP using urllib2 (Python2) or urllib (Python3)
+
+    Does not require the module environment
+    '''
+    method = method or ('POST' if data else 'GET')
+    return Request().open(method, url, data=data, headers=headers, use_proxy=use_proxy,
+                          force=force, last_mod_time=last_mod_time, timeout=timeout, validate_certs=validate_certs,
+                          url_username=url_username, url_password=url_password, http_agent=http_agent,
+                          force_basic_auth=force_basic_auth, follow_redirects=follow_redirects,
+                          client_cert=client_cert, client_key=client_key, cookies=cookies,
+                          use_gssapi=use_gssapi, unix_socket=unix_socket, ca_path=ca_path,
+                          unredirected_headers=unredirected_headers, decompress=decompress)
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+              use_gssapi=False, unix_socket=None, ca_path=None, cookies=None, unredirected_headers=None):
+=======
+              use_gssapi=False, unix_socket=None, ca_path=None, cookies=None, unredirected_headers=None,
+              decompress=True):
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+    :kwarg unredirected_headers: (optional) A list of headers to not attach on a redirected request
+
+    :returns: A tuple of (**response**, **info**).
+=======
+    :kwarg unredirected_headers: (optional) A list of headers to not attach on a redirected request
+    :kwarg decompress: (optional) Whether to attempt to decompress gzip content-encoded responses
+
+    :returns: A tuple of (**response**, **info**).
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+    if not isinstance(cookies, cookiejar.CookieJar):
+        cookies = cookiejar.LWPCookieJar()
+
+    r = None
+    info = dict(url=url, status=-1)
+=======
+    if not isinstance(cookies, cookiejar.CookieJar):
+        cookies = cookiejar.LWPCookieJar()
+
+    if decompress and not HAS_GZIP:
+        # Do not fail the request outright, return the compressed response instead
+        decompress = False
+        warn = getattr(module, 'warn', None)
+        if callable(warn):
+            try:
+                warn('%s "decompress" has been automatically disabled to prevent a failure.'
+                     % GzipDecodedReader.missing_gzip_error())
+            except Exception:
+                pass
+
+    r = None
+    info = dict(url=url, status=-1)
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+                     client_key=client_key, cookies=cookies, use_gssapi=use_gssapi,
+                     unix_socket=unix_socket, ca_path=ca_path, unredirected_headers=unredirected_headers)
+=======
+                     client_key=client_key, cookies=cookies, use_gssapi=use_gssapi,
+                     unix_socket=unix_socket, ca_path=ca_path, unredirected_headers=unredirected_headers,
+                     decompress=decompress)
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+               use_proxy=True, force=False, last_mod_time=None, timeout=10,
+               unredirected_headers=None):
+=======
+               use_proxy=True, force=False, last_mod_time=None, timeout=10,
+               unredirected_headers=None, decompress=True):
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+    :kwarg unredirected_headers: (optional) A list of headers to not attach on a redirected request
+
+    :returns: A string, the path to the downloaded file.
+=======
+    :kwarg unredirected_headers: (optional) A list of headers to not attach on a redirected request
+    :kwarg decompress: (optional) Whether to attempt to decompress gzip content-encoded responses
+
+    :returns: A string, the path to the downloaded file.
+>>>>>>> REPLACE
+
+FILE: lib/ansible/module_utils/urls.py
+<<<<<<< SEARCH
+        rsp, info = fetch_url(module, url, data, headers, method, use_proxy, force, last_mod_time, timeout,
+                              unredirected_headers=unredirected_headers)
+=======
+        rsp, info = fetch_url(module, url, data, headers, method, use_proxy, force, last_mod_time, timeout,
+                              unredirected_headers=unredirected_headers, decompress=decompress)
+>>>>>>> REPLACE
+
+FILE: changelogs/fragments/urls-gzip-decompress.yml
+<<<<<<< SEARCH
+=======
+minor_changes:
+- urls - Add support for automatically decompressing gzip content-encoded responses, controlled by the new ``decompress`` argument (enabled by default).
+>>>>>>> REPLACE
